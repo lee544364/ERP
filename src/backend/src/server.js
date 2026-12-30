@@ -1,0 +1,141 @@
+import express from 'express';
+import { closeDatabase, db, dbClient, initializeDatabase } from './db.js';
+import { AppError, asyncRoute, errorHandler, fail } from './errors.js';
+import { currentPeriod, moneyFromCents, utcDate } from './accounting.js';
+import { getInventory } from './inventory.js';
+import { adjustInventory, completeProductionOrder, createMaster, createProductionOrder, createPurchaseOrder, createSalesOrder, issueProductionOrder, listMasters, receivePurchaseOrder, shipSalesOrder } from './operations.js';
+import { masterSchemas, orderSchemas, parse } from './validation.js';
+
+await initializeDatabase();
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
+
+function idParam(value) {
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id <= 0) fail(400, 'INVALID_ID', '记录编号无效');
+  return id;
+}
+
+app.get('/api/health', asyncRoute(async (_request, response) => {
+  await db.query('SELECT 1 AS ok');
+  response.json({ code: 'OK', data: { status: 'ok', database: dbClient } });
+}));
+
+app.get('/api/dictionaries/:type', asyncRoute(async (request, response) => {
+  const result = await db.query('SELECT code, name FROM dictionary_items WHERE type_code=? ORDER BY sort_order, code', [request.params.type]);
+  response.json({ code: 'OK', data: result.rows });
+}));
+
+app.get('/api/masters/:name', asyncRoute(async (request, response) => {
+  response.json({ code: 'OK', data: await listMasters(request.params.name) });
+}));
+
+app.post('/api/masters/:name', asyncRoute(async (request, response) => {
+  const schemaKey = { items: 'item', customers: 'customer', suppliers: 'supplier', warehouses: 'warehouse', boms: 'bom' }[request.params.name];
+  if (!schemaKey) fail(404, 'RESOURCE_NOT_FOUND', '主数据类型不存在');
+  const input = parse(masterSchemas[schemaKey], request.body);
+  const id = await createMaster(request.params.name, input);
+  response.status(201).json({ code: 'CREATED', data: { id } });
+}));
+
+app.get('/api/inventory', asyncRoute(async (_request, response) => {
+  response.json({ code: 'OK', data: await getInventory() });
+}));
+
+app.post('/api/inventory/adjustments', asyncRoute(async (request, response) => {
+  const input = parse(orderSchemas.adjustment, request.body);
+  const data = await adjustInventory(input);
+  response.status(201).json({ code: 'CREATED', data });
+}));
+
+app.get('/api/orders/:type', asyncRoute(async (request, response) => {
+  const config = {
+    purchase: { table: 'purchase_orders', party: 'suppliers', partyField: 'supplier_id', name: 'supplier_name', line: 'purchase_order_lines', qty: 'received_quantity' },
+    sales: { table: 'sales_orders', party: 'customers', partyField: 'customer_id', name: 'customer_name', line: 'sales_order_lines', qty: 'shipped_quantity' },
+    production: { table: 'production_orders', party: 'items', partyField: 'output_item_id', name: 'item_name', line: null, qty: null },
+  }[request.params.type];
+  if (!config) fail(404, 'RESOURCE_NOT_FOUND', '订单类型不存在');
+  let query;
+  if (config.line) {
+    query = `SELECT o.*, p.name AS ${config.name}, w.name AS warehouse_name, COUNT(l.id) AS line_count,
+      SUM(l.ordered_quantity) AS order_quantity, SUM(l.${config.qty}) AS completed_quantity
+      FROM ${config.table} o JOIN ${config.party} p ON p.id=o.${config.partyField} JOIN warehouses w ON w.id=o.warehouse_id
+      LEFT JOIN ${config.line} l ON l.order_id=o.id GROUP BY o.id ORDER BY o.id DESC LIMIT 200`;
+  } else {
+    query = `SELECT o.*, i.name AS ${config.name}, w.name AS warehouse_name FROM ${config.table} o JOIN items i ON i.id=o.output_item_id JOIN warehouses w ON w.id=o.warehouse_id ORDER BY o.id DESC LIMIT 200`;
+  }
+  response.json({ code: 'OK', data: (await db.query(query)).rows });
+}));
+
+app.post('/api/orders/purchase', asyncRoute(async (request, response) => {
+  const data = parse(orderSchemas.purchase, request.body);
+  response.status(201).json({ code: 'CREATED', data: { id: await createPurchaseOrder(data) } });
+}));
+app.post('/api/orders/purchase/:id/receive', asyncRoute(async (request, response) => {
+  response.json({ code: 'OK', data: await receivePurchaseOrder(idParam(request.params.id)) });
+}));
+app.post('/api/orders/sales', asyncRoute(async (request, response) => {
+  const data = parse(orderSchemas.sales, request.body);
+  response.status(201).json({ code: 'CREATED', data: { id: await createSalesOrder(data) } });
+}));
+app.post('/api/orders/sales/:id/ship', asyncRoute(async (request, response) => {
+  response.json({ code: 'OK', data: await shipSalesOrder(idParam(request.params.id)) });
+}));
+app.post('/api/orders/production', asyncRoute(async (request, response) => {
+  const data = parse(orderSchemas.production, request.body);
+  response.status(201).json({ code: 'CREATED', data: { id: await createProductionOrder(data) } });
+}));
+app.post('/api/orders/production/:id/issue', asyncRoute(async (request, response) => {
+  response.json({ code: 'OK', data: await issueProductionOrder(idParam(request.params.id)) });
+}));
+app.post('/api/orders/production/:id/complete', asyncRoute(async (request, response) => {
+  response.json({ code: 'OK', data: await completeProductionOrder(idParam(request.params.id)) });
+}));
+
+app.get('/api/vouchers', asyncRoute(async (request, response) => {
+  const requestedLimit = Number(request.query.limit ?? 50);
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 1) fail(400, 'INVALID_LIMIT', '查询数量必须为正整数');
+  const limit = Math.min(requestedLimit, 200);
+  const result = await db.query(`SELECT v.id, v.voucher_no, v.voucher_date, v.summary, v.status, e.event_type, e.source_type, e.source_id,
+    COALESCE(SUM(vl.debit_cents), 0) AS debit_cents
+    FROM vouchers v JOIN accounting_events e ON e.id=v.event_id LEFT JOIN voucher_lines vl ON vl.voucher_id=v.id
+    GROUP BY v.id ORDER BY v.id DESC LIMIT ${Math.trunc(limit)}`);
+  response.json({ code: 'OK', data: result.rows.map((row) => ({ ...row, amount: moneyFromCents(row.debit_cents) })) });
+}));
+
+app.get('/api/vouchers/:id', asyncRoute(async (request, response) => {
+  const id = idParam(request.params.id);
+  const result = await db.query(`SELECT v.*, e.event_type, e.source_type, e.source_id FROM vouchers v JOIN accounting_events e ON e.id=v.event_id WHERE v.id=?`, [id]);
+  if (!result.rows.length) fail(404, 'VOUCHER_NOT_FOUND', '凭证不存在');
+  const lines = await db.query('SELECT * FROM voucher_lines WHERE voucher_id=? ORDER BY line_no', [id]);
+  response.json({ code: 'OK', data: { ...result.rows[0], lines: lines.rows.map((line) => ({ ...line, debit: moneyFromCents(line.debit_cents), credit: moneyFromCents(line.credit_cents) })) } });
+}));
+
+app.get('/api/dashboard', asyncRoute(async (_request, response) => {
+  const [inventory, orders, vouchers, period, recent] = await Promise.all([
+    db.query('SELECT COUNT(*) AS item_count, COALESCE(SUM(quantity), 0) AS quantity, COALESCE(SUM(quantity * average_cost_cents), 0) AS value_cents FROM inventory_balances'),
+    db.query(`SELECT (SELECT COUNT(*) FROM purchase_orders WHERE status IN ('OPEN','PARTIAL')) AS purchase_open,
+      (SELECT COUNT(*) FROM sales_orders WHERE status IN ('OPEN','PARTIAL')) AS sales_open,
+      (SELECT COUNT(*) FROM production_orders WHERE status IN ('OPEN','IN_PROGRESS')) AS production_open`),
+    db.query('SELECT COUNT(*) AS count, COALESCE(SUM(vl.debit_cents), 0) AS amount_cents FROM vouchers v JOIN voucher_lines vl ON vl.voucher_id=v.id WHERE v.voucher_date=?', [utcDate()]),
+    currentPeriod(),
+    db.query(`SELECT v.id, v.voucher_no, v.voucher_date, v.summary, v.status, e.event_type FROM vouchers v JOIN accounting_events e ON e.id=v.event_id ORDER BY v.id DESC LIMIT 5`),
+  ]);
+  response.json({ code: 'OK', data: { inventory: inventory.rows[0], openOrders: orders.rows[0], todayVouchers: vouchers.rows[0], period, recentVouchers: recent.rows } });
+}));
+
+app.use((_request, _response, next) => next(new AppError(404, 'ROUTE_NOT_FOUND', '接口不存在')));
+app.use(errorHandler);
+
+const port = Number(process.env.PORT ?? 3001);
+const server = app.listen(port, '127.0.0.1', () => console.log(`ERP agent API listening at http://127.0.0.1:${port} (${dbClient})`));
+
+async function shutdown() {
+  server.close();
+  await closeDatabase();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

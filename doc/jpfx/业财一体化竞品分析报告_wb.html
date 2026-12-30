@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ERP agent · 业财一体化竞品分析报告</title>
+<style>
+:root{
+  --bg:#f6f7f9; --panel:#ffffff; --ink:#1f2937; --muted:#6b7280;
+  --line:#e5e7eb; --accent:#1d4ed8; --accent-soft:#eff6ff;
+  --green:#047857; --green-soft:#ecfdf5; --amber:#b45309; --amber-soft:#fffbeb;
+  --red:#b91c1c; --red-soft:#fef2f2; --shadow:0 1px 3px rgba(16,24,40,.08);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;font-size:15px;line-height:1.75}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+/* 左侧固定导航 */
+#sidebar{position:fixed;left:0;top:0;bottom:0;width:286px;background:#111827;color:#d1d5db;overflow-y:auto;padding:22px 14px 40px;z-index:20}
+#sidebar .brand{font-size:17px;font-weight:700;color:#fff;line-height:1.4;padding:0 8px 6px}
+#sidebar .brand small{display:block;font-size:12px;color:#9ca3af;font-weight:400;margin-top:4px}
+#sidebar .meta{font-size:11px;color:#6b7280;padding:0 8px 14px;border-bottom:1px solid #374151;margin-bottom:12px}
+#sidebar nav ul{list-style:none;margin:0;padding:0}
+#sidebar nav li{margin:1px 0}
+#sidebar nav a{display:block;color:#cbd5e1;padding:6px 10px;border-radius:6px;font-size:13px;line-height:1.45}
+#sidebar nav a:hover{background:#1f2937;color:#fff;text-decoration:none}
+#sidebar nav a.active{background:var(--accent);color:#fff;font-weight:600}
+#sidebar nav .sub a{padding-left:24px;font-size:12px;color:#9ca3af}
+#sidebar nav .sub a.active{color:#fff}
+#sidebar .grp{margin-top:12px;font-size:11px;letter-spacing:.08em;color:#6b7280;padding:0 10px 4px;text-transform:uppercase}
+#toTop{position:fixed;right:22px;bottom:26px;background:#111827;color:#fff;border:0;border-radius:50%;width:42px;height:42px;cursor:pointer;font-size:18px;box-shadow:var(--shadow);display:none;z-index:30}
+/* 内容区 */
+main{margin-left:286px;padding:34px 46px 90px;max-width:1320px}
+header.hero{background:linear-gradient(135deg,#1e3a8a,#1d4ed8);color:#fff;border-radius:14px;padding:34px 38px;margin-bottom:26px}
+header.hero h1{margin:0 0 8px;font-size:30px;letter-spacing:.02em}
+header.hero p{margin:6px 0;color:#dbeafe;font-size:14px}
+.hero-tags{margin-top:16px;display:flex;flex-wrap:wrap;gap:8px}
+.hero-tags span{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);padding:4px 11px;border-radius:999px;font-size:12px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px 30px;margin-bottom:20px;box-shadow:var(--shadow);scroll-margin-top:18px}
+section h2{margin:0 0 16px;font-size:22px;padding-bottom:10px;border-bottom:2px solid var(--accent-soft)}
+section h3{font-size:17px;margin:26px 0 10px;color:#111827}
+section h4{font-size:15px;margin:18px 0 8px;color:#374151}
+p{margin:10px 0}
+ul,ol{margin:8px 0 8px 22px;padding:0}
+li{margin:4px 0}
+table{width:100%;border-collapse:collapse;margin:14px 0 18px;font-size:13px;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top;min-width:92px}
+th{background:#f3f4f6;font-weight:600;white-space:nowrap}
+tr:nth-child(even) td{background:#fafafa}
+code{background:#f3f4f6;border-radius:4px;padding:1px 5px;font-family:Consolas,Monaco,monospace;font-size:12px;color:#b91c1c}
+pre{background:#111827;color:#e5e7eb;border-radius:10px;padding:16px 18px;overflow-x:auto;font-size:12.5px;line-height:1.65}
+pre code{background:none;color:inherit;padding:0}
+.callout{border-left:4px solid var(--accent);background:var(--accent-soft);padding:12px 16px;border-radius:0 8px 8px 0;margin:14px 0;font-size:14px}
+.callout.warn{border-color:var(--amber);background:var(--amber-soft)}
+.callout.ok{border-color:var(--green);background:var(--green-soft)}
+.callout.bad{border-color:var(--red);background:var(--red-soft)}
+.callout strong{display:block;margin-bottom:2px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px;margin:16px 0}
+.card{border:1px solid var(--line);border-radius:10px;padding:16px;background:#fff}
+.card h4{margin:0 0 6px;font-size:15px}
+.card .tag{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;margin-bottom:8px}
+.tag.sap{background:#dbeafe;color:#1e40af}
+.tag.oracle{background:#fef3c7;color:#92400e}
+.tag.kingdee{background:#dcfce7;color:#166534}
+.tag.yonyou{background:#ede9fe;color:#5b21b6}
+details{background:#fafafa;border:1px solid var(--line);border-radius:8px;margin:10px 0;padding:10px 16px}
+summary{cursor:pointer;font-weight:600;color:#1f2937}
+details p,details ul{margin:10px 0 4px}
+.small{font-size:12px;color:var(--muted)}
+.src{font-size:12px;color:var(--muted);word-break:break-all}
+.src li{margin-bottom:5px}
+.kpi{display:flex;flex-wrap:wrap;gap:12px;margin:14px 0}
+.kpi div{flex:1;min-width:150px;border:1px solid var(--line);border-radius:10px;padding:14px;background:#fff}
+.kpi b{display:block;font-size:20px;color:var(--accent)}
+.kpi span{font-size:12px;color:var(--muted)}
+@media(max-width:1000px){#sidebar{position:static;width:auto;height:auto}main{margin-left:0;padding:22px}section{padding:20px}}
+@media print{#sidebar,#toTop{display:none}main{margin:0;max-width:none}section{break-inside:avoid;box-shadow:none}}
+</style>
+</head>
+<body>
+
+<aside id="sidebar">
+  <div class="brand">ERP agent · 竞品分析<small>业财一体化的具体实现与机制拆解</small></div>
+  <div class="meta">v0.1（待确认） · 2026-12-30<br>\doc\jpfx\</div>
+  <nav>
+    <div class="grp">结论与框架</div>
+    <ul>
+      <li><a href="#s1">1. 执行摘要</a></li>
+      <li><a href="#s2">2. 范围、来源与可信度</a></li>
+      <li><a href="#s3">3. 评价框架与验收口径</a></li>
+    </ul>
+    <div class="grp">四家竞品逐家拆解</div>
+    <ul>
+      <li><a href="#s4">4. SAP S/4HANA</a></li>
+      <ul class="sub">
+        <li><a href="#s41">4.1 ACDOCA 单一事实来源</a></li>
+        <li><a href="#s42">4.2 OBYC / VKOA 科目确定</a></li>
+        <li><a href="#s43">4.3 业务事件映射表</a></li>
+        <li><a href="#s44">4.4 SAP LUW 事务一致性</a></li>
+        <li><a href="#s45">4.5 成本对象与实时获利</a></li>
+      </ul>
+      <li><a href="#s5">5. Oracle EBS R12</a></li>
+      <ul class="sub">
+        <li><a href="#s51">5.1 SLA 引擎与表链</a></li>
+        <li><a href="#s52">5.2 AMB 三层配置</a></li>
+        <li><a href="#s53">5.3 Create Accounting 时点</a></li>
+        <li><a href="#s54">5.4 WIP 事件矩阵</a></li>
+        <li><a href="#s55">5.5 状态机与调节</a></li>
+      </ul>
+      <li><a href="#s6">6. 金蝶云星空 / 苍穹</a></li>
+      <ul class="sub">
+        <li><a href="#s61">6.1 平台分层</a></li>
+        <li><a href="#s62">6.2 模板与影响因素</a></li>
+        <li><a href="#s63">6.3 两段式生成</a></li>
+        <li><a href="#s64">6.4 对账与关账闸门</a></li>
+      </ul>
+      <li><a href="#s7">7. 用友 NC Cloud / BIP</a></li>
+      <ul class="sub">
+        <li><a href="#s71">7.1 事项会计三层</a></li>
+        <li><a href="#s72">7.2 配置七步</a></li>
+        <li><a href="#s73">7.3 协同凭证</a></li>
+        <li><a href="#s74">7.4 关账控制</a></li>
+      </ul>
+    </ul>
+    <div class="grp">对比与落地</div>
+    <ul>
+      <li><a href="#s8">8. 横向对比矩阵</a></li>
+      <li><a href="#s9">9. 端到端链路设计</a></li>
+      <li><a href="#s10">10. 对 ERP agent 的建议</a></li>
+      <li><a href="#s11">11. 待确认问题</a></li>
+      <li><a href="#s12">12. 参考来源</a></li>
+    </ul>
+  </nav>
+</aside>
+
+<main>
+<header class="hero">
+  <h1>业财一体化竞品分析报告</h1>
+  <p>业务发生时如何同步生成财务凭证 —— SAP S/4HANA · Oracle EBS R12 · 金蝶云星空/苍穹 · 用友 NC Cloud/BIP</p>
+  <p>依据 <code style="background:rgba(255,255,255,.16);color:#fff">agent.md</code> §4 步骤 0（竞品分析），报告存放于 <code style="background:rgba(255,255,255,.16);color:#fff">\doc\jpfx\</code></p>
+  <div class="hero-tags"><span>版本 v0.1 待确认</span><span>2026-12-30</span><span>联网检索 · 官方资料优先</span><span>重点：实现机制而非功能清单</span></div>
+</header>
+
+<!-- 1 -->
+<section id="s1">
+<h2>1. 执行摘要</h2>
+<div class="callout"><strong>一句话结论</strong>四家产品体现不同的会计集成方式；具体触发时点与事务边界取决于产品版本、模块和配置。SAP 采用统一日记账模型，Oracle SLA、金蝶和用友提供规则化会计生成与总账传递能力，均需结合目标场景核实。</div>
+
+<h3>1.1 两条路线的机制对照</h3>
+<div class="grid">
+  <div class="card"><span class="tag sap">路线 A</span><h4>SAP：业务事务内记账</h4><p class="small">Universal Journal 将多类实际行项目整合到统一日记账模型；具体业务更新与会计更新边界需按流程核验，不能概括为所有场景同一个数据库提交。</p></div>
+  <div class="card"><span class="tag oracle">路线 B</span><h4>其余三家：会计引擎事务外生成</h4><p class="small">业务单据先落库，再由 SLA / 智能会计平台 / 会计平台按规则生成分录并传总账；一致性靠状态机、对账方案、关账检查保障。</p></div>
+</div>
+
+<h3>1.2 对 ERP agent 的建议（先给结论，论证见 §10）</h3>
+<ol>
+<li><b>事务内同步记账</b>：业务单据保存/审核时在同一数据库事务内生成凭证，禁止把"事后补凭证"作为默认路径。</li>
+<li><b>规则外置</b>：科目确定做成可配置规则表（影响因素 → 科目对照 → 分录模板），不写死在业务代码里。</li>
+<li><b>单一事实来源</b>：凭证行同时带财务会计维度与管理会计维度（成本对象 / 成本中心 / 利润中心 / 获利特征），一份数据多口径出表。</li>
+<li><b>兜底而非替代</b>：保留"未生成凭证不允许关账"的闸门，但不用对账代替实时性。</li>
+<li><b>验收看指标</b>：以 §3.3 六项可核查指标为准，不采信厂商宣传的自动化率。</li>
+</ol>
+
+<h3>1.3 厂商公开效果数字（仅作参考，均为厂商口径）</h3>
+<div class="kpi">
+  <div><b>96%</b><span>石钟控股自动凭证率，月结 15→5 天内（用友案例）</span></div>
+  <div><b>94%</b><span>国机精工业务前端自动生成凭证占比，成本卷积 5–7→1 天（用友案例）</span></div>
+  <div><b>78% / 91%</b><span>金蝶智能会计看板示例中的凭证自动化率 / 准确率（演示数据）</span></div>
+  <div><b>≥80% / ≥90%</b><span>用友穿透式监管成熟度的 L2 / L3 自动生成率分级</span></div>
+</div>
+<p class="small">上述数字来自厂商案例与产品材料，未经独立验证，不应直接写入本项目验收标准；本项目应以上线前 3 个月实际数据为基线。</p>
+</section>
+
+<!-- 2 -->
+<section id="s2">
+<h2>2. 分析范围、资料来源与可信度</h2>
+<table>
+<thead><tr><th>级别</th><th>来源类型</th><th>本次使用</th><th>用途</th></tr></thead>
+<tbody>
+<tr><td>A</td><td>厂商官方技术文档 / 学习平台</td><td>SAP Learning（自动科目确定、通用日记账、价值流、CO-PA）、Oracle Docs（WIP Events）、用友成功社区与产品实战课、金蝶版本新特性</td><td>机制描述的主要依据</td></tr>
+<tr><td>B</td><td>厂商案例 / 白皮书</td><td>石钟控股、国机精工案例；YonSuite 验收指标文章；金蝶智能会计看板</td><td>仅作效果与验收口径参考，数字标注"厂商口径"</td></tr>
+<tr><td>C</td><td>第三方技术解读 / 社区</td><td>SAP Community（LUW 与 MM–FI 不一致）、NC Cloud 内部交易协同手册、金蝶暂估实践</td><td>补充异常场景与实施细节</td></tr>
+</tbody>
+</table>
+<div class="callout warn"><strong>可信度声明</strong>本报告只做公开资料的机制归纳，不构成选型或投资建议。文中效果数字均来自厂商案例宣传口径，未经独立验证。表名字段名（<code>ACDOCA</code>、<code>XLA_*</code>）用于理解机制，本项目不照搬其物理模型。</div>
+</section>
+
+<!-- 3 -->
+<section id="s3">
+<h2>3. 评价框架：怎样才算"业财一体化"落地</h2>
+<h3>3.1 六层能力判定</h3>
+<table>
+<thead><tr><th>层级</th><th>判定问题</th><th>失败表现</th></tr></thead>
+<tbody>
+<tr><td>L1 事件识别</td><td>哪些业务动作被定义为会计事件？</td><td>只有总账手工录入，业务动作不触发财务记录</td></tr>
+<tr><td>L2 科目确定</td><td>科目由规则自动匹配，还是人工选择？</td><td>每张凭证都要财务手写科目</td></tr>
+<tr><td>L3 过账时点</td><td>业务与凭证是否同一事务 / 同一时刻？</td><td>月末集中补凭证</td></tr>
+<tr><td>L4 一致性</td><td>失败时业务与凭证是否同生共死？</td><td>有物料凭证无会计凭证，靠月末对账发现</td></tr>
+<tr><td>L5 追溯</td><td>能否凭证下钻单据、单据反查凭证？</td><td>凭证无来源字段，审计无法穿透</td></tr>
+<tr><td>L6 多维分析</td><td>同一份凭证能否按成本中心/订单/客户出利润？</td><td>财务与管理报表两套数、需要对账</td></tr>
+</tbody>
+</table>
+
+<h3>3.2 两种一致性路线的工程代价</h3>
+<table>
+<thead><tr><th></th><th>强一致（事务内）</th><th>最终一致（事务外）</th></tr></thead>
+<tbody>
+<tr><td>代表</td><td>SAP LUW</td><td>Oracle SLA、金蝶、用友</td></tr>
+<tr><td>优点</td><td>账实零时滞，无需对账</td><td>规则集中可配，业务事务轻量，易扩展多账簿</td></tr>
+<tr><td>代价</td><td>会计更新失败会回滚业务事务（物料分类账报错 C+048 阻断物料移动）</td><td>需运维：补生成凭证、清未处理事件、查对账差异</td></tr>
+<tr><td>补偿</td><td>更新任务重处理（SM13）</td><td>Create Accounting 重跑 / 凭证生成报告 / 异常日志重算 / 关账闸门</td></tr>
+</tbody>
+</table>
+
+<h3>3.3 六项可核查验收口径（候选，写入各模块 acceptance.md）</h3>
+<ol>
+<li><b>凭证自动生成率</b> = 自动生成的凭证数 / 应生成凭证的单据数，按业务类型分别统计；分级参考 L2 ≥ 80%、L3 ≥ 90%。</li>
+<li><b>业务到凭证时延</b>：单据审核通过 → 凭证生成的时间差，按中位数与 P95 统计。</li>
+<li><b>月结工作日</b>：月结启动 → 报表定稿的实际工作日。</li>
+<li><b>双向联查覆盖率</b>：抽样凭证中可一键追溯至原始单据的比例。</li>
+<li><b>成本核算颗粒度</b>：公司/工厂/车间/订单/批次/单品，及差异分析频率（月/周/日）。</li>
+<li><b>前置拦截率</b>：提交环节被预算、信用、资金规则拦截的笔数占比。</li>
+</ol>
+</section>
+
+<!-- 4 -->
+<section id="s4">
+<h2>4. SAP S/4HANA：事务内实时记账 + 单一事实来源</h2>
+
+<h3 id="s41">4.1 架构核心：通用日记账 ACDOCA</h3>
+<ul>
+<li><code>ACDOCA</code> 是 Universal Journal 的核心行项目表，整合总账和多类管理会计实际数据。具体组件仍可能保留各自业务对象、索引或兼容视图；应理解为统一日记账模型，不是所有数据只有一张物理表。</li>
+<li>次级成本要素成为科目表中的特殊科目类型；成本中心 / 项目 / 内部订单等编码块直接作为凭证行维度字段。</li>
+<li><b>凭证拆分（Document Split）</b>保证公司代码以下实体（如每个 Segment）各自平衡，可按段出资产负债表。</li>
+<li>实际科目分配与统计科目分配保存在<b>同一行项目</b>：实际对象放主要 CO 字段，最多三个统计对象放 <code>CO_ACCASTY_N1/N2/N3</code>，不再拆成两行。</li>
+<li><b>利润中心恒为统计对象</b>；生产订单、销售订单行项目是物流成本对象，恒为实际对象。</li>
+</ul>
+
+<h3 id="s42">4.2 科目确定：两套配置体系</h3>
+<h4>（1）物料 / 采购侧：OBYC 自动科目确定</h4>
+<p>系统按 <b>科目表 + 估价类（物料主数据）+ 事务键（Transaction Key）+ 估价分组码 + 账户分组码</b> 自动取科目。</p>
+<table>
+<thead><tr><th>事务键</th><th>含义</th><th>典型分录</th></tr></thead>
+<tbody>
+<tr><td><code>BSX</code></td><td>库存过账</td><td>借 库存 / 贷 消耗</td></tr>
+<tr><td><code>WRX</code></td><td>GR/IR 收货/收发票清算</td><td>收货贷暂估，发票借冲暂估</td></tr>
+<tr><td><code>GBB</code></td><td>冲销/消耗（总修改码 VAX/VAY 等区分销售成本、报废、内部消耗）</td><td>借 成本对象 / 贷 库存</td></tr>
+<tr><td><code>PRD</code>/<code>PRA</code></td><td>价格差异（借差/贷差）</td><td>订单价与标准价差额</td></tr>
+</tbody>
+</table>
+<div class="callout ok"><strong>SAP Learning 官方示例</strong>采购订单 10 件 × 12 欧元，物料标准价 10 欧元：<br>收货 → 借 库存 100（13100000 / BSX）、贷 GR-IR 120（21120000 / WRX）、借 价格差异 20（52041000 / PRD）；<br>发票校验 10 件 × 11 欧元 + 10% 税 → 借 供应商 121、贷 GR-IR 120、贷 价格差异 10（52541000）、借 进项税 11（12600000）。<br>过账码（PK）决定借贷方向与科目类型。</div>
+
+<h4>（2）销售侧：VKOA 条件技术</h4>
+<p>开票（VF01）时按 <b>客户科目分配组 AAGC + 物料科目分配组 AAGM + 帐码（ERL 收入 / MWS 税 / ERS 销售扣减）+ 存取顺序（KOFI、KOFK）</b> 逐级命中科目；帐码来自定价过程（V/08）中的条件类型：</p>
+<table>
+<thead><tr><th>条件类型</th><th>含义</th><th>对应科目</th></tr></thead>
+<tbody>
+<tr><td>PR00</td><td>售价</td><td>主营业务收入</td></tr>
+<tr><td>ZD00</td><td>折扣</td><td>销售折扣（借方）</td></tr>
+<tr><td>ZSP0</td><td>附加费</td><td>其他业务收入</td></tr>
+<tr><td>ZFR0</td><td>运费</td><td>运费收入</td></tr>
+<tr><td>MWST</td><td>税</td><td>应交增值税</td></tr>
+</tbody>
+</table>
+<div class="callout"><strong>关键点</strong>科目确定与定价过程打通：价格条件一变，收入科目分录同步变化。这是"业务规则驱动财务"的典型实现。</div>
+
+<h3 id="s43">4.3 业务动作 → 财务事件的映射（本项目事件清单参考）</h3>
+<table>
+<thead><tr><th>环节</th><th>是否产生凭证</th><th>分录要点</th></tr></thead>
+<tbody>
+<tr><td>销售报价 / 订单 VA01 / 交货单 VL01N</td><td>否</td><td>承诺与计划，不进账</td></tr>
+<tr><td>发货过账 PGI</td><td><b>是</b></td><td>借 主营业务成本（GBB-VAX） / 贷 库存（BSX）；更新物料账与获利能力段</td></tr>
+<tr><td>开票 VF01</td><td><b>是</b></td><td>借 客户应收 / 贷 收入（ERL）+ 销项税（MWS）</td></tr>
+<tr><td>收款</td><td><b>是</b></td><td>借 银行 / 贷 客户，核销未清项</td></tr>
+<tr><td>采购申请 / 采购订单</td><td>否</td><td>—</td></tr>
+<tr><td>收货 MIGO（101）</td><td><b>是</b></td><td>借 库存（BSX）/ 贷 GR-IR（WRX），价差进 PRD</td></tr>
+<tr><td>发票校验 MIRO</td><td><b>是</b></td><td>借 GR-IR / 贷 供应商 + 进项税，差异进价格差异科目</td></tr>
+<tr><td>付款 F-53</td><td><b>是</b></td><td>借 供应商 / 贷 银行</td></tr>
+<tr><td>生产领料（261）</td><td><b>是</b></td><td>借 生产成本-材料（实际成本对象）/ 贷 原材料</td></tr>
+<tr><td>工时确认</td><td><b>是</b></td><td>借 生产成本-人工/费用 / 贷 成本中心作业结转</td></tr>
+<tr><td>完工入库（101）</td><td><b>是</b></td><td>借 产成品库存 / 贷 生产成本结算；差异转物料分类账</td></tr>
+</tbody>
+</table>
+
+<h3 id="s44">4.4 事务一致性：SAP LUW（最值得借鉴的一点）</h3>
+<p>通过 <code>CALL FUNCTION ... IN UPDATE TASK</code> 把业务更新与会计更新<b>登记进同一个更新事务</b>，由一次 <code>COMMIT WORK</code> 在更新工作进程统一执行；<code>COMMIT WORK AND WAIT</code> 可同步等待。</p>
+<div class="callout bad"><strong>反面案例（SAP Community 官方博客）</strong>在 <code>MB_DOCUMENT_BADI</code> 中擅自写 <code>COMMIT WORK</code>，会导致物料凭证先提交、会计更新失败时无法整体回滚，产生"有物料凭证、无会计凭证"；SAP Note 1776835 对此类非标准 COMMIT/ROLLBACK 直接 dump 拦截。更新失败可在 SM13 监控重处理；物料分类账报错 C+048 会阻断物料移动。</div>
+<div class="callout ok"><strong>对本项目的直接启示</strong>凭证生成函数必须与业务保存函数共用一个数据库事务；禁止提前提交；凭证生成失败必须回滚业务单据，而不是记一条"待补"日志。</div>
+
+<h3 id="s45">4.5 成本对象与实时获利分析</h3>
+<ul>
+<li>三类成本对象：成本中心（间接费用）、内部订单/WBS（项目）、生产订单/销售订单行项目（物流成本对象）。初级成本要素直连 FI 费用科目，次级成本要素用于 CO 内部分摊。</li>
+<li>CO-PA / 利润分析：市场细分特征通过<b>派生策略</b>在过账时自动带出并写入 ACDOCA，因此可<b>不等关账就做实时利润分析</b>；P&amp;L 与获利能力报表完全一致。</li>
+<li>S/4HANA 增强：生产差异可<b>按差异类别结算到不同总账科目</b>（传统 ERP 只能汇到一个"价格差异"科目），并可按 PA 传输结构映射到 CO-PA 值字段。</li>
+<li>物料分类账：日常按标准价、差异暂存；月末实际成本结算按消耗与期末库存比例分摊，生成调整凭证。</li>
+</ul>
+<p class="small">取舍：优势是零时滞、单一事实来源、实时利润分析；代价是会计侧配置错误或编号范围冲突会直接阻断业务（C+048），且 OBYC/VKOA 配置复杂、实施门槛高。</p>
+</section>
+
+<!-- 5 -->
+<section id="s5">
+<h2>5. Oracle EBS R12：子账会计引擎（SLA）+ 两步传送</h2>
+
+<h3 id="s51">5.1 架构变迁与表链</h3>
+<p>R11i 时代 AP/AR/FA/INV 各自维护科目逻辑、传 GL 高度汇总、难以追溯；R12 引入 <b>SLA（Subledger Accounting）</b>，所有子模块分录由统一引擎按集中规则生成：</p>
+<pre><code>子模块单据（AP/AR/PO/INV/WIP/FA/PA）
+  -> XLA_EVENTS（会计事件）
+  -> XLA_AE_HEADERS / XLA_AE_LINES（子账分录头/行）
+  -> XLA_DISTRIBUTION_LINKS（关联子模块原始分配行，实现 Drill-down）
+  -> GL_INTERFACE（传送缓冲）
+  -> GL_JE_HEADERS / GL_JE_LINES（总账日记账）
+  -> GL_BALANCES（余额，报表数据源）</code></pre>
+<p>传送粒度可配 Detail（明细）或 Summary（汇总）；即使汇总传送，靠 <code>XLA_DISTRIBUTION_LINKS</code> 仍可从 GL 汇总行下钻到子模块明细。</p>
+
+<h3 id="s52">5.2 科目确定：AMB 三层</h3>
+<ol>
+<li><b>会计事件</b>：只有产生财务影响的业务操作才定义为会计事件；一笔事务可产生多个事件（收款创建、收款核销各一个），每个事件对应一张完整分录。</li>
+<li><b>分录行类型 + 事件类型</b>：决定借贷方向与金额来源。</li>
+<li><b>科目派生规则 ADR + 应用会计定义 AAD</b>：派生 CoA 段组合，规则可用函数，表达力最强但配置最重。</li>
+</ol>
+
+<h3 id="s53">5.3 触发时点：运行方式与模块配置决定</h3>
+<div class="callout warn"><strong>与 SAP 的本质差别</strong>子模块建单并验证通过后<b>不会自动实时生成分录</b>。必须运行并发程序 <b>Create Accounting</b> 扫描未处理会计事件、套用 AAD/ADR 算科目金额；再运行 Transfer to GL 写入 <code>GL_INTERFACE</code>；最后 Journal Import 写入 GL。</div>
+
+<h3 id="s54">5.4 WIP 事件矩阵（事件粒度参考范本）</h3>
+<p>Oracle 官方 25C 文档列出极细的 WIP 事件家族：Material Issue（WIP Valuation 借 / Inventory Valuation 或 Expense 贷 / Material Overhead Absorption 贷）、Resource Charging、Product Completion、Scrap / Scrap Return、Material Return、Product Return、Job Close Variance（正负差异拆成 Batch Size / Component Sub / Efficiency / Material Rate / Resource Rate / Usage 等多个借贷方向）。</p>
+<div class="callout"><strong>借鉴点</strong>差异类事件要拆到"原因维度"再记账，才能支撑差异分析。本项目生产模块至少应区分材料价差、材料量差、人工效率差、制造费用吸收差。</div>
+
+<h3 id="s55">5.5 一致性：状态机 + 调节 + 期间纪律</h3>
+<ul>
+<li>状态机：会计事件未处理/已处理、子账分录 Draft/Final/Error、传送已/未，失败可重跑。</li>
+<li>调节：余额比较 / 账户分析 / 差异分析三种方法。</li>
+<li>期间纪律：子账会计期关闭前必须确认传送与导入完成；操作顺序（开期→建/冲销→复核→过账→重估折算→合并→结账）不可乱序。</li>
+<li>常见不平根因：GL 手工切传票调整子账控制科目、期间不一致、接口卡住。</li>
+</ul>
+<p class="small">取舍：优势是多账簿/多准则平行、规则集中且表达力强、追溯链完整；代价是分层配置、事件处理和对账需要治理，批量路径存在凭证时滞。</p>
+</section>
+
+<!-- 6 -->
+<section id="s6">
+<h2>6. 金蝶云星空 / 苍穹：凭证模板 + 会计事件库</h2>
+
+<h3 id="s61">6.1 智能会计平台分层</h3>
+<table>
+<thead><tr><th>层</th><th>内容</th></tr></thead>
+<tbody>
+<tr><td>基础设置层</td><td>会计核算体系、会计政策、科目表、核算维度、账簿、科目影响因素</td></tr>
+<tr><td>账务处理层</td><td>凭证模板、业务凭证、凭证生成、凭证生成报告</td></tr>
+<tr><td>对账管理层</td><td>业财对账方案、业务取数规则、对账执行明细、对账差异分析</td></tr>
+</tbody>
+</table>
+
+<h3 id="s62">6.2 科目确定：分录类型 + 凭证模板 + 影响因素优先级</h3>
+<ul>
+<li><b>分录类型</b>：对会计科目的抽象，可被多模板引用；科目由<b>科目影响因素</b>（存货类别、费用项目、部门属性、付款用途）映射，优先级决定取值先后。</li>
+<li><b>凭证模板</b>：定义来源单据、适用账簿、核算组织来源、分类条件、分录类型、科目（含核算维度）取值规则、分录行生成条件、<b>"必须生成总账凭证"标识</b>、分录合并。</li>
+<li><b>平台参数</b>：尾差允许范围与调整科目、摘要合并规则、汇率不一致时合并、<b>删除总账凭证同时删除业务凭证</b>（默认勾选）、<b>自动覆盖异常业务凭证</b>。</li>
+</ul>
+
+<h3 id="s63">6.3 生成路径：业务凭证 + 总账凭证两段式</h3>
+<ul>
+<li>执行方式：单据审核时<b>同时生成</b>业务凭证与总账凭证，或分步（单据 → 业务凭证 → 总账凭证）。</li>
+<li>生成时点可设为<b>审核自动生成</b>或<b>定时自动生成</b>（凭证自动生成方案）。</li>
+<li>总账凭证生成方式：<b>一对一 / 全部汇总 / 匹配汇总 / 不同单据合并生成</b>（如正负单据合并，满足审计要求）。</li>
+<li>应收/应付/出纳/存货核算/产品成本核算/资产模块内也有凭证生成入口。</li>
+<li>控制台可看凭证自动化率、准确率、凭证生成情况，并定位未生成凭证的单据。</li>
+</ul>
+
+<h3 id="s64">6.4 一致性：三层约束 + 对账闭环</h3>
+<ul>
+<li><b>结账关联性参数</b>：可选"业务系统单独结账，且必须早于总账结账"；当前不支持进销存与总账一起结账；改数需先反结账总账。</li>
+<li><b>"必须生成总账凭证"标识</b>：勾选后总账结账检查该类单据是否都已生成凭证，未生成不允许结账。</li>
+<li><b>对账管理</b>：按金额类型（期初/借方发生/贷方发生/期末余额）+ 维度比对存货、应收、应付、资产与总账；可按期间设定时任务。</li>
+<li><b>异常恢复</b>：生成结束弹生成报告，失败单据修改后重跑。</li>
+</ul>
+<p class="small">苍穹/星瀚升级为事件驱动会计：业务操作写入业务事件库，智能会计引擎翻译为会计事件库；财务中台含记账中心、对账中心、结账中心、会计引擎与财务数字员工，输出到总账、合并与管理会计。厂商宣称支持 41 个会计准则、业财对账亿级数据量。</p>
+<p class="small">取舍：模板化配置直观、落地门槛低、对账与结账闸门完善；代价是两段式时滞，多账簿下模板不能共用，影响因素映射不全会导致凭证生成卡住。</p>
+</section>
+
+<!-- 7 -->
+<section id="s7">
+<h2>7. 用友 NC Cloud / BIP：会计平台 + 事项会计中台</h2>
+
+<h3 id="s71">7.1 三层架构：业务事项 → 会计事务 → 事项分录</h3>
+<ul>
+<li><b>业务事项层</b>：从供应链、制造、费控、资产抽取交易级/明细级数据，识别核算相关数据并打核算标签。</li>
+<li><b>会计事务层</b>：按准则与管理规则做确认与计量，"粗财会"与"细管会"<b>同源分流</b>。</li>
+<li><b>事项分录层</b>：生成多维分录，再推送总账凭证，可设实时/定时/手工或不传总账。</li>
+</ul>
+
+<h3 id="s72">7.2 配置七步（官方实战课与成功社区一致）</h3>
+<ol>
+<li><b>账簿映射规则</b>：按来源定义生成何种组织（会计主体/利润中心）与何种账簿（财务账簿/责任账簿）的分录。</li>
+<li><b>影响因素设置</b>：客户、供应商、物料、费用项目、部门、交易类型、是否质保金等（系统预置 80+）。</li>
+<li><b>影响因素关联</b>：绑定到会计事务的具体字段（唯一映射，不允许一对多）。</li>
+<li><b>科目分类</b>：事项分录模板调用科目对照的桥梁，一个分类可引用多个科目对照表。</li>
+<li><b>科目对照</b>：影响因素值 → 入账科目，优先级<b>按配置顺序自上而下</b>；层级优先：账簿级 &gt; 账簿类型级 &gt; 企业账号级。</li>
+<li><b>事项分录模板</b>：修改规则、分录合并规则、凭证类别、制单人、制单日期、科目表达式、方向、金额、辅助核算映射。</li>
+<li><b>生成事项分录异常日志</b>：异常全部记录，可重算重新生成。</li>
+</ol>
+<div class="callout ok"><strong>设计价值</strong>日常科目或影响因素变化时，<b>只改科目对照，不改事项分录模板</b>。这是"规则与模板解耦"的实用做法，值得本项目采纳。</div>
+
+<h4>示例：销售发票确认应收</h4>
+<pre><code>业务事项「销售发票」 -> 财务服务「应收管理」 -> 会计事务「确认应收」
+影响因素「客户」（外部 / 内部） -> 不同应收明细科目
+
+借：应收账款（外部客户 / 内部客户，由影响因素决定）
+  贷：主营业务收入
+  贷：应交税费——应交增值税（销项税额）</code></pre>
+
+<h3 id="s73">7.3 内部交易协同凭证（NC Cloud 特色）</h3>
+<p>配置顺序：协同凭证设置（启用日期、发送方式自动/手动）→ 客商档案"是否协同" → 影响因素（辅助核算、辅助核算属性、摘要、本方/对方单位）→ 对方科目对照 → 现金流量项目对照 → 发起协同 → 协同确认。一方入账后自动生成另一方凭证，接收方分录方向与发送方相反；<code>GL110</code> 设"否"可自动确认（前提是能生成完整可保存凭证）。</p>
+
+<h3 id="s74">7.4 一致性：参数约束 + 对账规则 + 关账检查</h3>
+<ul>
+<li><code>GL084</code>：不允许有未生成凭证的实时凭证的（提前）关账检查期间，可设每月/年末/不检查。</li>
+<li>会计对账规则：目的系统=总账，来源系统=存货核算/固定资产等；关账控制三档 <b>不检查 / 提示 / 控制</b>（控制档不符不允许关账）。</li>
+<li>联查追溯：对账不符可联查对账维度、发生明细、目的账、来源账，差异定位到具体单据。</li>
+</ul>
+<p class="small">取舍：优势是"一套数据多套报表"的平行核算、影响因素与模板解耦、集团内部交易协同强；代价是事务外生成时滞，以及配置项多、层级优先级需要治理。</p>
+</section>
+
+<!-- 8 -->
+<section id="s8">
+<h2>8. 横向对比矩阵</h2>
+<h3>8.1 核心机制总表</h3>
+<table>
+<thead><tr><th>维度</th><th>SAP S/4HANA</th><th>Oracle EBS R12</th><th>金蝶云星空/苍穹</th><th>用友 NC Cloud / BIP</th></tr></thead>
+<tbody>
+<tr><td>会计引擎位置</td><td>无独立引擎，业务模块内调用科目确定</td><td>SLA 统一引擎，位于子账与 GL 之间</td><td>智能会计平台 + 会计事件库</td><td>会计平台 / 智能会计中台</td></tr>
+<tr><td>科目确定</td><td>OBYC（事务键+估价类+分组码）/ VKOA（条件技术+帐码）</td><td>AMB：事件→分录行类型→ADR+AAD</td><td>分录类型 + 凭证模板 + 影响因素优先级</td><td>影响因素 + 科目对照 + 事项分录模板</td></tr>
+<tr><td>触发时点</td><td>按业务流程核验更新边界</td><td>Create Accounting 可在线或并发，可配置传送/过账</td><td>审核时实时或定时，两段式</td><td>事项分录实时/定时/手工传总账</td></tr>
+<tr><td>子账→总账</td><td>统一日记账模型，按模块核验</td><td>XLA → GL 接口/导入/过账（步骤可配置）</td><td>业务凭证 → 总账凭证（一对一/汇总/匹配汇总）</td><td>事项分录 → 分录合并 → 总账凭证</td></tr>
+<tr><td>成本对象/盈利</td><td>成本中心/内部订单/WBS/生产订单/销售订单行；CO-PA 实时</td><td>WIP/成本管理等细粒度事件；盈利依赖 PA/BI</td><td>成本中心/品种/分批/标准/实际成本；利润中心平行核算</td><td>责任中心口径管理会计视图，与法人账同源分流</td></tr>
+<tr><td>事务一致性</td><td>SAP LUW，一次 COMMIT 原子提交</td><td>不同事务 + 状态机 + 调节</td><td>结账关联 + 必须生成凭证 + 对账管理</td><td>GL084 + 对账规则三档 + 关账检查</td></tr>
+<tr><td>追溯</td><td>凭证流 Document Flow</td><td>XLA_DISTRIBUTION_LINKS 下钻</td><td>单据↔业务凭证↔总账凭证双向</td><td>报表→账簿→凭证→单据→合同→资金流水</td></tr>
+<tr><td>主要代价</td><td>配置复杂；会计失败阻断业务</td><td>分层配置与事件运维；异步路径有时滞</td><td>两段式时滞；模板按账簿维护</td><td>时滞；配置层级优先级治理</td></tr>
+</tbody>
+</table>
+
+<h3>8.2 科目确定表达力谱系</h3>
+<table>
+<thead><tr><th>范式</th><th>表达形式</th><th>适合场景</th></tr></thead>
+<tbody>
+<tr><td>维度组合查表（SAP OBYC）</td><td>科目表 × 估价类 × 事务键 × 分组码</td><td>物料移动规则稳定、标准化程度高</td></tr>
+<tr><td>条件技术（SAP VKOA）</td><td>存取顺序逐级命中 + 定价条件类型</td><td>收入按客户/物料/渠道细分，与定价联动</td></tr>
+<tr><td>公式派生（Oracle ADR/AAD）</td><td>事件→分录行类型→派生规则（可用函数）</td><td>多准则、多账簿、规则复杂</td></tr>
+<tr><td>影响因素 + 模板（金蝶/用友）</td><td>影响因素优先级链 → 科目对照 → 分录模板</td><td>配置可读性好、业务人员可维护</td></tr>
+</tbody>
+</table>
+
+<h3>8.3 对 ERP agent 的逐项借鉴清单</h3>
+<table>
+<thead><tr><th>竞品机制</th><th>是否采纳</th><th>理由 / 改法</th></tr></thead>
+<tbody>
+<tr><td>SAP LUW 同事务提交</td><td><b>采纳</b></td><td>需求明确"业务发生时同步记录财务凭证"，必须强一致</td></tr>
+<tr><td>ACDOCA 单一事实来源</td><td><b>采纳（简化版）</b></td><td>一张凭证行表带财务维度 + 管理维度，避免 FI/CO 双表对账</td></tr>
+<tr><td>OBYC 事务键 + 估价类</td><td><b>采纳</b></td><td>用"业务事件类型 + 物料分类 + 组织"做科目确定键</td></tr>
+<tr><td>VKOA 条件技术与定价联动</td><td><b>采纳</b></td><td>销售凭证科目随价格条件（收入/折扣/税）自动生成</td></tr>
+<tr><td>凭证流 Document Flow</td><td><b>采纳</b></td><td>每张凭证存来源单据类型 + ID，支持双向联查</td></tr>
+<tr><td>实际/统计对象同行存储</td><td><b>采纳</b></td><td>一行凭证带一个实际成本对象 + 若干统计维度</td></tr>
+<tr><td>Oracle ADR 公式派生</td><td>部分采纳</td><td>规则表支持优先级与简单表达式，不上复杂函数引擎</td></tr>
+<tr><td>Oracle Create Accounting 批量</td><td><b>不采纳为默认</b></td><td>仅作为补偿任务（失败重跑）</td></tr>
+<tr><td>金蝶"必须生成总账凭证"关账标识</td><td><b>采纳</b></td><td>关账闸门作为兜底</td></tr>
+<tr><td>用友影响因素/科目对照解耦</td><td><b>采纳</b></td><td>科目变更只改对照表，不改模板与业务代码</td></tr>
+<tr><td>用友内部交易协同凭证</td><td>二期采纳</td><td>多组织集团场景，依赖组织架构先落地</td></tr>
+<tr><td>CO-PA 特征派生实时获利</td><td>二期采纳</td><td>先有成本对象与凭证维度，再做派生</td></tr>
+</tbody>
+</table>
+</section>
+
+<!-- 9 -->
+<section id="s9">
+<h2>9. 专题：业务发生 → 凭证的端到端链路设计</h2>
+<h3>9.1 统一链路模型（四家共性抽象）</h3>
+<pre><code>业务单据保存/审核（一个数据库事务）
+  |-- 1. 识别会计事件：事件类型 + 业务动作（收货/发货/开票/领料/付款...）
+  |-- 2. 确定记账规则：事件类型 -> 分录模板（科目分类表达式 + 方向 + 金额来源）
+  |-- 3. 科目匹配：影响因素（组织/物料分类/客商分类/费用项目...）-> 科目对照（优先级）
+  |-- 4. 生成分录行：财务维度（科目/金额/币别/税额）+ 管理维度（成本对象/中心/利润中心/获利特征）
+  |-- 5. 写入凭证 + 追溯索引（来源单据类型/ID/行ID）
+  +-- 6. COMMIT：业务与凭证同生共死；任一步失败 -> 整体回滚</code></pre>
+
+<h3>9.2 采购收货 + 发票校验（参考 SAP 示例）</h3>
+<table>
+<thead><tr><th>步骤</th><th>借方</th><th>贷方</th><th>规则要点</th></tr></thead>
+<tbody>
+<tr><td>收货（估价 100，订单 120）</td><td>库存 100（按物料分类）</td><td>GR-IR 暂估 120</td><td>价差 20 借 Price Diff；GR-IR 科目按供应商/组织</td></tr>
+<tr><td>发票校验（发票 110 + 税 11）</td><td>GR-IR 120；进项税 11</td><td>供应商 121；价格差异贷 10</td><td>三单匹配；差异原因分类</td></tr>
+</tbody>
+</table>
+
+<h3>9.3 销售发货 + 开票</h3>
+<table>
+<thead><tr><th>步骤</th><th>借方</th><th>贷方</th><th>规则要点</th></tr></thead>
+<tbody>
+<tr><td>发货 PGI</td><td>主营业务成本（按物料分类）</td><td>库存商品</td><td>成本对象带销售订单行，供获利分析</td></tr>
+<tr><td>开票</td><td>客户应收</td><td>收入（ERL）+ 销项税（MWS）+ 折扣/运费按条件类型拆行</td><td>收入科目按客户组 × 物料组 × 帐码命中</td></tr>
+<tr><td>收款核销</td><td>银行</td><td>客户应收</td><td>核销未清项，不重确认收入</td></tr>
+</tbody>
+</table>
+
+<h3>9.4 生产领料 / 完工 / 差异</h3>
+<table>
+<thead><tr><th>步骤</th><th>借方</th><th>贷方</th><th>规则要点</th></tr></thead>
+<tbody>
+<tr><td>领料 261</td><td>生产成本-材料（生产订单为实际成本对象）</td><td>原材料库存</td><td>物料分类决定存货科目</td></tr>
+<tr><td>工时确认</td><td>生产成本-人工/制造费用</td><td>成本中心作业结转</td><td>作业类型单价来自成本中心</td></tr>
+<tr><td>完工入库</td><td>产成品库存</td><td>生产成本结算</td><td>标准价/移动平均价差异进差异科目</td></tr>
+<tr><td>差异结算</td><td>按差异类别（价差/量差/效率差）分科目</td><td>生产成本</td><td>为多维盈利分析保留原因维度</td></tr>
+</tbody>
+</table>
+
+<h3>9.5 异常与补偿设计</h3>
+<table>
+<thead><tr><th>场景</th><th>处理方式</th></tr></thead>
+<tbody>
+<tr><td>科目对照缺失</td><td>生成凭证前校验，失败则<b>阻止业务保存</b>并提示缺失的影响因素，不产生"半张凭证"</td></tr>
+<tr><td>汇率 / 尾差</td><td>规则表配置尾差允许范围与调整科目（借鉴金蝶参数）</td></tr>
+<tr><td>凭证号冲突 / 数据库异常</td><td>整个事务回滚，业务单据不落库</td></tr>
+<tr><td>历史数据补录</td><td>受控的"补生成凭证"任务，记录操作人与原因，不绕过关账检查</td></tr>
+<tr><td>自动凭证需修改</td><td>原凭证冲销 + 重生成，保留审计轨迹；禁止直接改自动凭证科目</td></tr>
+</tbody>
+</table>
+</section>
+
+<!-- 10 -->
+<section id="s10">
+<h2>10. 对 ERP agent 的落地建议</h2>
+<h3>10.1 架构与实现要点</h3>
+<ol>
+<li><b>智能体框架</b>：选用轻量 Node.js Agent 编排承载"自然语言问数 / 规则配置辅助 / 异常诊断"；<b>业务过账本身不走大模型</b>，由确定性规则引擎执行——财务凭证不允许非确定性输出。</li>
+<li><b>事务边界</b>：业务服务层提供统一 <code>postBusinessEvent(event)</code>，内部完成规则匹配 + 凭证写入 + 追溯索引，整体包在一个数据库事务里。</li>
+<li><b>规则外置</b>：科目确定规则存表，不写死在代码；前端不出现中文状态名（遵 <code>agent.md</code> §7.1）。</li>
+</ol>
+<h4>数据模型逻辑草案（待方案阶段确认）</h4>
+<table>
+<thead><tr><th>表（逻辑名）</th><th>用途</th></tr></thead>
+<tbody>
+<tr><td><code>accounting_event_type</code></td><td>会计事件类型字典（收货/发货/开票/领料/付款…）</td></tr>
+<tr><td><code>account_determination_rule</code></td><td>事件类型 + 组织 + 物料分类/客商分类 + 优先级 → 科目分类</td></tr>
+<tr><td><code>account_mapping</code></td><td>科目分类 + 影响因素值 → 科目（含优先级与兜底行）</td></tr>
+<tr><td><code>voucher</code> / <code>voucher_line</code></td><td>凭证头/行，行上带财务维度 + 管理维度（实际成本对象、统计维度、获利特征）</td></tr>
+<tr><td><code>business_voucher_link</code></td><td>来源单据类型 + 单据 ID + 行 ID → 凭证 ID，双向联查索引</td></tr>
+<tr><td><code>reconciliation_rule</code> / <code>period_close_check</code></td><td>对账规则与关账闸门</td></tr>
+</tbody>
+</table>
+<h4>模块实施顺序</h4>
+<p>主数据（物料/客商/科目/成本中心）→ 科目确定规则引擎 + 凭证引擎 → 采购/销售/库存 → 生产 → 财务月结与获利分析。</p>
+
+<h3>10.2 验收基线（建议写入 \doc\prd\&lt;模块&gt;\acceptance.md）</h3>
+<ul>
+<li><b>正常场景</b>：每张业务单据审核后在同一事务内生成凭证，分录借贷平衡，来源可反查。</li>
+<li><b>边界场景</b>：缺影响因素映射、跨币别尾差、红字/退货单据、无权限操作。</li>
+<li><b>异常场景</b>：科目冻结、数据库异常时业务不落库、无孤儿凭证。</li>
+<li><b>量化指标</b>：自动生成率、时延 P95、月结工作日、反查可达率、成本颗粒度、前置拦截率（§3.3）。</li>
+</ul>
+
+<h3>10.3 风险与对策</h3>
+<table>
+<thead><tr><th>风险</th><th>对策</th></tr></thead>
+<tbody>
+<tr><td>规则配置错误导致业务被阻断</td><td>上线前规则校验器 + 测试环境全场景回放；生产变更走审批</td></tr>
+<tr><td>规则表膨胀、优先级冲突</td><td>层级优先级（组织 &gt; 账簿 &gt; 全局）+ 兜底行 + 冲突检测</td></tr>
+<tr><td>智能体误改财务数据</td><td>Agent 只有查询/建议权；写操作需人工确认与审查日志</td></tr>
+<tr><td>双数据库方言差异</td><td>SQL 由 <code>schema/tables.js</code> 生成两套，业务代码无方言分支（<code>agent.md</code> §2.1）</td></tr>
+</tbody>
+</table>
+</section>
+
+<!-- 11 -->
+<section id="s11">
+<h2>11. 待确认问题</h2>
+<details open><summary>1. 是否采纳"事务内同步记账 + 规则外置"混合架构？</summary><p>这是本报告的核心建议，决定凭证引擎与业务模块的耦合方式。若选择事务外生成，须接受时滞与对账运维成本。</p></details>
+<details><summary>2. 组织架构深度：单组织 / 多公司代码 / 多账簿 / 多利润中心？</summary><p>决定凭证维度模型、科目确定键的复杂度，以及内部交易协同凭证是否进入一期。</p></details>
+<details><summary>3. 会计准则与币种：仅中国准则 + 人民币，还是 IFRS / 多币种平行核算？</summary><p>决定是否需要多账簿平行过账与折算规则。</p></details>
+<details><summary>4. 成本核算深度：是否启用标准成本与实际成本差异、物料分类账式月结？</summary><p>决定生产模块是否需要差异类别分科目结算与月末实际成本还原。</p></details>
+<details><summary>5. 智能体边界：Agent 是否允许触发过账写操作？</summary><p>建议只读 + 写操作人工确认，需用户确认后写入 PRD 与权限设计。</p></details>
+</section>
+
+<!-- 12 -->
+<section id="s12">
+<h2>12. 参考来源</h2>
+<h3>SAP</h3>
+<ul class="src">
+<li>SAP Learning — 介绍自动科目确定：<a href="https://learning.sap.com/courses/cross-functional-customizing-in-sap-s-4hana-materials-management-zh/%E4%BB%8B%E7%BB%8D%E8%87%AA%E5%8A%A8%E7%A7%91%E7%9B%AE%E7%A1%AE%E5%AE%9A_a_3f984b9317ac_0_1786665505975_zh-CN" target="_blank">链接</a></li>
+<li>SAP Learning — 讨论通用日记账：<a href="https://learning.sap.com/courses/outlining-cost-management-and-profitability-analysis-zh/%E8%AE%A8%E8%AE%BA%E9%80%9A%E7%94%A8%E6%97%A5%E8%AE%B0%E8%B4%A6_f62cf151-5562-44f5-8ff6-df16fb232e94_zh-CN" target="_blank">链接</a></li>
+<li>SAP Learning — 间接费用成本会计中的价值流：<a href="https://learning.sap.com/courses/outlining-cost-management-and-profitability-analysis-zh/%E6%8F%8F%E8%BF%B0%E9%97%B4%E6%8E%A5%E8%B4%B9%E7%94%A8%E6%88%90%E6%9C%AC%E4%BC%9A%E8%AE%A1%E4%B8%AD%E7%9A%84%E4%BB%B7%E5%80%BC%E6%B5%81_f7582992-f2af-4095-be74-b74f2b6fb577_zh-CN" target="_blank">链接</a></li>
+<li>SAP Learning — CO-PA 中的其他实际过账：<a href="https://learning.sap.com/courses/profitability-analysis-in-sap-s-4hana-zh/%E8%AF%84%E4%BC%B0-co-pa-%E4%B8%AD%E7%9A%84%E5%85%B6%E4%BB%96%E5%AE%9E%E9%99%85%E8%BF%87%E8%B4%A6_b2c9de95-b015-47ec-8b42-c6cc5bafd069_zh-CN" target="_blank">链接</a></li>
+<li>SAP Help — SAP LUW：<a href="https://help.sap.com/saphelp_nwpi71/helpdata/DE/84/6273f7cbfbd211bdf10004ace6148f/content.htm" target="_blank">链接</a></li>
+<li>SAP Community — 物料凭证无相应会计凭证的原因与预防：<a href="https://community.sap.com/t5/enterprise-resource-planning-blogs-by-sap/mm-%E7%89%A9%E6%96%99%E5%87%AD%E8%AF%81%E6%B2%A1%E6%9C%89%E4%BA%A7%E7%94%9F%E7%9B%B8%E5%BA%94%E7%9A%84%E4%BC%9A%E8%AE%A1%E5%87%AD%E8%AF%81-%E4%B8%BA%E4%BB%80%E4%B9%88%E5%91%A2-%E6%80%8E%E4%B9%88%E9%A2%84%E9%98%B2/ba-p/13131799" target="_blank">链接</a></li>
+<li>FI–SD 集成 VKOA 流程解析：<a href="https://www.kelote.com/news/case/1055863064194322432" target="_blank">链接</a></li>
+<li>用友 — ERP 国产化研究（上）：SAP ERP 设计精华分析：<a href="https://yonyou.com/news/4701" target="_blank">链接</a></li>
+</ul>
+<h3>Oracle</h3>
+<ul class="src">
+<li>Oracle Docs — Work in Process Events（25C）：<a href="https://docs.oracle.com/en/cloud/saas/supply-chain-and-manufacturing/25c/fapma/work-in-process-events.html" target="_blank">链接</a></li>
+<li>Oracle EBS R12 子分类帐会计基础（SLA / AMB 机制说明）：<a href="https://www.udemy.com/course/oracle-ebs-r12-lh" target="_blank">链接</a></li>
+</ul>
+<h3>金蝶</h3>
+<ul class="src">
+<li>金蝶云星空 V7.5 新特性 — 不同单据合并生成总账凭证：<a href="https://www.kingdee-tj.com/news/338646829832998912" target="_blank">链接</a></li>
+<li>金蝶云星空 — 智能会计看板与定时自动生成凭证：<a href="https://huizhou-kingdee.com/index.php?id=3305" target="_blank">链接</a></li>
+<li>智能会计平台如何自动生成凭证并对账：<a href="https://www.maikingdee.com/insights/knowledge-20261026" target="_blank">链接</a></li>
+<li>金蝶云星空 — 暂估应付与凭证模板实践：<a href="https://club.kingdee.com/forum.php?mod=viewthread&amp;tid=1391433" target="_blank">链接</a></li>
+</ul>
+<h3>用友</h3>
+<ul class="src">
+<li>用友 BIP 实战课 — 事项分录入账配置（销售发票示例）：<a href="https://c2.yonyoucloud.com/yonbip-ec-link/rest/pub_article/yonbip/upesn/upesn/2888996/20260416/1124/41a8d6e4-b0d1-4ba6-a778-b322ee77af1f.html?language=zh_CN&amp;tenantId=qyic8c7o" target="_blank">链接</a></li>
+<li>用友成功社区 — 事项分录入账配置全流程：<a href="https://success.yonyou.com/community/askDetail?aId=2ecab83ea6e9f4e9d2424bb4a4f767bf254896c0a72c5454&amp;cid=97970563a237e994&amp;themeType=3" target="_blank">链接</a></li>
+<li>用友成功社区 — 科目对照设置流程：<a href="https://success.yonyou.com/community/askDetail?aId=db919fb946eebf24d028d23f6a54b9e744a7462dffd5f319&amp;themeType=3" target="_blank">链接</a></li>
+<li>NC Cloud 内部交易协同手册：<a href="https://ismcloud.yonyou.com/files/NCCloudInternalTradeSynergy.pdf" target="_blank">链接</a></li>
+<li>石钟控股案例（自动凭证率 96%、月结 15→5 天，厂商口径）：<a href="https://yonyou.com/news/7822" target="_blank">链接</a></li>
+<li>国机精工案例（凭证占比 94%、成本卷积 5–7→1 天，厂商口径）：<a href="https://yonyou.com/news/7570" target="_blank">链接</a></li>
+<li>穿透式监管成熟度分级（自动生成率 L2≥80% / L3≥90%）：<a href="https://www.yonyou.com/news/8248" target="_blank">链接</a></li>
+<li>YonSuite — 实时财务管控 6 项验收指标：<a href="https://www.yonsuite.com/erp/information/2261128361272.html" target="_blank">链接</a></li>
+<li>YonSuite — 四个验收口径与上线前提：<a href="https://www.yonsuite.com/erp/information/2261206811597.html" target="_blank">链接</a></li>
+</ul>
+<p class="small">本报告完 · 按 <code>agent.md</code> §13 格式交付 · 未执行 Git 提交</p>
+</section>
+</main>
+
+<button id="toTop" title="回到顶部">↑</button>
+<script>
+(function(){
+  var links = Array.prototype.slice.call(document.querySelectorAll('#sidebar nav a'));
+  var sections = links.map(function(a){return document.querySelector(a.getAttribute('href'));}).filter(Boolean);
+  var topBtn = document.getElementById('toTop');
+  function onScroll(){
+    var y = window.scrollY || document.documentElement.scrollTop;
+    topBtn.style.display = y > 400 ? 'block' : 'none';
+    var current = null;
+    for (var i=0;i<sections.length;i++){
+      if (sections[i].getBoundingClientRect().top <= 120) current = sections[i];
+    }
+    links.forEach(function(a){a.classList.remove('active');});
+    if (current){
+      var exact = links.filter(function(a){return a.getAttribute('href') === '#'+current.id;})[0];
+      if (exact) exact.classList.add('active');
+      var parentH2 = current.closest('section');
+      if (parentH2 && parentH2.id !== current.id){
+        var parentLink = links.filter(function(a){return a.getAttribute('href') === '#'+parentH2.id;})[0];
+        if (parentLink) parentLink.classList.add('active');
+      }
+    }
+  }
+  window.addEventListener('scroll', onScroll, {passive:true});
+  onScroll();
+  topBtn.addEventListener('click', function(){window.scrollTo({top:0,behavior:'smooth'});});
+})();
+</script>
+</body>
+</html>
