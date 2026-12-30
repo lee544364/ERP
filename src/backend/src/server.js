@@ -3,7 +3,8 @@ import { closeDatabase, db, dbClient, initializeDatabase } from './db.js';
 import { AppError, asyncRoute, errorHandler, fail } from './errors.js';
 import { currentPeriod, moneyFromCents, utcDate } from './accounting.js';
 import { getInventory } from './inventory.js';
-import { adjustInventory, completeProductionOrder, createMaster, createProductionOrder, createPurchaseOrder, createSalesOrder, issueProductionOrder, listMasters, receivePurchaseOrder, shipSalesOrder } from './operations.js';
+import { adjustInventory, completeProductionOrder, confirmProductionActivity, createMaster, createProductionOrder, createPurchaseOrder, createSalesOrder, deliverSalesOrder, invoicePurchaseOrder, invoiceSalesOrder, issueProductionOrder, listMasters, receivePurchaseOrder, shipSalesOrder } from './operations.js';
+import { closeAccountingPeriod, createManualVoucher, createCashDocument, createCostCenter, createInternalOrder, createWorkCenter, getAccountLedger, getCostAnalysis, getPeriodCloseRuns, getTrialBalance, listAccounts, listCostCenters, listSubledgerItems, listWorkCenters, openNextPeriod, runPeriodClose } from './finance.js';
 import { masterSchemas, orderSchemas, parse } from './validation.js';
 
 await initializeDatabase();
@@ -74,8 +75,10 @@ app.post('/api/orders/purchase', asyncRoute(async (request, response) => {
   response.status(201).json({ code: 'CREATED', data: { id: await createPurchaseOrder(data) } });
 }));
 app.post('/api/orders/purchase/:id/receive', asyncRoute(async (request, response) => {
-  response.json({ code: 'OK', data: await receivePurchaseOrder(idParam(request.params.id)) });
+  const input = parse(orderSchemas.execution, request.body ?? {});
+  response.json({ code: 'OK', data: await receivePurchaseOrder(idParam(request.params.id), input?.lines) });
 }));
+app.post('/api/orders/purchase/:id/invoice', asyncRoute(async (request, response) => { const input = parse(orderSchemas.execution, request.body ?? {}); response.json({ code: 'OK', data: await invoicePurchaseOrder(idParam(request.params.id), input?.lines) }); }));
 app.post('/api/orders/sales', asyncRoute(async (request, response) => {
   const data = parse(orderSchemas.sales, request.body);
   response.status(201).json({ code: 'CREATED', data: { id: await createSalesOrder(data) } });
@@ -83,6 +86,8 @@ app.post('/api/orders/sales', asyncRoute(async (request, response) => {
 app.post('/api/orders/sales/:id/ship', asyncRoute(async (request, response) => {
   response.json({ code: 'OK', data: await shipSalesOrder(idParam(request.params.id)) });
 }));
+app.post('/api/orders/sales/:id/deliver', asyncRoute(async (request, response) => { const input = parse(orderSchemas.execution, request.body ?? {}); response.json({ code: 'OK', data: await deliverSalesOrder(idParam(request.params.id), input?.lines) }); }));
+app.post('/api/orders/sales/:id/invoice', asyncRoute(async (request, response) => { const input = parse(orderSchemas.execution, request.body ?? {}); response.json({ code: 'OK', data: await invoiceSalesOrder(idParam(request.params.id), input?.lines) }); }));
 app.post('/api/orders/production', asyncRoute(async (request, response) => {
   const data = parse(orderSchemas.production, request.body);
   response.status(201).json({ code: 'CREATED', data: { id: await createProductionOrder(data) } });
@@ -90,9 +95,27 @@ app.post('/api/orders/production', asyncRoute(async (request, response) => {
 app.post('/api/orders/production/:id/issue', asyncRoute(async (request, response) => {
   response.json({ code: 'OK', data: await issueProductionOrder(idParam(request.params.id)) });
 }));
+app.post('/api/orders/production/:id/confirm', asyncRoute(async (request, response) => { const input = parse(orderSchemas.confirmation, request.body); response.json({ code: 'OK', data: await confirmProductionActivity(idParam(request.params.id), input) }); }));
 app.post('/api/orders/production/:id/complete', asyncRoute(async (request, response) => {
   response.json({ code: 'OK', data: await completeProductionOrder(idParam(request.params.id)) });
 }));
+
+app.get('/api/finance/accounts', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listAccounts(String(request.query.period ?? utcDate().slice(0,7))) })));
+app.get('/api/finance/trial-balance', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getTrialBalance(String(request.query.period ?? utcDate().slice(0,7))) })));
+app.get('/api/finance/ledger/:accountCode', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getAccountLedger(request.params.accountCode, String(request.query.period ?? utcDate().slice(0,7))) })));
+app.get('/api/finance/subledger', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listSubledgerItems({ partyType: request.query.partyType, status: request.query.status }) })));
+app.post('/api/finance/vouchers', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createManualVoucher(parse(orderSchemas.manualVoucher, request.body)) })));
+app.post('/api/finance/cash-documents', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createCashDocument(parse(orderSchemas.cashDocument, request.body)) })));
+app.get('/api/finance/cost-centers', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listCostCenters() })));
+app.post('/api/finance/cost-centers', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: { id: await createCostCenter(parse(orderSchemas.costCenter, request.body)) } })));
+app.get('/api/finance/work-centers', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listWorkCenters(request.query.itemId ? idParam(request.query.itemId) : null) })));
+app.post('/api/finance/work-centers', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: { id: await createWorkCenter(parse(orderSchemas.workCenter, request.body)) } })));
+app.post('/api/finance/internal-orders', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: { id: await createInternalOrder(parse(orderSchemas.internalOrder, request.body)) } })));
+app.get('/api/finance/cost-analysis', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getCostAnalysis(String(request.query.period ?? utcDate().slice(0,7))) })));
+app.get('/api/finance/period-close/runs', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await getPeriodCloseRuns() })));
+app.post('/api/finance/period-close/:period/run', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await runPeriodClose(request.params.period) })));
+app.post('/api/finance/period-close/:period/close', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await closeAccountingPeriod(request.params.period) })));
+app.post('/api/finance/period-close/open-next', asyncRoute(async (_request, response) => response.status(201).json({ code: 'CREATED', data: await openNextPeriod() })));
 
 app.get('/api/vouchers', asyncRoute(async (request, response) => {
   const requestedLimit = Number(request.query.limit ?? 50);

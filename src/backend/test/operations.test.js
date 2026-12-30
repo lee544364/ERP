@@ -16,6 +16,11 @@ let createProductionOrder;
 let issueProductionOrder;
 let completeProductionOrder;
 let adjustInventory;
+let invoicePurchaseOrder;
+let deliverSalesOrder;
+let invoiceSalesOrder;
+let createCashDocument;
+let runPeriodClose;
 
 before(async () => {
   temporaryDirectory = await mkdtemp(join(tmpdir(), 'erp-agent-mvp-'));
@@ -24,6 +29,9 @@ before(async () => {
   ({ db, closeDatabase, initializeDatabase } = database);
   const operations = await import('../src/operations.js');
   ({ createPurchaseOrder, receivePurchaseOrder, createSalesOrder, shipSalesOrder, createProductionOrder, issueProductionOrder, completeProductionOrder, adjustInventory } = operations);
+  ({ invoicePurchaseOrder, deliverSalesOrder, invoiceSalesOrder } = operations);
+  const finance = await import('../src/finance.js');
+  ({ createCashDocument, runPeriodClose } = finance);
   await initializeDatabase();
 });
 
@@ -111,4 +119,24 @@ test('inventory write-off uses the moving-average cost and posts the same value'
     WHERE e.event_type='ADJUSTMENT_OUT'`);
   assert.equal(Number(voucher.rows[0].debit), expectedCost);
   assert.equal(Number(voucher.rows[0].credit), expectedCost);
+});
+
+test('purchase invoice matches received quantity and customer receipt clears AR', async () => {
+  const purchaseId = await createPurchaseOrder({ supplierId: 1, warehouseId: 1, lines: [{ itemId: 1, quantity: 3, unitPrice: 8 }] });
+  const purchaseLine = (await db.query('SELECT id FROM purchase_order_lines WHERE order_id=?',[purchaseId])).rows[0];
+  await receivePurchaseOrder(purchaseId, [{ lineId: Number(purchaseLine.id), quantity: 2 }]);
+  const purchaseInvoice = await invoicePurchaseOrder(purchaseId, [{ lineId: Number(purchaseLine.id), quantity: 2 }]);
+  assert.equal(purchaseInvoice.amountCents, 1600);
+  const salesId = await createSalesOrder({ customerId: 1, warehouseId: 1, lines: [{ itemId: 2, quantity: 1, unitPrice: 40 }] });
+  await deliverSalesOrder(salesId); await invoiceSalesOrder(salesId);
+  const openItem = (await db.query("SELECT id FROM subledger_items WHERE party_type='CUSTOMER' AND party_id=1 ORDER BY id DESC LIMIT 1")).rows[0];
+  const cash = await createCashDocument({ direction:'RECEIPT', partyType:'CUSTOMER', partyId:1, bankAccountCode:'1002', items:[{subledgerItemId:Number(openItem.id),amount:40}] });
+  assert.equal(cash.amountCents,4000);
+  const cleared = (await db.query('SELECT status,open_amount_cents FROM subledger_items WHERE id=?',[openItem.id])).rows[0];
+  assert.equal(cleared.status,'CLEARED'); assert.equal(Number(cleared.open_amount_cents),0);
+});
+
+test('month-end run creates a successful balanced close run', async () => {
+  const result = await runPeriodClose(new Date().toISOString().slice(0,7));
+  assert.equal(result.checks.every((check) => check.passed), true); assert.ok(result.runNo.startsWith('CLOSE-'));
 });

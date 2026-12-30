@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { DatabaseSync } from 'node:sqlite';
 import mysql from 'mysql2/promise';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -94,17 +94,60 @@ export const db = {
 
 export const dbClient = client;
 
-async function executeScript(path) {
+async function executeScript(path, executor = db) {
   const sql = await readFile(path, 'utf8');
   const statements = sql.split(';').map((statement) => statement.trim()).filter(Boolean);
-  for (const statement of statements) await db.query(statement);
+  for (const statement of statements) await executor.query(statement);
+}
+
+async function applyPendingMigrations() {
+  const migrationDirectory = join(projectRoot, 'src/database', client, 'migrations');
+  const migrations = (await readdir(migrationDirectory)).filter((name) => /^V\d+__.*\.sql$/.test(name)).sort();
+  const applied = await db.query('SELECT version FROM schema_migrations');
+  const appliedVersions = new Set(applied.rows.map((row) => row.version));
+  for (const fileName of migrations) {
+    const version = fileName.match(/^V\d+/)[0];
+    if (appliedVersions.has(version)) continue;
+    await executeScript(join(migrationDirectory, fileName));
+    if (version !== 'V001' && version !== 'V002') {
+      await db.query('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', [version, new Date().toISOString().slice(0, 19).replace('T', ' ')]);
+    }
+  }
+}
+
+async function seedCurrentConfiguration() {
+  await executeScript(join(projectRoot, 'src/database', client, 'seed-config.sql'));
+}
+
+async function backfillAccountingLedger() {
+  const existing = await db.query('SELECT COUNT(*) AS count FROM account_period_balances');
+  if (Number(existing.rows[0]?.count ?? 0) > 0) return;
+  const lines = await db.query(`SELECT vl.account_code, v.voucher_date, SUM(vl.debit_cents) AS debit_cents, SUM(vl.credit_cents) AS credit_cents
+    FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id WHERE v.status='POSTED' GROUP BY vl.account_code, v.voucher_date`);
+  for (const row of lines.rows) {
+    const period = String(row.voucher_date).slice(0, 7);
+    const debit = Number(row.debit_cents ?? 0);
+    const credit = Number(row.credit_cents ?? 0);
+    const normal = await db.query('SELECT normal_balance FROM gl_accounts WHERE account_code=?', [row.account_code]);
+    const closing = (normal.rows[0]?.normal_balance === 'CREDIT' ? credit - debit : debit - credit);
+    const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    await db.query('INSERT INTO account_period_balances (account_code, period_code, debit_cents, credit_cents, closing_balance_cents, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [row.account_code, period, debit, credit, closing, now, now]);
+  }
+}
+
+async function backfillProductionCosts() {
+  const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  await db.query(`INSERT INTO production_order_costs (production_order_id, actual_material_cents, receipt_value_cents, settlement_status, updated_at)
+    SELECT p.id, p.issued_cost_cents, CASE WHEN p.status='COMPLETED' THEN ROUND(i.standard_cost_cents*p.completed_quantity) ELSE 0 END,
+    CASE WHEN p.status='COMPLETED' THEN 'OPEN' ELSE 'OPEN' END, ? FROM production_orders p JOIN items i ON i.id=p.output_item_id
+    WHERE NOT EXISTS (SELECT 1 FROM production_order_costs c WHERE c.production_order_id=p.id)`, [now]);
 }
 
 export async function initializeDatabase() {
   let initialized = false;
   try {
-    const result = await db.query('SELECT version FROM schema_migrations LIMIT 1');
-    initialized = result.rows.length > 0;
+    await db.query('SELECT version FROM schema_migrations LIMIT 1');
+    initialized = true;
   } catch (error) {
     const missingTable = client === 'sqlite'
       ? String(error.message).includes('no such table')
@@ -112,8 +155,12 @@ export async function initializeDatabase() {
     if (!missingTable) throw error;
   }
   if (!initialized) await executeScript(join(projectRoot, 'src/database', client, 'init.sql'));
+  else await applyPendingMigrations();
+  await seedCurrentConfiguration();
   const seeded = await db.query('SELECT COUNT(*) AS count FROM items');
   if (Number(seeded.rows[0]?.count ?? 0) === 0) await executeScript(join(projectRoot, 'src/database', client, 'seed-demo.sql'));
+  await backfillProductionCosts();
+  await backfillAccountingLedger();
 }
 
 export async function closeDatabase() {

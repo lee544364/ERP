@@ -11,27 +11,36 @@ const monthStart = `${today.slice(0, 7)}-01`;
 const monthEndDate = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).toISOString().slice(0, 10);
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
-function schemaFor(client) {
+function schemaFor(client, version = 'V002', minVersion = 'V001') {
   const statements = client === 'sqlite' ? ['PRAGMA foreign_keys = ON;'] : [];
   statements.push(client === 'sqlite'
     ? `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL);`
     : `CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(32) PRIMARY KEY, applied_at DATETIME NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`);
   for (const [name, definition] of Object.entries(tables)) {
+    const since = definition.since ?? 'V001';
+    if (since > version || since < minVersion) continue;
     const body = client === 'sqlite' ? definition.sqlite : definition.sql;
     const suffix = client === 'mysql' ? ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4' : '';
     statements.push(`CREATE TABLE IF NOT EXISTS ${name} (${body})${suffix};`);
   }
   const indexes = [
-    ['idx_purchase_orders_status_date', 'purchase_orders(status, order_date)'],
-    ['idx_sales_orders_status_date', 'sales_orders(status, order_date)'],
-    ['idx_production_orders_status_date', 'production_orders(status, order_date)'],
-    ['idx_inventory_transactions_item_date', 'inventory_transactions(item_id, created_at)'],
-    ['idx_vouchers_date', 'vouchers(voucher_date)'],
-    ['idx_voucher_lines_account', 'voucher_lines(account_code, created_at)'],
+    ['V001', 'idx_purchase_orders_status_date', 'purchase_orders(status, order_date)'],
+    ['V001', 'idx_sales_orders_status_date', 'sales_orders(status, order_date)'],
+    ['V001', 'idx_production_orders_status_date', 'production_orders(status, order_date)'],
+    ['V001', 'idx_inventory_transactions_item_date', 'inventory_transactions(item_id, created_at)'],
+    ['V001', 'idx_vouchers_date', 'vouchers(voucher_date)'],
+    ['V001', 'idx_voucher_lines_account', 'voucher_lines(account_code, created_at)'],
+    ['V002', 'idx_account_balances_period', 'account_period_balances(period_code, account_code)'],
+    ['V002', 'idx_subledger_party_status', 'subledger_items(party_type, party_id, status)'],
+    ['V002', 'idx_voucher_dimension_type', 'voucher_dimensions(dimension_type, dimension_id)'],
+    ['V002', 'idx_production_confirmations_order', 'production_confirmations(production_order_id, confirmation_date)'],
   ];
-  for (const [name, target] of indexes) statements.push(client === 'sqlite'
+  for (const [indexVersion, name, target] of indexes) {
+    if (indexVersion > version || indexVersion < minVersion) continue;
+    statements.push(client === 'sqlite'
     ? `CREATE INDEX IF NOT EXISTS ${name} ON ${target};`
     : `CREATE INDEX ${name} ON ${target};`);
+  }
   return statements;
 }
 
@@ -81,16 +90,65 @@ function demoSql(client) {
   return statements;
 }
 
+function configurationSql(client) {
+  const statements = [];
+  const accounts = [
+    ['1002', '银行存款', 'ASSET', 'DEBIT', 'NONE', 0], ['1122', '应收账款', 'ASSET', 'DEBIT', 'CUSTOMER', 1],
+    ['1405', '库存商品', 'ASSET', 'DEBIT', 'NONE', 0], ['1408', '生产成本-WIP资产', 'ASSET', 'DEBIT', 'NONE', 0],
+    ['2202', '应付暂估/收货发票差异', 'LIABILITY', 'CREDIT', 'NONE', 0], ['2203', '应付账款', 'LIABILITY', 'CREDIT', 'SUPPLIER', 1],
+    ['3001', '期初权益', 'EQUITY', 'CREDIT', 'NONE', 0], ['5001', '主营业务成本', 'EXPENSE', 'DEBIT', 'NONE', 0],
+    ['5002', '生产订单在制成本', 'EXPENSE', 'DEBIT', 'NONE', 0], ['5101', '生产订单差异', 'EXPENSE', 'DEBIT', 'NONE', 0],
+    ['5108', '在制品变动', 'REVENUE', 'CREDIT', 'NONE', 0], ['5201', '作业活动分摊', 'EXPENSE', 'DEBIT', 'NONE', 0],
+    ['5301', '库存盘盈', 'REVENUE', 'CREDIT', 'NONE', 0], ['5302', '库存盘亏', 'EXPENSE', 'DEBIT', 'NONE', 0],
+    ['6001', '主营业务收入', 'REVENUE', 'CREDIT', 'NONE', 0], ['6101', '直接人工', 'EXPENSE', 'DEBIT', 'NONE', 0],
+    ['6201', '制造费用', 'EXPENSE', 'DEBIT', 'NONE', 0], ['6401', '管理费用', 'EXPENSE', 'DEBIT', 'NONE', 0],
+  ];
+  for (const [account, name, type, normal, control, openItem] of accounts) {
+    const conflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE account_name=VALUES(account_name)' : 'ON CONFLICT(account_code) DO NOTHING';
+    statements.push(`INSERT INTO gl_accounts (account_code, account_name, account_type, normal_balance, control_type, open_item_flag, active_flag, created_at, updated_at) VALUES ('${account}', '${name}', '${type}', '${normal}', '${control}', ${openItem}, 1, '${utc}', '${utc}') ${conflict};`);
+  }
+  const documentTypes = [
+    ['SA', '手工总账凭证', 'MANUAL_JOURNAL'], ['WE', '采购收货', 'PURCHASE_RECEIPT'], ['KR', '采购发票', 'PURCHASE_INVOICE'],
+    ['WN', '销售发货', 'SALES_SHIPMENT'], ['DR', '销售发票', 'SALES_INVOICE'], ['GI', '生产领料', 'PRODUCTION_ISSUE'],
+    ['GR', '生产完工入库', 'PRODUCTION_RECEIPT'], ['CO', '生产作业报工', 'PRODUCTION_ACTIVITY'], ['DZ', '客户收款', 'CUSTOMER_RECEIPT'],
+    ['KZ', '供应商付款', 'SUPPLIER_PAYMENT'], ['WI', '库存盘盈调整', 'ADJUSTMENT_IN'], ['WO', '库存盘亏调整', 'ADJUSTMENT_OUT'],
+    ['AA', '成本中心分摊', 'COST_ALLOCATION'], ['WIP', '在制品结转', 'WIP_SETTLEMENT'], ['UV', '生产订单差异结算', 'PRODUCTION_VARIANCE'],
+  ];
+  for (const [code, name, event] of documentTypes) {
+    const conflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE document_type_name=VALUES(document_type_name)' : 'ON CONFLICT(event_type) DO NOTHING';
+    statements.push(`INSERT INTO finance_document_types (document_type_code, document_type_name, event_type, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${event}', 1, '${utc}', '${utc}') ${conflict};`);
+  }
+  const costCenters = [
+    ['CC-MFG', '制造中心'], ['CC-SHARED', '共享服务中心'], ['CC-SALES', '销售中心'], ['CC-ADMIN', '管理中心'],
+  ];
+  for (const [code, name] of costCenters) {
+    const conflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE cost_center_name=VALUES(cost_center_name)' : 'ON CONFLICT(cost_center_code) DO NOTHING';
+    statements.push(`INSERT INTO cost_centers (cost_center_code, cost_center_name, valid_from, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${monthStart}', 1, '${utc}', '${utc}') ${conflict};`);
+  }
+  statements.push(`INSERT INTO work_centers (work_center_code, work_center_name, cost_center_id, labor_rate_cents_per_hour, overhead_rate_cents_per_hour, active_flag, created_at, updated_at) SELECT 'WC-ASM', '装配工位', id, 2400, 1200, 1, '${utc}', '${utc}' FROM cost_centers WHERE cost_center_code='CC-MFG' ${client === 'mysql' ? "ON DUPLICATE KEY UPDATE work_center_name=VALUES(work_center_name)" : 'ON CONFLICT(work_center_code) DO NOTHING'};`);
+  statements.push(`INSERT INTO product_routings (output_item_id, operation_code, operation_name, work_center_id, sequence_no, standard_minutes_per_unit, active_flag, created_at, updated_at) SELECT i.id, 'ASM-10', '装配与测试', w.id, 10, 30, 1, '${utc}', '${utc}' FROM items i JOIN work_centers w ON w.work_center_code='WC-ASM' WHERE i.code='FG-UNIT' ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE operation_name=VALUES(operation_name)' : 'ON CONFLICT(output_item_id, operation_code) DO NOTHING'};`);
+  const allocationRules = [['ALLOC-SHARED-MFG', 'CC-SHARED', 'CC-MFG', 7000], ['ALLOC-SHARED-SALES', 'CC-SHARED', 'CC-SALES', 2000], ['ALLOC-SHARED-ADMIN', 'CC-SHARED', 'CC-ADMIN', 1000]];
+  for (const [code, sender, receiver, percent] of allocationRules) {
+    statements.push(`INSERT INTO cost_allocation_rules (rule_code, sender_cost_center_id, receiver_cost_center_id, allocation_basis, allocation_percent_basis_points, active_flag, created_at, updated_at) SELECT '${code}', s.id, r.id, 'AMOUNT', ${percent}, 1, '${utc}', '${utc}' FROM cost_centers s CROSS JOIN cost_centers r WHERE s.cost_center_code='${sender}' AND r.cost_center_code='${receiver}' ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE allocation_percent_basis_points=VALUES(allocation_percent_basis_points)' : 'ON CONFLICT(rule_code) DO NOTHING'};`);
+  }
+  return statements;
+}
+
 async function output(client) {
   const dir = join(root, client);
   await mkdir(join(dir, 'migrations'), { recursive: true });
-  const schema = schemaFor(client);
+  const schema = schemaFor(client, 'V002');
+  const v2Schema = schemaFor(client, 'V002', 'V002').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
   const seedDict = dictionarySql(client);
   const demo = demoSql(client);
-  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\nINSERT INTO schema_migrations (version, applied_at) VALUES ('V001', '${utc}');\n`, 'utf8');
+  const config = configurationSql(client);
+  const migrationInsert1 = `INSERT INTO schema_migrations (version, applied_at) VALUES ('V001', '${utc}') ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE version=VALUES(version)' : 'ON CONFLICT(version) DO NOTHING'};`;
+  const migrationInsert2 = `INSERT INTO schema_migrations (version, applied_at) VALUES ('V002', '${utc}') ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE version=VALUES(version)' : 'ON CONFLICT(version) DO NOTHING'};`;
+  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${migrationInsert1}\n${migrationInsert2}\n`, 'utf8');
   await writeFile(join(dir, 'seed-dict.sql'), `${seedDict.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-demo.sql'), `${demo.join('\n')}\n`, 'utf8');
-  await writeFile(join(dir, 'migrations', 'V001__init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n`, 'utf8');
+  await writeFile(join(dir, 'seed-config.sql'), `${config.join('\n')}\n`, 'utf8');
+  await writeFile(join(dir, 'migrations', 'V002__fi_co_extension.sql'), `${v2Schema.join('\n')}\n${config.join('\n')}\n${migrationInsert2}\n`, 'utf8');
 }
 
 await Promise.all(['sqlite', 'mysql'].map(output));

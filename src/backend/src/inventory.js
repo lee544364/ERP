@@ -2,7 +2,7 @@ import { db } from './db.js';
 import { fail } from './errors.js';
 import { utcNow, postJournal } from './accounting.js';
 
-export async function applyInventory(tx, { eventType, itemId, warehouseId, quantityDelta, unitCostCents, sourceType, sourceId, summary, journalEventType, journalAmountCents }) {
+export async function applyInventory(tx, { eventType, itemId, warehouseId, quantityDelta, unitCostCents, sourceType, sourceId, summary, journalEventType, journalAmountCents, dimensions = [] }) {
   if (!Number.isFinite(quantityDelta) || quantityDelta === 0) fail(400, 'INVALID_QUANTITY', '库存数量必须大于零');
   const result = await tx.query('SELECT id, quantity, average_cost_cents FROM inventory_balances WHERE item_id = ? AND warehouse_id = ? LIMIT 1', [itemId, warehouseId]);
   const current = result.rows[0];
@@ -27,7 +27,7 @@ export async function applyInventory(tx, { eventType, itemId, warehouseId, quant
 
   if (journalEventType) {
     const journalAmount = journalAmountCents ?? Math.round(Math.abs(quantityDelta) * transactionCost);
-    await postJournal(tx, { eventType: journalEventType, sourceType, sourceId, amountCents: journalAmount, summary, itemId, warehouseId });
+    await postJournal(tx, { eventType: journalEventType, sourceType, sourceId, amountCents: journalAmount, summary, itemId, warehouseId, dimensions });
   }
   return { quantity: nextQuantity, averageCostCents: nextCost, transactionCostCents: transactionCost };
 }

@@ -1,6 +1,6 @@
 import { db } from './db.js';
 import { fail } from './errors.js';
-import { utcNow, utcDate, documentNo, moneyCents, postJournal } from './accounting.js';
+import { utcNow, utcDate, documentNo, moneyCents, numericSourceId, postJournal } from './accounting.js';
 import { applyInventory } from './inventory.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
@@ -92,58 +92,162 @@ export async function createProductionOrder(input) {
     await assertRefs(tx, 'warehouses', input.warehouseId, 'warehouse');
     const boms = await rows(tx, 'SELECT id FROM bills_of_material WHERE output_item_id=? AND active_flag=1 ORDER BY id DESC LIMIT 1', [input.outputItemId]);
     if (!boms.length) fail(400, 'BOM_NOT_FOUND', '该产成品尚未配置有效 BOM');
+    const components = await rows(tx, `SELECT bl.component_item_id, bl.quantity_per_unit, COALESCE(ib.average_cost_cents, i.standard_cost_cents) AS unit_cost_cents
+      FROM bill_of_material_lines bl JOIN items i ON i.id=bl.component_item_id LEFT JOIN inventory_balances ib ON ib.item_id=i.id AND ib.warehouse_id=? WHERE bl.bom_id=?`, [input.warehouseId, boms[0].id]);
+    const route = await rows(tx, `SELECT pr.id, pr.standard_minutes_per_unit, wc.labor_rate_cents_per_hour, wc.overhead_rate_cents_per_hour
+      FROM product_routings pr JOIN work_centers wc ON wc.id=pr.work_center_id WHERE pr.output_item_id=? AND pr.active_flag=1 AND wc.active_flag=1`, [input.outputItemId]);
+    const plannedMaterial = components.reduce((sum, part) => sum + Math.round(Number(part.quantity_per_unit) * input.quantity * Number(part.unit_cost_cents ?? 0)), 0);
+    const plannedMinutes = route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity, 0);
+    const plannedLabor = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.labor_rate_cents_per_hour), 0));
+    const plannedOverhead = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.overhead_rate_cents_per_hour), 0));
     const now = utcNow();
     const orderNo = documentNo('MO');
     const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), now, now]);
+    await tx.query('INSERT INTO production_order_costs (production_order_id, planned_material_cents, planned_labor_cents, planned_overhead_cents, updated_at) VALUES (?, ?, ?, ?, ?)', [order.insertId, plannedMaterial, plannedLabor, plannedOverhead, now]);
     return order.insertId;
   });
 }
 
-export async function receivePurchaseOrder(orderId) {
+export async function receivePurchaseOrder(orderId, requestedLines = null) {
   return db.transaction(async (tx) => {
     const orders = await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
     const order = orders[0];
     if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '采购订单已完成或取消');
     const lines = await rows(tx, 'SELECT * FROM purchase_order_lines WHERE order_id=? ORDER BY id', [orderId]);
+    const lineById = new Map(lines.map((line) => [Number(line.id), line]));
+    const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.ordered_quantity) - Number(line.received_quantity) })).filter((line) => line.quantity > 0);
+    if (new Set(quantities.map((line) => Number(line.lineId))).size !== quantities.length) fail(400, 'DUPLICATE_ORDER_LINE', '同一订单行不能在一次收货中重复填写');
+    if (!quantities.length) fail(409, 'ORDER_ALREADY_RECEIVED', '采购订单没有待收货数量');
+    const receiptNo = documentNo('GR');
+    const now = utcNow();
+    const receipt = await tx.query('INSERT INTO purchase_receipts (receipt_no, purchase_order_id, warehouse_id, receipt_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [receiptNo, orderId, order.warehouse_id, utcDate(), 'POSTED', now, now]);
     let total = 0;
-    for (const line of lines) {
+    for (const requested of quantities) {
+      const line = lineById.get(Number(requested.lineId));
+      if (!line) fail(400, 'PURCHASE_LINE_NOT_FOUND', `采购订单 ${order.order_no} 不包含行 ${requested.lineId}`);
       const outstanding = Number(line.ordered_quantity) - Number(line.received_quantity);
-      if (outstanding <= 0) continue;
-      const amount = Math.round(outstanding * Number(line.unit_price_cents));
-      await applyInventory(tx, { eventType: 'PURCHASE_RECEIPT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: outstanding, unitCostCents: Number(line.unit_price_cents), sourceType: 'PURCHASE_LINE', sourceId: line.id, journalEventType: 'PURCHASE_RECEIPT', summary: `采购收货 ${order.order_no}` });
-      await tx.query('UPDATE purchase_order_lines SET received_quantity=?, updated_at=? WHERE id=?', [line.ordered_quantity, utcNow(), line.id]);
+      const received = Number(requested.quantity);
+      if (received > outstanding + 0.0001) fail(409, 'RECEIPT_OVER_ORDER', `物料 ${line.item_id} 收货数量超过订单未收数量`);
+      const amount = Math.round(received * Number(line.unit_price_cents));
+      const receiptLine = await tx.query('INSERT INTO purchase_receipt_lines (receipt_id, purchase_order_line_id, item_id, received_quantity, unit_cost_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [receipt.insertId, line.id, line.item_id, received, line.unit_price_cents, now]);
+      await applyInventory(tx, { eventType: 'PURCHASE_RECEIPT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: received, unitCostCents: Number(line.unit_price_cents), sourceType: 'PURCHASE_LINE', sourceId: receiptLine.insertId, journalEventType: 'PURCHASE_RECEIPT', summary: `采购收货 ${order.order_no}` });
+      await tx.query('UPDATE purchase_order_lines SET received_quantity=received_quantity+?, updated_at=? WHERE id=?', [received, now, line.id]);
       total += amount;
     }
-    if (total <= 0) fail(409, 'ORDER_ALREADY_RECEIVED', '采购订单没有待收货数量');
-    await tx.query('UPDATE purchase_orders SET status=?, updated_at=? WHERE id=?', ['COMPLETED', utcNow(), orderId]);
-    return { orderNo: order.order_no, amountCents: total };
+    const updatedLines = await rows(tx, 'SELECT ordered_quantity, received_quantity FROM purchase_order_lines WHERE order_id=?', [orderId]);
+    const completed = updatedLines.every((line) => Number(line.received_quantity) >= Number(line.ordered_quantity) - 0.0001);
+    await tx.query('UPDATE purchase_orders SET status=?, updated_at=? WHERE id=?', [completed ? 'COMPLETED' : 'PARTIAL', now, orderId]);
+    return { orderNo: order.order_no, receiptNo, amountCents: total, status: completed ? 'COMPLETED' : 'PARTIAL' };
   });
 }
 
-export async function shipSalesOrder(orderId) {
+export async function invoicePurchaseOrder(orderId, requestedLines = null) {
+  return db.transaction(async (tx) => {
+    const orders = await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [orderId]);
+    if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
+    const order = orders[0];
+    const lines = await rows(tx, `SELECT l.*, COALESCE((SELECT SUM(i.invoiced_quantity) FROM purchase_invoice_lines i WHERE i.purchase_order_line_id=l.id),0) AS invoiced_quantity FROM purchase_order_lines l WHERE l.order_id=? ORDER BY l.id`, [orderId]);
+    const byId = new Map(lines.map((line) => [Number(line.id), line]));
+    const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.received_quantity) - Number(line.invoiced_quantity) })).filter((line) => line.quantity > 0);
+    if (!quantities.length) fail(409, 'NOTHING_TO_INVOICE', '没有已收货且未开票数量');
+    if (new Set(quantities.map((line) => Number(line.lineId))).size !== quantities.length) fail(400, 'DUPLICATE_ORDER_LINE', '同一订单行不能重复开票');
+    let total = 0;
+    for (const item of quantities) {
+      const line = byId.get(Number(item.lineId));
+      if (!line) fail(400, 'PURCHASE_LINE_NOT_FOUND', '采购订单行不存在');
+      if (Number(item.quantity) > Number(line.received_quantity) - Number(line.invoiced_quantity) + 0.0001) fail(409, 'INVOICE_OVER_RECEIPT', '采购发票数量不能超过已收货未开票数量');
+      total += Math.round(Number(item.quantity) * Number(line.unit_price_cents));
+    }
+    const invoiceNo = documentNo('PI'); const date = utcDate(); const sourceId = numericSourceId();
+    const voucher = await postJournal(tx, { eventType: 'PURCHASE_INVOICE', sourceType: 'PURCHASE_INVOICE', sourceId, amountCents: total, summary: `采购发票 ${invoiceNo} / ${order.order_no}`, date, journalLines: [
+      { line_no: 1, account_code: '2202', account_name: '应付暂估', side: 'DEBIT', amountCents: total },
+      { line_no: 2, account_code: '2203', account_name: '应付账款', side: 'CREDIT', amountCents: total },
+    ] });
+    const invoice = await tx.query('INSERT INTO purchase_invoices (invoice_no, supplier_id, purchase_order_id, invoice_date, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [invoiceNo, order.supplier_id, orderId, date, total, voucher.id, 'POSTED', utcNow()]);
+    for (const item of quantities) { const line = byId.get(Number(item.lineId)); const receiptValue = Math.round(Number(item.quantity) * Number(line.unit_price_cents)); await tx.query('INSERT INTO purchase_invoice_lines (invoice_id, purchase_order_line_id, invoiced_quantity, unit_price_cents, receipt_value_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [invoice.insertId, line.id, item.quantity, line.unit_price_cents, receiptValue, utcNow()]); }
+    const due = new Date(`${date}T00:00:00Z`); due.setUTCDate(due.getUTCDate()+30);
+    await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['SUPPLIER', order.supplier_id, 'KR', invoice.insertId, voucher.id, 'CNY', total, total, due.toISOString().slice(0,10), 'OPEN', utcNow(), utcNow()]);
+    return { invoiceNo, amountCents: total, voucherNo: voucher.voucher_no };
+  });
+}
+
+export async function deliverSalesOrder(orderId, requestedLines = null) {
   return db.transaction(async (tx) => {
     const orders = await rows(tx, 'SELECT * FROM sales_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '销售订单不存在');
     const order = orders[0];
     if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '销售订单已完成或取消');
     const lines = await rows(tx, 'SELECT * FROM sales_order_lines WHERE order_id=? ORDER BY id', [orderId]);
-    let total = 0;
-    for (const line of lines) {
+    const lineById = new Map(lines.map((line) => [Number(line.id), line]));
+    const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.ordered_quantity) - Number(line.shipped_quantity) })).filter((line) => line.quantity > 0);
+    if (!quantities.length) fail(409, 'ORDER_ALREADY_DELIVERED', '销售订单没有待发数量');
+    if (new Set(quantities.map((line) => Number(line.lineId))).size !== quantities.length) fail(400, 'DUPLICATE_ORDER_LINE', '同一订单行不能在一次交付中重复填写');
+    const now = utcNow();
+    const deliveryNo = documentNo('DLV');
+    const delivery = await tx.query('INSERT INTO sales_deliveries (delivery_no, sales_order_id, warehouse_id, delivery_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [deliveryNo, orderId, order.warehouse_id, utcDate(), 'POSTED', now, now]);
+    let deliveredQty = 0;
+    for (const requested of quantities) {
+      const line = lineById.get(Number(requested.lineId));
+      if (!line) fail(400, 'SALES_LINE_NOT_FOUND', `销售订单 ${order.order_no} 不包含行 ${requested.lineId}`);
       const outstanding = Number(line.ordered_quantity) - Number(line.shipped_quantity);
-      if (outstanding <= 0) continue;
+      const delivered = Number(requested.quantity);
+      if (delivered > outstanding + 0.0001) fail(409, 'DELIVERY_OVER_ORDER', `物料 ${line.item_id} 发货数量超过订单未发数量`);
       const balance = await rows(tx, 'SELECT average_cost_cents FROM inventory_balances WHERE item_id=? AND warehouse_id=?', [line.item_id, order.warehouse_id]);
       if (!balance.length || Number(balance[0].average_cost_cents) <= 0) fail(409, 'COST_NOT_AVAILABLE', `物料 ${line.item_id} 没有可用库存成本`);
-      await applyInventory(tx, { eventType: 'SALES_SHIPMENT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: -outstanding, unitCostCents: Number(balance[0].average_cost_cents), sourceType: 'SALES_LINE', sourceId: line.id, journalEventType: 'SALES_SHIPMENT', summary: `销售出库结转成本 ${order.order_no}` });
-      const revenue = Math.round(outstanding * Number(line.unit_price_cents));
-      await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId: line.id, amountCents: revenue, summary: `销售订单开票确认 ${order.order_no}` });
-      await tx.query('UPDATE sales_order_lines SET shipped_quantity=?, updated_at=? WHERE id=?', [line.ordered_quantity, utcNow(), line.id]);
-      total += revenue;
+      const deliveryLine = await tx.query('INSERT INTO sales_delivery_lines (delivery_id, sales_order_line_id, item_id, delivered_quantity, unit_cost_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [delivery.insertId, line.id, line.item_id, delivered, balance[0].average_cost_cents, now]);
+      await applyInventory(tx, { eventType: 'SALES_SHIPMENT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: -delivered, unitCostCents: Number(balance[0].average_cost_cents), sourceType: 'SALES_LINE', sourceId: deliveryLine.insertId, journalEventType: 'SALES_SHIPMENT', summary: `销售交付结转成本 ${order.order_no}` });
+      await tx.query('UPDATE sales_order_lines SET shipped_quantity=shipped_quantity+?, updated_at=? WHERE id=?', [delivered, now, line.id]);
+      deliveredQty += delivered;
     }
-    if (total <= 0) fail(409, 'ORDER_ALREADY_SHIPPED', '销售订单没有待发货数量');
-    await tx.query('UPDATE sales_orders SET status=?, updated_at=? WHERE id=?', ['COMPLETED', utcNow(), orderId]);
-    return { orderNo: order.order_no, revenueCents: total };
+    const updated = await rows(tx, 'SELECT ordered_quantity, shipped_quantity FROM sales_order_lines WHERE order_id=?', [orderId]);
+    const complete = updated.every((line) => Number(line.shipped_quantity) >= Number(line.ordered_quantity) - 0.0001);
+    await tx.query('UPDATE sales_orders SET status=?, updated_at=? WHERE id=?', [complete ? 'COMPLETED' : 'PARTIAL', now, orderId]);
+    return { orderNo: order.order_no, deliveryNo, deliveredQuantity: deliveredQty, status: complete ? 'COMPLETED' : 'PARTIAL' };
   });
+}
+
+export async function invoiceSalesOrder(orderId, requestedLines = null) {
+  return db.transaction(async (tx) => {
+    const orders = await rows(tx, 'SELECT * FROM sales_orders WHERE id=?', [orderId]);
+    if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '销售订单不存在');
+    const order = orders[0];
+    const lines = await rows(tx, `SELECT l.*, COALESCE((SELECT SUM(i.invoiced_quantity) FROM sales_invoice_lines i WHERE i.sales_order_line_id=l.id),0) AS invoiced_quantity
+      FROM sales_order_lines l WHERE l.order_id=? ORDER BY l.id`, [orderId]);
+    const lineById = new Map(lines.map((line) => [Number(line.id), line]));
+    const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.shipped_quantity) - Number(line.invoiced_quantity) })).filter((line) => line.quantity > 0);
+    if (!quantities.length) fail(409, 'NOTHING_TO_INVOICE', '该订单没有已交付且未开票的数量');
+    if (new Set(quantities.map((line) => Number(line.lineId))).size !== quantities.length) fail(400, 'DUPLICATE_ORDER_LINE', '同一订单行不能在一张发票中重复填写');
+    let amountCents = 0;
+    for (const requested of quantities) {
+      const line = lineById.get(Number(requested.lineId));
+      if (!line) fail(400, 'SALES_LINE_NOT_FOUND', `销售订单 ${order.order_no} 不包含行 ${requested.lineId}`);
+      const unbilled = Number(line.shipped_quantity) - Number(line.invoiced_quantity);
+      if (requested.quantity > unbilled + 0.0001) fail(409, 'INVOICE_OVER_DELIVERY', '开票数量不能超过已交付未开票数量');
+      amountCents += Math.round(Number(requested.quantity) * Number(line.unit_price_cents));
+    }
+    const invoiceNo = documentNo('SI');
+    const sourceId = numericSourceId();
+    const date = utcDate();
+    const voucher = await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId, amountCents, summary: `销售发票 ${invoiceNo} / ${order.order_no}`, date, journalLines: [
+      { line_no: 1, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents },
+      { line_no: 2, account_code: '6001', account_name: '主营业务收入', side: 'CREDIT', amountCents },
+    ] });
+    const invoice = await tx.query('INSERT INTO sales_invoices (invoice_no, customer_id, sales_order_id, invoice_date, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [invoiceNo, order.customer_id, orderId, date, amountCents, voucher.id, 'POSTED', utcNow()]);
+    for (const requested of quantities) {
+      const line = lineById.get(Number(requested.lineId));
+      await tx.query('INSERT INTO sales_invoice_lines (invoice_id, sales_order_line_id, invoiced_quantity, unit_price_cents, created_at) VALUES (?, ?, ?, ?, ?)', [invoice.insertId, line.id, requested.quantity, line.unit_price_cents, utcNow()]);
+    }
+    const dueDate = new Date(`${date}T00:00:00Z`); dueDate.setUTCDate(dueDate.getUTCDate() + 30);
+    await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['CUSTOMER', order.customer_id, 'DR', invoice.insertId, voucher.id, 'CNY', amountCents, amountCents, dueDate.toISOString().slice(0, 10), 'OPEN', utcNow(), utcNow()]);
+    return { invoiceNo, amountCents, voucherNo: voucher.voucher_no };
+  });
+}
+
+export async function shipSalesOrder(orderId) {
+  const delivery = await deliverSalesOrder(orderId);
+  const invoice = await invoiceSalesOrder(orderId);
+  return { orderNo: delivery.orderNo, deliveryNo: delivery.deliveryNo, revenueCents: invoice.amountCents, invoiceNo: invoice.invoiceNo };
 }
 
 export async function issueProductionOrder(orderId) {
@@ -160,11 +264,47 @@ export async function issueProductionOrder(orderId) {
       const balance = await rows(tx, 'SELECT average_cost_cents FROM inventory_balances WHERE item_id=? AND warehouse_id=?', [line.component_item_id, order.warehouse_id]);
       const unitCost = Number(balance[0]?.average_cost_cents ?? 0);
       const amount = Math.round(quantity * unitCost);
-      await applyInventory(tx, { eventType: 'PRODUCTION_ISSUE', itemId: line.component_item_id, warehouseId: order.warehouse_id, quantityDelta: -quantity, unitCostCents: unitCost, sourceType: `PROD_${order.id}`, sourceId: line.line_id, journalEventType: 'PRODUCTION_ISSUE', summary: `生产领料 ${order.order_no}` });
+      await applyInventory(tx, { eventType: 'PRODUCTION_ISSUE', itemId: line.component_item_id, warehouseId: order.warehouse_id, quantityDelta: -quantity, unitCostCents: unitCost, sourceType: `PROD_${order.id}`, sourceId: line.line_id, journalEventType: 'PRODUCTION_ISSUE', summary: `生产领料 ${order.order_no}`, dimensions: [{ type: 'PRODUCTION_ORDER', id: order.id, code: order.order_no, name: `生产订单 ${order.order_no}` }] });
       cost += amount;
     }
     await tx.query('UPDATE production_orders SET issued_quantity=planned_quantity, issued_cost_cents=?, status=?, updated_at=? WHERE id=?', [cost, 'IN_PROGRESS', utcNow(), orderId]);
+    await tx.query('UPDATE production_order_costs SET actual_material_cents=?, updated_at=? WHERE production_order_id=?', [cost, utcNow(), orderId]);
     return { orderNo: order.order_no, issuedCostCents: cost };
+  });
+}
+
+export async function confirmProductionActivity(orderId, input) {
+  return db.transaction(async (tx) => {
+    const orders = await rows(tx, 'SELECT * FROM production_orders WHERE id=?', [orderId]);
+    if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '生产订单不存在');
+    const order = orders[0];
+    if (order.status !== 'IN_PROGRESS') fail(409, 'ORDER_NOT_EXECUTABLE', '只有已领料的生产订单可以报工');
+    const routes = await rows(tx, `SELECT pr.id, pr.output_item_id, pr.operation_code, pr.operation_name, pr.standard_minutes_per_unit,
+      wc.cost_center_id, wc.labor_rate_cents_per_hour, wc.overhead_rate_cents_per_hour, cc.cost_center_code, cc.cost_center_name
+      FROM product_routings pr JOIN work_centers wc ON wc.id=pr.work_center_id JOIN cost_centers cc ON cc.id=wc.cost_center_id
+      WHERE pr.id=? AND pr.output_item_id=? AND pr.active_flag=1 AND wc.active_flag=1`, [input.routingId, order.output_item_id]);
+    if (!routes.length) fail(400, 'ROUTING_NOT_FOUND', '工艺路线或工作中心不可用');
+    const route = routes[0];
+    const confirmed = await rows(tx, 'SELECT COALESCE(SUM(confirmed_quantity),0) AS quantity FROM production_confirmations WHERE production_order_id=? AND routing_id=?', [orderId, route.id]);
+    if (Number(confirmed[0].quantity) + input.quantity > Number(order.planned_quantity) + 0.0001) fail(409, 'CONFIRMATION_OVER_PLAN', '报工数量超过该工序的计划数量');
+    const laborCost = Math.round(input.laborMinutes / 60 * Number(route.labor_rate_cents_per_hour));
+    const overheadCost = Math.round(input.laborMinutes / 60 * Number(route.overhead_rate_cents_per_hour));
+    const totalCost = laborCost + overheadCost;
+    if (totalCost <= 0) fail(400, 'ACTIVITY_COST_ZERO', '工作中心费率必须大于零');
+    const confirmationNo = documentNo('CONF');
+    const sourceId = numericSourceId();
+    const now = utcNow();
+    const productionDimension = [{ type: 'PRODUCTION_ORDER', id: orderId, code: order.order_no, name: `生产订单 ${order.order_no}` }];
+    const costCenterDimension = [{ type: 'COST_CENTER', id: route.cost_center_id, code: route.cost_center_code, name: route.cost_center_name }];
+    const journalLines = [
+      { line_no: 1, account_code: '5002', account_name: '生产订单在制成本', side: 'DEBIT', amountCents: totalCost, dimensions: productionDimension },
+      { line_no: 2, account_code: '5201', account_name: '作业活动分摊', side: 'CREDIT', amountCents: laborCost, dimensions: costCenterDimension },
+      { line_no: 3, account_code: '6201', account_name: '制造费用', side: 'CREDIT', amountCents: overheadCost, dimensions: costCenterDimension },
+    ].filter((line) => line.amountCents > 0);
+    const voucher = await postJournal(tx, { eventType: 'PRODUCTION_ACTIVITY', sourceType: 'PRODUCTION_CONFIRMATION', sourceId, amountCents: totalCost, summary: `生产报工 ${order.order_no} / ${route.operation_name}`, date: input.confirmationDate ?? utcDate(), journalLines });
+    await tx.query('INSERT INTO production_confirmations (production_order_id, routing_id, confirmation_no, confirmed_quantity, labor_minutes, labor_cost_cents, overhead_cost_cents, voucher_id, confirmation_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [orderId, route.id, confirmationNo, input.quantity, input.laborMinutes, laborCost, overheadCost, voucher.id, input.confirmationDate ?? utcDate(), now]);
+    await tx.query('UPDATE production_order_costs SET actual_labor_cents=actual_labor_cents+?, actual_overhead_cents=actual_overhead_cents+?, updated_at=? WHERE production_order_id=?', [laborCost, overheadCost, now, orderId]);
+    return { confirmationNo, voucherNo: voucher.voucher_no, laborCostCents: laborCost, overheadCostCents: overheadCost };
   });
 }
 
@@ -174,10 +314,18 @@ export async function completeProductionOrder(orderId) {
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '生产订单不存在');
     const order = orders[0];
     if (order.status !== 'IN_PROGRESS') fail(409, 'ORDER_NOT_EXECUTABLE', '生产订单必须先完成领料');
-    const outputUnitCost = order.planned_quantity > 0 ? Math.round(Number(order.issued_cost_cents) / Number(order.planned_quantity)) : 0;
-    await applyInventory(tx, { eventType: 'PRODUCTION_RECEIPT', itemId: order.output_item_id, warehouseId: order.warehouse_id, quantityDelta: Number(order.planned_quantity), unitCostCents: outputUnitCost, sourceType: 'PRODUCTION_ORDER', sourceId: orderId, journalEventType: 'PRODUCTION_RECEIPT', journalAmountCents: Number(order.issued_cost_cents), summary: `生产完工入库 ${order.order_no}` });
+    const costRows = await rows(tx, 'SELECT * FROM production_order_costs WHERE production_order_id=?', [orderId]);
+    const costs = costRows[0];
+    const outputItem = await rows(tx, 'SELECT standard_cost_cents FROM items WHERE id=?', [order.output_item_id]);
+    const plannedUnitCost = Number(outputItem[0]?.standard_cost_cents ?? 0);
+    const actualCost = Number(costs.actual_material_cents) + Number(costs.actual_labor_cents) + Number(costs.actual_overhead_cents);
+    const receiptValue = plannedUnitCost > 0 ? Math.round(plannedUnitCost * Number(order.planned_quantity)) : actualCost;
+    const outputUnitCost = order.planned_quantity > 0 ? Math.round(receiptValue / Number(order.planned_quantity)) : 0;
+    const prodDimension = [{ type: 'PRODUCTION_ORDER', id: orderId, code: order.order_no, name: `生产订单 ${order.order_no}` }];
+    await applyInventory(tx, { eventType: 'PRODUCTION_RECEIPT', itemId: order.output_item_id, warehouseId: order.warehouse_id, quantityDelta: Number(order.planned_quantity), unitCostCents: outputUnitCost, sourceType: 'PRODUCTION_ORDER', sourceId: orderId, journalEventType: 'PRODUCTION_RECEIPT', journalAmountCents: receiptValue, summary: `生产完工入库 ${order.order_no}`, dimensions: prodDimension });
     await tx.query('UPDATE production_orders SET completed_quantity=planned_quantity, status=?, updated_at=? WHERE id=?', ['COMPLETED', utcNow(), orderId]);
-    return { orderNo: order.order_no, producedQuantity: Number(order.planned_quantity), completedCostCents: Number(order.issued_cost_cents) };
+    await tx.query('UPDATE production_order_costs SET receipt_value_cents=?, updated_at=? WHERE production_order_id=?', [receiptValue, utcNow(), orderId]);
+    return { orderNo: order.order_no, producedQuantity: Number(order.planned_quantity), completedCostCents: actualCost, standardReceiptValueCents: receiptValue, varianceCents: actualCost - receiptValue };
   });
 }
 
@@ -187,7 +335,7 @@ export async function adjustInventory(input) {
     const item = await rows(tx, 'SELECT id FROM items WHERE id=? AND active_flag=1', [input.itemId]);
     if (!item.length) fail(400, 'ITEM_NOT_FOUND', '物料不存在或已停用');
     const eventType = input.direction === 'IN' ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT';
-    const sourceId = Date.now();
+    const sourceId = numericSourceId();
     let unitCostCents = moneyCents(input.unitCost);
     if (input.direction === 'OUT') {
       const balance = await rows(tx, 'SELECT average_cost_cents FROM inventory_balances WHERE item_id=? AND warehouse_id=?', [input.itemId, input.warehouseId]);
