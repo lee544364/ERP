@@ -22,7 +22,7 @@ function freePort() {
 }
 
 async function waitForServer(baseUrl, child, output) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  for (let attempt = 0; attempt < 160; attempt += 1) {
     if (child.exitCode !== null) throw new Error(`服务器提前退出：${output.join('')}`);
     try {
       const response = await fetch(`${baseUrl}/api/health`);
@@ -30,7 +30,7 @@ async function waitForServer(baseUrl, child, output) {
     } catch {
       // server not ready yet
     }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+    await new Promise((resolveWait) => setTimeout(resolveWait, 250));
   }
   throw new Error(`等待服务器启动超时：${output.join('')}`);
 }

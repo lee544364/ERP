@@ -23,7 +23,7 @@ const navItems = [
   ['dashboard', '总览'], ['masters', '主数据'], ['purchase', '采购订单'], ['purchasing', '采购协同'],
   ['sales', '销售订单'], ['salesops', '履约与回款'], ['production', '生产订单'], ['quality', '质量管理'],
   ['mrp', '计划 / MRP'], ['procurement', '采购申请'], ['inventory', '库存'], ['finance', 'FI / CO 月结'], ['vouchers', '财务凭证'],
-  ['warehouse', '仓储执行'], ['shopfloor', '生产现场'], ['mrpdeep', 'MRP 深化'], ['financedeep', '财务深化'], ['platform', '平台治理'],
+  ['warehouse', '仓储执行'], ['shopfloor', '生产现场'], ['mrpdeep', 'MRP 深化'], ['financedeep', '财务深化'], ['financeadv', '财务深化 II'], ['opsadv', '业财深化 II'], ['platform', '平台治理'],
 ];
 const qualityStatusLabels = { RESULTS_PENDING: '待录入结果', UD_PENDING: '待使用决策', ACCEPTED: '已接受', REJECTED: '已拒收', SCRAPPED: '已报废' };
 const creditStatusLabels = { OK: '正常', HOLD: '信用冻结', RELEASED: '已放行' };
@@ -34,8 +34,8 @@ const capaStatusLabels = { OPEN: '待开始', IN_PROGRESS: '进行中', VERIFIED
 const quoteStatusLabels = { SUBMITTED: '已报价', AWARDED: '已中标', REJECTED: '未中标' };
 const memoStatusLabels = { OPEN: '未核销', PARTIAL: '部分核销', APPLIED: '已核销' };
 const mrpStatusLabels = { PROPOSED: '建议', FIRMED: '已确认', CONVERTED: '已转换', CANCELLED: '已取消', OBSOLETE: '已失效' };
-const mrpTypeLabels = { PURCHASE_REQUISITION: '采购申请', PLANNED_ORDER: '计划生产订单' };
-const mrpExceptionLabels = { BOM_MISSING: '缺少 BOM', RELEASE_DATE_BEFORE_HORIZON: '下达日早于计划期', LOT_SPLIT: '批量拆分', BOM_COMPONENT_INACTIVE: '组件已停用' };
+const mrpTypeLabels = { PURCHASE_REQUISITION: '采购申请', PLANNED_ORDER: '计划生产订单', STOCK_TRANSFER: '库存调拨' };
+const mrpExceptionLabels = { BOM_MISSING: '缺少 BOM', RELEASE_DATE_BEFORE_HORIZON: '下达日早于计划期', LOT_SPLIT: '批量拆分', BOM_COMPONENT_INACTIVE: '组件已停用', INSIDE_TIME_FENCE: '时界内冻结', CAPACITY_DELAYED: '有限产能顺延' };
 const requisitionStatusLabels = { OPEN: '待转单', CONVERTED: '已转采购订单', CANCELLED: '已取消' };
 const addDaysText = (days) => { const value = new Date(); value.setDate(value.getDate() + days); return value.toISOString().slice(0, 10); };
 const money = (value) => new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', maximumFractionDigits: 2 }).format(Number(value ?? 0));
@@ -106,6 +106,8 @@ function App() {
         {page === 'shopfloor' && <ShopFloorPage data={data} run={run} />}
         {page === 'mrpdeep' && <MrpDeepPage data={data} run={run} />}
         {page === 'financedeep' && <FinanceDeepPage data={data} run={run} />}
+        {page === 'financeadv' && <FinanceAdvancedPage data={data} run={run} />}
+        {page === 'opsadv' && <OperationsAdvancedPage data={data} run={run} />}
         {page === 'platform' && <PlatformPage run={run} />}
       </div>
       <footer className="page-footer">ERP agent · MVP <span>业务执行即刻入账，单据和凭证双向可查</span></footer>
@@ -271,6 +273,9 @@ function OrderPage({ kind, title, data, dicts, run }) {
   const [price, setPrice] = useState('0');
   const [requestedDate, setRequestedDate] = useState('');
   const [confirmedDate, setConfirmedDate] = useState('');
+  const [currencyCode, setCurrencyCode] = useState('');
+  const [exchangeRate, setExchangeRate] = useState('');
+  const [invoiceTaxCode, setInvoiceTaxCode] = useState('');
   const rows = data[kind] ?? [];
   const partyItems = isPurchase ? (data.suppliers ?? []) : (data.customers ?? []);
   const itemItems = (data.items ?? []).filter((item) => isPurchase || item.item_type !== 'RAW');
@@ -283,7 +288,16 @@ function OrderPage({ kind, title, data, dicts, run }) {
       if (confirmedDate) line.confirmedDate = confirmedDate;
     }
     const body = { [isPurchase ? 'supplierId' : 'customerId']: Number(partyId), warehouseId: Number(warehouseId), lines: [line] };
+    if (currencyCode) { body.currencyCode = currencyCode; if (exchangeRate) body.exchangeRate = Number(exchangeRate); }
     run(() => api(`/orders/${kind}`, { method: 'POST', body }), `${title}已创建`);
+  };
+  const issueInvoice = async (row) => {
+    if (isPurchase || !invoiceTaxCode) { await run(() => api(`/orders/${kind}/${row.id}/invoice`, { method: 'POST' }), isPurchase ? '采购发票已过账' : '销售发票已过账'); return; }
+    await run(async () => {
+      const detail = await api(`/orders/sales/${row.id}/lines`);
+      const lines = (detail.lines ?? []).map((line) => ({ lineId: line.id, quantity: Math.max(0, Number(line.ordered_quantity) - Number(line.invoiced_quantity ?? 0)), taxCode: invoiceTaxCode })).filter((line) => line.quantity > 0.0001);
+      await api(`/orders/sales/${row.id}/invoice`, { method: 'POST', body: lines.length ? { lines } : {} });
+    }, '销售发票已过账');
   };
   return <>
     <SectionTitle title={title} description={isPurchase ? '订单、分批收货、发票校验与应付入账' : '订单、交货计划、分批交货、发票开具与收入成本分录'}>
@@ -310,12 +324,17 @@ function OrderPage({ kind, title, data, dicts, run }) {
             <Field label="客户要求交货日（可选）"><input type="date" value={requestedDate} onChange={(e) => setRequestedDate(e.target.value)} /></Field>
             <Field label="确认交货日（可选）"><input type="date" value={confirmedDate} onChange={(e) => setConfirmedDate(e.target.value)} /></Field>
           </div>}
+          <div className="form-row">
+            <Field label="外币币种（可选，留空 CNY）"><input maxLength="3" placeholder="CNY" value={currencyCode} onChange={(e) => setCurrencyCode(e.target.value.toUpperCase())} /></Field>
+            <Field label="汇率（可选，自动取汇率表）"><input type="number" min="0.000001" step="0.000001" value={exchangeRate} onChange={(e) => setExchangeRate(e.target.value)} /></Field>
+          </div>
           <div className="info-note"><span>ⓘ</span>{isPurchase ? '收货形成库存和暂估应付；发票只能匹配已收货数量。' : '销售单价留空时自动匹配客户专属/通用价格条件；下单按 ATP 确认可承诺数量，超出客户信用额度会冻结订单，需在“履约与回款”中放行。'}</div>
           <button className="button primary" type="submit">创建订单 <span>→</span></button>
         </form>
       </section>
       <section className="panel table-panel">
         <div className="panel-head"><div><h3>订单执行</h3><p>{rows.length} 笔订单 · 最近创建的订单排在前面</p></div></div>
+        {!isPurchase && <div className="form-row" style={{ marginBottom: 10 }}><input placeholder="开票税码（可选，如 VAT13 / VAT9，按行开票）" maxLength="32" value={invoiceTaxCode} onChange={(e) => setInvoiceTaxCode(e.target.value.toUpperCase())} /><span className="muted">外币订单开票按开票日汇率折算本位币；留空沿用订单税码</span></div>}
         {rows.length ? <div className="table-wrap"><table>
           <thead><tr><th>订单编号</th><th>{isPurchase ? '供应商' : '客户'}</th><th>仓库</th><th>数量</th>{!isPurchase && <th>交货日期</th>}<th>状态</th>{!isPurchase && <th>信用</th>}<th>操作</th></tr></thead>
           <tbody>{rows.map((row) => <tr key={row.id}>
@@ -329,7 +348,7 @@ function OrderPage({ kind, title, data, dicts, run }) {
             <td>
               {!isPurchase && row.credit_status === 'HOLD' && <button className="table-action" onClick={() => { const reason = window.prompt('请输入信用放行原因', '信用主管特批'); if (reason === null) return; run(() => api(`/orders/sales/${row.id}/release-credit`, { method: 'POST', body: { reason } }), '信用冻结已放行，可继续交货'); }}>信用放行 →</button>}
               <button className="table-action" onClick={() => run(() => api(`/orders/${kind}/${row.id}/${isPurchase ? 'receive' : 'deliver'}`, { method: 'POST' }), isPurchase ? '收货入库完成' : '销售交货完成')}>{isPurchase ? '收货' : '交货'} →</button>
-              <button className="table-action" onClick={() => run(() => api(`/orders/${kind}/${row.id}/invoice`, { method: 'POST' }), isPurchase ? '采购发票已过账' : '销售发票已过账')}>{isPurchase ? '发票' : '开票'} →</button>
+              <button className="table-action" onClick={() => issueInvoice(row)}>{isPurchase ? '发票' : '开票'} →</button>
             </td>
           </tr>)}</tbody>
         </table></div> : <Empty text="暂无订单" />}
@@ -1654,8 +1673,8 @@ function MrpDeepPage({ data, run }) {
   const [comparison, setComparison] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [calendarForm, setCalendarForm] = useState({ date: addDaysText(1), isWorkday: false, capacityMinutes: '0', remark: '' });
-  const [forecastForm, setForecastForm] = useState({ itemId: '', warehouseId: '', forecastDate: addDaysText(7), quantity: '10', remark: '' });
-  const [runForm, setRunForm] = useState({ horizonDays: '30', warehouseId: '', startDate: addDaysText(0), timeFenceDays: '0', forecastConsumptionDays: '7', simulate: false });
+  const [forecastForm, setForecastForm] = useState({ itemId: '', warehouseId: '', forecastDate: addDaysText(7), quantity: '10', forecastVersion: '', remark: '' });
+  const [runForm, setRunForm] = useState({ horizonDays: '30', warehouseId: '', startDate: addDaysText(0), timeFenceDays: '0', forecastConsumptionDays: '7', forecastConsumptionStrategy: 'NEAREST', forecastVersion: '', finiteCapacity: false, simulate: false });
   const [compareForm, setCompareForm] = useState({ baseRunId: '', compareRunId: '' });
   const load = async () => {
     try {
@@ -1692,7 +1711,7 @@ function MrpDeepPage({ data, run }) {
       </section>
       <section className="panel form-panel">
         <div className="panel-head"><div><h3>需求预测</h3><p>销售订单在冲减窗口内优先消耗预测，剩余预测进入 MRP</p></div></div>
-        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/mrp/forecasts', { method: 'POST', body: { itemId: Number(forecastForm.itemId), warehouseId: Number(forecastForm.warehouseId), forecastDate: forecastForm.forecastDate, quantity: Number(forecastForm.quantity), remark: forecastForm.remark || undefined } }), '需求预测已创建'); }}>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/mrp/forecasts', { method: 'POST', body: { itemId: Number(forecastForm.itemId), warehouseId: Number(forecastForm.warehouseId), forecastDate: forecastForm.forecastDate, quantity: Number(forecastForm.quantity), forecastVersion: forecastForm.forecastVersion || undefined, remark: forecastForm.remark || undefined } }), '需求预测已创建'); }}>
           <div className="form-row">
             <Field label="物料"><Select value={forecastForm.itemId} onChange={(e) => setForecastForm({ ...forecastForm, itemId: e.target.value })} options={itemOptions} /></Field>
             <Field label="仓库"><Select value={forecastForm.warehouseId} onChange={(e) => setForecastForm({ ...forecastForm, warehouseId: e.target.value })} options={warehouseOptions} /></Field>
@@ -1701,18 +1720,19 @@ function MrpDeepPage({ data, run }) {
             <Field label="预测日期"><input type="date" required value={forecastForm.forecastDate} onChange={(e) => setForecastForm({ ...forecastForm, forecastDate: e.target.value })} /></Field>
             <Field label="数量"><input type="number" min="0.001" step="0.001" required value={forecastForm.quantity} onChange={(e) => setForecastForm({ ...forecastForm, quantity: e.target.value })} /></Field>
           </div>
+          <Field label="预测版本（可空，如 ROLLING）"><input placeholder="ROLLING" value={forecastForm.forecastVersion} onChange={(e) => setForecastForm({ ...forecastForm, forecastVersion: e.target.value.toUpperCase() })} /></Field>
           <Field label="备注"><input value={forecastForm.remark} onChange={(e) => setForecastForm({ ...forecastForm, remark: e.target.value })} /></Field>
           <button className="button primary">创建预测 <span>→</span></button>
         </form>
-        {forecasts.length ? <div className="table-wrap" style={{ marginTop: 12 }}><table><thead><tr><th>物料</th><th>预测日</th><th>数量</th><th>状态</th><th>操作</th></tr></thead><tbody>
-          {forecasts.map((forecast) => <tr key={forecast.id}><td>{forecast.item_code} · {forecast.item_name}</td><td>{String(forecast.forecast_date).slice(0, 10)}</td><td>{quantity(forecast.quantity)}</td><td><span className="status-pill">{forecast.status}</span></td><td>{forecast.status === 'OPEN' ? <button className="table-action" onClick={() => submit(() => api(`/mrp/forecasts/${forecast.id}/cancel`, { method: 'POST' }), '预测已取消')}>取消 →</button> : <span className="muted">—</span>}</td></tr>)}
+        {forecasts.length ? <div className="table-wrap" style={{ marginTop: 12 }}><table><thead><tr><th>物料</th><th>预测日</th><th>数量</th><th>版本</th><th>状态</th><th>操作</th></tr></thead><tbody>
+          {forecasts.map((forecast) => <tr key={forecast.id}><td>{forecast.item_code} · {forecast.item_name}</td><td>{String(forecast.forecast_date).slice(0, 10)}</td><td>{quantity(forecast.quantity)}</td><td>{forecast.forecast_version ?? '—'}</td><td><span className="status-pill">{forecast.status}</span></td><td>{forecast.status === 'OPEN' ? <button className="table-action" onClick={() => submit(() => api(`/mrp/forecasts/${forecast.id}/cancel`, { method: 'POST' }), '预测已取消')}>取消 →</button> : <span className="muted">—</span>}</td></tr>)}
         </tbody></table></div> : <p className="muted">暂无预测</p>}
       </section>
     </div>
     <div className="workspace-grid" style={{ marginTop: 18 }}>
       <section className="panel form-panel">
         <div className="panel-head"><div><h3>运行 MRP</h3><p>可设置时界冻结与模拟运行（不落库）</p></div></div>
-        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/mrp/runs', { method: 'POST', body: { horizonDays: Number(runForm.horizonDays), warehouseId: runForm.warehouseId ? Number(runForm.warehouseId) : undefined, startDate: runForm.startDate || undefined, timeFenceDays: Number(runForm.timeFenceDays || 0), forecastConsumptionDays: Number(runForm.forecastConsumptionDays || 0), simulate: Boolean(runForm.simulate) } }), runForm.simulate ? '模拟 MRP 已完成（未落库）' : 'MRP 运行完成'); }}>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/mrp/runs', { method: 'POST', body: { horizonDays: Number(runForm.horizonDays), warehouseId: runForm.warehouseId ? Number(runForm.warehouseId) : undefined, startDate: runForm.startDate || undefined, timeFenceDays: Number(runForm.timeFenceDays || 0), forecastConsumptionDays: Number(runForm.forecastConsumptionDays || 0), forecastConsumptionStrategy: runForm.forecastConsumptionStrategy, forecastVersion: runForm.forecastVersion || undefined, finiteCapacity: Boolean(runForm.finiteCapacity), simulate: Boolean(runForm.simulate) } }), runForm.simulate ? '模拟 MRP 已完成（未落库）' : 'MRP 运行完成'); }}>
           <div className="form-row">
             <Field label="计划期天数"><input type="number" min="1" max="180" value={runForm.horizonDays} onChange={(e) => setRunForm({ ...runForm, horizonDays: e.target.value })} /></Field>
             <Field label="起始日期"><input type="date" value={runForm.startDate} onChange={(e) => setRunForm({ ...runForm, startDate: e.target.value })} /></Field>
@@ -1722,6 +1742,11 @@ function MrpDeepPage({ data, run }) {
             <Field label="时界天数"><input type="number" min="0" max="60" value={runForm.timeFenceDays} onChange={(e) => setRunForm({ ...runForm, timeFenceDays: e.target.value })} /></Field>
             <Field label="预测冲减窗口"><input type="number" min="0" max="60" value={runForm.forecastConsumptionDays} onChange={(e) => setRunForm({ ...runForm, forecastConsumptionDays: e.target.value })} /></Field>
           </div>
+          <div className="form-row">
+            <Field label="预测消耗策略"><Select value={runForm.forecastConsumptionStrategy} onChange={(e) => setRunForm({ ...runForm, forecastConsumptionStrategy: e.target.value })} options={[['NEAREST', '就近消耗 NEAREST'], ['FORWARD', '向前消耗 FORWARD'], ['BACKWARD', '向后消耗 BACKWARD']]} empty="就近消耗" /></Field>
+            <Field label="预测版本（可空，按版本运行）"><input placeholder="ROLLING" value={runForm.forecastVersion} onChange={(e) => setRunForm({ ...runForm, forecastVersion: e.target.value.toUpperCase() })} /></Field>
+          </div>
+          <label className="field"><span>有限产能（按工作中心日产能顺延计划生产订单）</span><input type="checkbox" checked={runForm.finiteCapacity} onChange={(e) => setRunForm({ ...runForm, finiteCapacity: e.target.checked })} /></label>
           <label className="field"><span>模拟运行（不写入数据库）</span><input type="checkbox" checked={runForm.simulate} onChange={(e) => setRunForm({ ...runForm, simulate: e.target.checked })} /></label>
           <button className="button primary">运行 MRP <span>→</span></button>
         </form>
@@ -1738,8 +1763,8 @@ function MrpDeepPage({ data, run }) {
           {comparison.changes.map((change, index) => <tr key={`${change.itemId}-${index}`}><td>{change.changeType}</td><td>{change.itemCode ?? change.itemId}</td><td>{quantity(change.baseQuantity)}</td><td>{quantity(change.compareQuantity)}</td><td>{quantity(change.delta)}</td></tr>)}
         </tbody></table></div> : null}
         <h3 className="section-heading">最近运行</h3>
-        {runs.length ? <div className="table-wrap"><table><thead><tr><th>运行</th><th>起始日</th><th>时界</th><th>提案</th><th>状态</th></tr></thead><tbody>
-          {runs.slice(0, 10).map((row) => <tr key={row.id}><td className="code">{row.run_no ?? row.id}</td><td>{String(row.start_date).slice(0, 10)}</td><td>{row.time_fence_days ?? 0}</td><td>{row.proposal_count ?? '—'}</td><td><span className="status-pill">{row.status}</span></td></tr>)}
+        {runs.length ? <div className="table-wrap"><table><thead><tr><th>运行</th><th>起始日</th><th>时界</th><th>有限产能</th><th>提案</th><th>状态</th></tr></thead><tbody>
+          {runs.slice(0, 10).map((row) => <tr key={row.id}><td className="code">{row.run_no ?? row.id}</td><td>{String(row.start_date).slice(0, 10)}</td><td>{row.time_fence_days ?? 0}</td><td>{Number(row.finite_capacity) === 1 ? '是' : '否'}</td><td>{row.proposal_count ?? '—'}</td><td><span className="status-pill">{row.status}</span></td></tr>)}
         </tbody></table></div> : <p className="muted">暂无 MRP 运行</p>}
       </section>
     </div>
@@ -1983,13 +2008,16 @@ function PlatformPage({ run }) {
   const [roles, setRoles] = useState([]);
   const [users, setUsers] = useState([]);
   const [approvals, setApprovals] = useState([]);
+  const [policies, setPolicies] = useState([]);
+  const [approvalDetail, setApprovalDetail] = useState(null);
+  const [policyForm, setPolicyForm] = useState({ requestType: 'GENERIC', minAmountCents: '0', maxAmountCents: '', stepNo: '1', requiredRoleCode: '' });
   const [companies, setCompanies] = useState([]);
   const [orgUnits, setOrgUnits] = useState([]);
   const [ledgers, setLedgers] = useState([]);
   const [versions, setVersions] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [roleForm, setRoleForm] = useState({ code: '', name: '', permissions: 'warehouse:read,report:read' });
-  const [userForm, setUserForm] = useState({ username: '', displayName: '', roleCode: '', apiToken: '' });
+  const [userForm, setUserForm] = useState({ username: '', displayName: '', roleCode: '', apiToken: '', companyId: '', dataScope: 'ALL' });
   const [companyForm, setCompanyForm] = useState({ code: '', name: '', baseCurrencyCode: 'CNY' });
   const [orgForm, setOrgForm] = useState({ companyId: '', code: '', name: '', orgType: 'DEPARTMENT' });
   const [ledgerForm, setLedgerForm] = useState({ code: '', name: '', companyId: '1', currencyCode: 'CNY', ledgerType: 'SECONDARY' });
@@ -1997,12 +2025,12 @@ function PlatformPage({ run }) {
   const [decisionForm, setDecisionForm] = useState({ checker: '', note: '' });
   const load = async () => {
     try {
-      const [roleRows, userRows, approvalRows, companyRows, orgRows, ledgerRows, versionRows, auditRows] = await Promise.all([
+      const [roleRows, userRows, approvalRows, companyRows, orgRows, ledgerRows, versionRows, auditRows, policyRows] = await Promise.all([
         api('/platform/roles'), api('/platform/users'), api('/platform/approvals'), api('/platform/companies'),
-        api('/platform/org-units'), api('/platform/ledgers'), api('/platform/master-versions'), api('/audit/logs?limit=50'),
+        api('/platform/org-units'), api('/platform/ledgers'), api('/platform/master-versions'), api('/audit/logs?limit=50'), api('/platform/approval-policies'),
       ]);
       setRoles(roleRows); setUsers(userRows); setApprovals(approvalRows); setCompanies(companyRows); setOrgUnits(orgRows);
-      setLedgers(ledgerRows); setVersions(versionRows); setAuditLogs(auditRows); setLoadError('');
+      setLedgers(ledgerRows); setVersions(versionRows); setAuditLogs(auditRows); setPolicies(policyRows); setLoadError('');
     } catch (cause) { setLoadError(cause.message); }
   };
   useEffect(() => { load(); }, []);
@@ -2024,12 +2052,16 @@ function PlatformPage({ run }) {
           <button className="button primary">创建角色</button>
         </form>
         <h3 className="section-heading">用户</h3>
-        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/platform/users', { method: 'POST', body: { username: userForm.username, displayName: userForm.displayName || undefined, roleCode: userForm.roleCode, apiToken: userForm.apiToken || undefined } }), '用户已创建'); }}>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/platform/users', { method: 'POST', body: { username: userForm.username, displayName: userForm.displayName || undefined, roleCode: userForm.roleCode, apiToken: userForm.apiToken || undefined, companyId: userForm.companyId ? Number(userForm.companyId) : undefined, dataScope: userForm.dataScope } }), '用户已创建'); }}>
           <div className="form-row">
             <Field label="用户名"><input required value={userForm.username} onChange={(e) => setUserForm({ ...userForm, username: e.target.value })} /></Field>
             <Field label="显示名"><input value={userForm.displayName} onChange={(e) => setUserForm({ ...userForm, displayName: e.target.value })} /></Field>
           </div>
           <Field label="角色"><Select value={userForm.roleCode} onChange={(e) => setUserForm({ ...userForm, roleCode: e.target.value })} options={roles.map((role) => [role.code, `${role.code} · ${role.name}`])} /></Field>
+          <div className="form-row">
+            <Field label="所属公司（可空，全局）"><Select value={userForm.companyId} onChange={(e) => setUserForm({ ...userForm, companyId: e.target.value })} options={companies.map((company) => [company.id, `${company.code} · ${company.name}`])} empty="全局（不限公司）" /></Field>
+            <Field label="数据范围"><Select value={userForm.dataScope} onChange={(e) => setUserForm({ ...userForm, dataScope: e.target.value })} options={[['ALL', '全部数据 ALL'], ['COMPANY', '仅本公司 COMPANY']]} empty="全部数据" /></Field>
+          </div>
           <Field label="API Token（可空，自动生成）"><input value={userForm.apiToken} onChange={(e) => setUserForm({ ...userForm, apiToken: e.target.value })} /></Field>
           <button className="button">创建用户</button>
         </form>
@@ -2040,9 +2072,9 @@ function PlatformPage({ run }) {
           {roles.map((role) => <tr key={role.code}><td className="code">{role.code}</td><td>{role.name}</td><td>{role.permissions.join(', ')}</td></tr>)}
         </tbody></table></div>
         <h3 className="section-heading">用户</h3>
-        <div className="table-wrap"><table><thead><tr><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody>
+        <div className="table-wrap"><table><thead><tr><th>用户名</th><th>显示名</th><th>角色</th><th>公司 / 数据范围</th><th>状态</th><th>操作</th></tr></thead><tbody>
           {users.map((user) => <tr key={user.id}>
-            <td className="code">{user.username}</td><td>{user.display_name}</td><td>{user.role_code}</td><td>{Number(user.active_flag) === 1 ? '启用' : '停用'}</td>
+            <td className="code">{user.username}</td><td>{user.display_name}</td><td>{user.role_code}</td><td>{user.company_name ?? '—'}<small className="cell-sub">{user.data_scope ?? 'ALL'}</small></td><td>{Number(user.active_flag) === 1 ? '启用' : '停用'}</td>
             <td>{Number(user.active_flag) === 1 && user.username !== 'admin' ? <button className="table-action" onClick={() => submit(() => api(`/platform/users/${user.id}/deactivate`, { method: 'POST' }), '用户已停用')}>停用 →</button> : <span className="muted">—</span>}</td>
           </tr>)}
         </tbody></table></div>
@@ -2064,7 +2096,7 @@ function PlatformPage({ run }) {
             <td>{approval.status === 'PENDING' ? <div className="form-row">
               <button className="table-action" onClick={() => submit(() => api(`/platform/approvals/${approval.id}/decision`, { method: 'POST', body: { decision: 'APPROVE', checker: decisionForm.checker || undefined, note: decisionForm.note || undefined } }), '审批已通过')}>通过 →</button>
               <button className="table-action" onClick={() => submit(() => api(`/platform/approvals/${approval.id}/decision`, { method: 'POST', body: { decision: 'REJECT', checker: decisionForm.checker || undefined, note: decisionForm.note || undefined } }), '审批已驳回')}>驳回</button>
-            </div> : <span className="muted">{approval.checker ?? '—'}</span>}</td>
+            </div> : <span className="muted">{approval.checker ?? '—'}</span>}<button className="table-action" onClick={async () => { try { setApprovalDetail(await api(`/platform/approvals/${approval.id}`)); setLoadError(''); } catch (cause) { setLoadError(cause.message); } }}>步骤 →</button></td>
           </tr>)}
         </tbody></table></div>
       </section>
@@ -2074,6 +2106,36 @@ function PlatformPage({ run }) {
           <button className="button" onClick={() => submit(() => api('/platform/approvals', { method: 'POST', body: { requestType: 'GENERIC', referenceType: 'MANUAL', referenceId: Date.now() % 100000, title: '手工审批请求', amountCents: 10000, maker: 'ui-maker' } }), '审批请求已发起')}>发起测试审批 <span>→</span></button>
         </div>
       </section>
+      <div className="workspace-grid" style={{ marginTop: 18 }}>
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>多级审批矩阵</h3><p>按单据类型与金额区间匹配步骤，依次校验步骤角色；审批人角色不符会被拒绝</p></div></div>
+          <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/platform/approval-policies', { method: 'POST', body: { requestType: policyForm.requestType, minAmountCents: Number(policyForm.minAmountCents || 0), maxAmountCents: policyForm.maxAmountCents === '' ? null : Number(policyForm.maxAmountCents), stepNo: Number(policyForm.stepNo || 1), requiredRoleCode: policyForm.requiredRoleCode } }), '审批策略步骤已保存'); }}>
+            <div className="form-row">
+              <Field label="单据类型（如 PURCHASE_ORDER / GENERIC）"><input required maxLength="32" value={policyForm.requestType} onChange={(e) => setPolicyForm({ ...policyForm, requestType: e.target.value.toUpperCase() })} /></Field>
+              <Field label="步骤序号"><input type="number" min="1" max="20" value={policyForm.stepNo} onChange={(e) => setPolicyForm({ ...policyForm, stepNo: e.target.value })} /></Field>
+            </div>
+            <div className="form-row">
+              <Field label="最小金额（分）"><input type="number" min="0" value={policyForm.minAmountCents} onChange={(e) => setPolicyForm({ ...policyForm, minAmountCents: e.target.value })} /></Field>
+              <Field label="最大金额（分，留空为不限）"><input type="number" min="0" value={policyForm.maxAmountCents} onChange={(e) => setPolicyForm({ ...policyForm, maxAmountCents: e.target.value })} /></Field>
+            </div>
+            <Field label="要求角色"><Select value={policyForm.requiredRoleCode} onChange={(e) => setPolicyForm({ ...policyForm, requiredRoleCode: e.target.value })} options={roles.map((role) => [role.code, `${role.code} · ${role.name}`])} empty="选择审批角色" /></Field>
+            <button className="button primary">添加审批步骤</button>
+          </form>
+        </section>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>审批策略</h3><p>{policies.length} 个步骤 · 无匹配策略的审批请求单步通过</p></div></div>
+          {policies.length ? <div className="table-wrap"><table><thead><tr><th>单据类型</th><th>步骤</th><th>金额区间（分）</th><th>要求角色</th></tr></thead><tbody>
+            {policies.map((policy) => <tr key={policy.id}><td className="code">{policy.request_type}</td><td>{policy.step_no}</td><td>{Number(policy.min_amount_cents ?? 0)} ~ {policy.max_amount_cents === null || policy.max_amount_cents === undefined ? '不限' : Number(policy.max_amount_cents)}</td><td>{policy.required_role_code}</td></tr>)}
+          </tbody></table></div> : <p className="muted">暂无审批策略</p>}
+          {approvalDetail && <div style={{ marginTop: 12 }}>
+            <h3 className="section-heading">审批步骤 · {approvalDetail.title}</h3>
+            <div className="info-note">当前步骤 {approvalDetail.currentStep ?? 0} / 共 {approvalDetail.totalSteps ?? 0} 步 · 状态 {approvalDetail.status} · 金额 {money(Number(approvalDetail.amount_cents ?? 0) / 100)}</div>
+            {(approvalDetail.steps ?? []).length ? <div className="table-wrap" style={{ marginTop: 10 }}><table><thead><tr><th>步骤</th><th>要求角色</th><th>状态</th><th>审批人</th><th>意见</th></tr></thead><tbody>
+              {approvalDetail.steps.map((step) => <tr key={step.id ?? step.step_no}><td>{step.step_no}</td><td>{step.required_role_code}</td><td><span className="status-pill">{step.status}</span></td><td>{step.approver ?? '—'}</td><td>{step.note ?? '—'}</td></tr>)}
+            </tbody></table></div> : <p className="muted" style={{ marginTop: 8 }}>该请求未匹配审批策略，按单步审批处理</p>}
+          </div>}
+        </section>
+      </div>
     </div>}
     {tab === 'org' && <div className="workspace-grid">
       <section className="panel form-panel">
@@ -2153,5 +2215,315 @@ function PlatformPage({ run }) {
   </>;
 }
 
+
+function FinanceAdvancedPage({ data, run }) {
+  const [tab, setTab] = useState('reports');
+  const [loadError, setLoadError] = useState('');
+  const [period, setPeriod] = useState(addDaysText(0).slice(0, 7));
+  const [ledgerId, setLedgerId] = useState('');
+  const [ledgers, setLedgers] = useState([]);
+  const [cashFlow, setCashFlow] = useState(null);
+  const [equity, setEquity] = useState(null);
+  const [taxReturn, setTaxReturn] = useState(null);
+  const [fxRuns, setFxRuns] = useState([]);
+  const [fxResult, setFxResult] = useState(null);
+  const [fxPeriod, setFxPeriod] = useState(addDaysText(0).slice(0, 7));
+  const [rules, setRules] = useState([]);
+  const [ruleForm, setRuleForm] = useState({ sourceLedgerId: '1', targetLedgerId: '', eventType: '*', sourceAccountCode: '2202', targetAccountCode: '2202', multiplierBp: '10000' });
+  const load = async () => {
+    try {
+      const [ledgerRows, fxRows, ruleRows] = await Promise.all([api('/platform/ledgers'), api('/finance/fx-revaluations'), api('/finance/ledger-rules')]);
+      setLedgers(ledgerRows); setFxRuns(fxRows); setRules(ruleRows); setLoadError('');
+    } catch (cause) { setLoadError(cause.message); }
+  };
+  useEffect(() => { load(); }, []);
+  const submit = async (action, message) => { await run(action, message); await load(); };
+  const loadReports = async () => {
+    try {
+      const ledgerQuery = ledgerId ? `&ledgerId=${ledgerId}` : '';
+      const [cash, eq, tax] = await Promise.all([
+        api(`/finance/reports/cash-flow?period=${period}${ledgerQuery}`),
+        api(`/finance/reports/equity?period=${period}${ledgerQuery}`),
+        api(`/finance/tax/return?period=${period}`),
+      ]);
+      setCashFlow(cash); setEquity(eq); setTaxReturn(tax); setLoadError('');
+    } catch (cause) { setLoadError(cause.message); }
+  };
+  const renderFlowSection = (label, section) => <div className="form-stack" style={{ marginTop: 10 }}>
+    <b>{label}</b>
+    {section?.items?.length ? <div className="table-wrap"><table><thead><tr><th>对方科目</th><th>名称</th><th>现金流量</th></tr></thead><tbody>
+      {section.items.map((item) => <tr key={item.accountCode}><td className="code">{item.accountCode}</td><td>{item.accountName}</td><td>{money(item.amountCents / 100)}</td></tr>)}
+    </tbody></table></div> : <p className="muted">无发生额</p>}
+    <span className="muted">小计：{money((section?.totalCents ?? 0) / 100)}</span>
+  </div>;
+  const tabs = [['reports', '现金流量 / 权益 / 纳税申报'], ['fx', '外币期末重估'], ['ledger', '平行账簿规则']];
+  return <>
+    <SectionTitle title="财务深化 II" description="现金流量表、所有者权益变动表、增值税申报汇总、外币期末重估与平行账簿自动折算规则"><span className="counter-chip">{data.dashboard?.period?.period_code ?? '—'}</span></SectionTitle>
+    {loadError && <div className="alert error">{loadError}</div>}
+    <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>
+    {tab === 'reports' && <>
+      <section className="panel form-panel">
+        <div className="panel-head"><div><h3>法定报表与纳税申报</h3><p>按期间查询现金流量表（直接法）、所有者权益变动表与增值税申报汇总</p></div></div>
+        <div className="form-row">
+          <input type="month" value={period} onChange={(e) => setPeriod(e.target.value)} />
+          <Select value={ledgerId} onChange={(e) => setLedgerId(e.target.value)} options={ledgers.map((ledger) => [ledger.id, `${ledger.code} · ${ledger.name}`])} empty="全部账簿" />
+          <button className="button primary" onClick={loadReports}>查询报表</button>
+        </div>
+      </section>
+      {cashFlow && <div className="workspace-grid" style={{ marginTop: 18 }}>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>现金流量表</h3><p>{cashFlow.from} ~ {cashFlow.to} · 期初现金 {money(cashFlow.openingCashCents / 100)} · 期末现金 {money(cashFlow.closingCashCents / 100)}</p></div><span className="counter-chip">现金净变动 {money(cashFlow.netChangeCents / 100)} · {cashFlow.reconciles ? '期初期末衔接一致' : '衔接不一致'}</span></div>
+          {renderFlowSection('一、经营活动现金流量', cashFlow.operating)}
+          {renderFlowSection('二、投资活动现金流量', cashFlow.investing)}
+          {renderFlowSection('三、筹资活动现金流量', cashFlow.financing)}
+        </section>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>所有者权益变动表</h3><p>{equity.from} ~ {equity.to} · 按权益科目展示期初、本期变动与期末</p></div></div>
+          <div className="table-wrap"><table><thead><tr><th>科目</th><th>名称</th><th>期初</th><th>本期变动</th><th>期末</th></tr></thead><tbody>
+            {(equity.accounts ?? []).map((account) => <tr key={account.accountCode}><td className="code">{account.accountCode}</td><td>{account.accountName}</td><td>{money(account.openingCents / 100)}</td><td>{money(account.changeCents / 100)}</td><td>{money(account.closingCents / 100)}</td></tr>)}
+            <tr><td colSpan={2} className="strong">合计</td><td className="strong">{money((equity.totals?.openingCents ?? 0) / 100)}</td><td className="strong">{money((equity.totals?.changeCents ?? 0) / 100)}</td><td className="strong">{money((equity.totals?.closingCents ?? 0) / 100)}</td></tr>
+          </tbody></table></div>
+          <div className="info-note" style={{ marginTop: 10 }}>本期净利润 {money((equity.totals?.netIncomeCents ?? 0) / 100)} · 含本期损益的权益合计 {money((equity.totals?.closingWithNetIncomeCents ?? 0) / 100)}</div>
+          <h3 className="section-heading">增值税申报汇总</h3>
+          <p className="muted">{taxReturn.from} ~ {taxReturn.to} · 销项按行税码/税率汇总，进项按采购发票税率汇总</p>
+          <b>销项税额</b>
+          {taxReturn.output?.byRate?.length ? <div className="table-wrap"><table><thead><tr><th>税码</th><th>税率</th><th>不含税销售额</th><th>销项税额</th></tr></thead><tbody>
+            {taxReturn.output.byRate.map((row, index) => <tr key={`out-${index}`}><td>{row.taxCode ?? '—'}</td><td>{row.ratePercent}%</td><td>{money(row.taxableCents / 100)}</td><td>{money(row.taxCents / 100)}</td></tr>)}
+            <tr><td colSpan={2} className="strong">合计</td><td>{money(taxReturn.output.totalTaxableCents / 100)}</td><td>{money(taxReturn.output.totalTaxCents / 100)}</td></tr>
+          </tbody></table></div> : <p className="muted">本期无销项税额</p>}
+          <b>进项税额</b>
+          {taxReturn.input?.byRate?.length ? <div className="table-wrap" style={{ marginTop: 6 }}><table><thead><tr><th>税率</th><th>采购金额</th><th>进项税额</th></tr></thead><tbody>
+            {taxReturn.input.byRate.map((row, index) => <tr key={`in-${index}`}><td>{row.ratePercent}%</td><td>{money(row.taxableCents / 100)}</td><td>{money(row.taxCents / 100)}</td></tr>)}
+            <tr><td className="strong">合计</td><td>{money(taxReturn.input.totalTaxableCents / 100)}</td><td>{money(taxReturn.input.totalTaxCents / 100)}</td></tr>
+          </tbody></table></div> : <p className="muted">本期无进项税额</p>}
+          <div className="info-note" style={{ marginTop: 10 }}>进项税额转出 {money(taxReturn.reversedInputTaxCents / 100)} · 本期应纳增值税 {money(taxReturn.netTaxPayableCents / 100)}</div>
+        </section>
+      </div>}
+    </>}
+    {tab === 'fx' && <div className="workspace-grid">
+      <section className="panel form-panel">
+        <div className="panel-head"><div><h3>期末外币重估</h3><p>按期末汇率重估未清外币应收 / 应付，差额过账至 6604 汇兑损益</p></div></div>
+        <div className="form-stack">
+          <Field label="重估期间"><input type="month" value={fxPeriod} onChange={(e) => setFxPeriod(e.target.value)} /></Field>
+          <button className="button primary" onClick={() => run(async () => { setFxResult(await api('/finance/fx-revaluations', { method: 'POST', body: { periodCode: fxPeriod } })); setFxRuns(await api('/finance/fx-revaluations')); }, '外币期末重估已完成')}>执行汇兑重估 <span>→</span></button>
+        </div>
+        {fxResult && <div className="info-note" style={{ marginTop: 12 }}>期间 {fxResult.periodCode} · 基准日 {fxResult.date} · 汇兑净损益 {money((fxResult.totalNetDiffCents ?? 0) / 100)} · 凭证 {fxResult.voucherNo ?? '未生成'} · 重估币种 {fxResult.currencies?.length ?? 0} 个{fxResult.currencies?.map((entry) => `；${entry.currencyCode} 期末汇率 ${entry.closingRate}，应收差额 ${money(entry.receivableDiffCents / 100)}，应付差额 ${money(entry.payableDiffCents / 100)}`).join('')}</div>}
+      </section>
+      <section className="panel table-panel">
+        <div className="panel-head"><div><h3>重估记录</h3><p>{fxRuns.length} 条 · 同一期间同一币种只允许重估一次</p></div></div>
+        {fxRuns.length ? <div className="table-wrap"><table><thead><tr><th>运行号</th><th>期间</th><th>币种</th><th>期末汇率</th><th>应收差额</th><th>应付差额</th><th>净差额</th><th>凭证</th></tr></thead><tbody>
+          {fxRuns.map((row) => <tr key={row.id}><td className="code">{row.run_no}</td><td>{row.period_code}</td><td>{row.currency_code}</td><td>{row.closing_rate}</td><td>{money(Number(row.receivable_diff_cents) / 100)}</td><td>{money(Number(row.payable_diff_cents) / 100)}</td><td>{money(Number(row.net_diff_cents) / 100)}</td><td className="code">{row.voucher_no ?? '—'}</td></tr>)}
+        </tbody></table></div> : <p className="muted">暂无重估记录</p>}
+      </section>
+    </div>}
+    {tab === 'ledger' && <div className="workspace-grid">
+      <section className="panel form-panel">
+        <div className="panel-head"><div><h3>平行账簿折算规则</h3><p>主账簿凭证按科目映射自动镜像到目标账簿，折算比例以基点表示（10000 = 100%）</p></div></div>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/finance/ledger-rules', { method: 'POST', body: { sourceLedgerId: Number(ruleForm.sourceLedgerId), targetLedgerId: Number(ruleForm.targetLedgerId), eventType: ruleForm.eventType || '*', sourceAccountCode: ruleForm.sourceAccountCode, targetAccountCode: ruleForm.targetAccountCode, multiplierBp: Number(ruleForm.multiplierBp || 10000) } }), '平行账簿规则已创建'); }}>
+          <div className="form-row">
+            <Field label="源账簿"><Select value={ruleForm.sourceLedgerId} onChange={(e) => setRuleForm({ ...ruleForm, sourceLedgerId: e.target.value })} options={ledgers.map((ledger) => [ledger.id, `${ledger.code} · ${ledger.name}`])} empty="选择源账簿" /></Field>
+            <Field label="目标账簿"><Select value={ruleForm.targetLedgerId} onChange={(e) => setRuleForm({ ...ruleForm, targetLedgerId: e.target.value })} options={ledgers.map((ledger) => [ledger.id, `${ledger.code} · ${ledger.name}`])} empty="选择目标账簿" /></Field>
+          </div>
+          <div className="form-row">
+            <Field label="事件类型（* 为全部）"><input value={ruleForm.eventType} onChange={(e) => setRuleForm({ ...ruleForm, eventType: e.target.value.toUpperCase() })} /></Field>
+            <Field label="折算比例（基点）"><input type="number" min="0" max="100000" value={ruleForm.multiplierBp} onChange={(e) => setRuleForm({ ...ruleForm, multiplierBp: e.target.value })} /></Field>
+          </div>
+          <div className="form-row">
+            <Field label="源科目"><input required maxLength="16" value={ruleForm.sourceAccountCode} onChange={(e) => setRuleForm({ ...ruleForm, sourceAccountCode: e.target.value })} /></Field>
+            <Field label="目标科目"><input required maxLength="16" value={ruleForm.targetAccountCode} onChange={(e) => setRuleForm({ ...ruleForm, targetAccountCode: e.target.value })} /></Field>
+          </div>
+          <button className="button primary">创建映射规则</button>
+        </form>
+      </section>
+      <section className="panel table-panel">
+        <div className="panel-head"><div><h3>规则列表</h3><p>{rules.length} 条 · 规则不平衡时会阻止源凭证过账</p></div></div>
+        {rules.length ? <div className="table-wrap"><table><thead><tr><th>源账簿 → 目标账簿</th><th>事件类型</th><th>科目映射</th><th>折算比例</th><th>状态</th></tr></thead><tbody>
+          {rules.map((rule) => <tr key={rule.id}><td>{rule.source_ledger_code} → {rule.target_ledger_code}</td><td><span className="event-chip">{rule.event_type}</span></td><td className="code">{rule.source_account_code} → {rule.target_account_code}</td><td>{Number(rule.multiplier_bp) / 100}%</td><td>{Number(rule.active_flag) === 1 ? '启用' : '停用'}</td></tr>)}
+        </tbody></table></div> : <p className="muted">暂无平行账簿规则</p>}
+      </section>
+    </div>}
+  </>;
+}
+
+function OperationsAdvancedPage({ data, run }) {
+  const [tab, setTab] = useState('production');
+  const [loadError, setLoadError] = useState('');
+  const [subOrders, setSubOrders] = useState([]);
+  const [scheduleResult, setScheduleResult] = useState(null);
+  const [packages, setPackages] = useState([]);
+  const [sources, setSources] = useState([]);
+  const [returns, setReturns] = useState([]);
+  const [reversals, setReversals] = useState([]);
+  const [invoices, setInvoices] = useState([]);
+  const [scheduleForm, setScheduleForm] = useState({ startDate: addDaysText(0), horizonDays: '14' });
+  const [subForm, setSubForm] = useState({ supplierId: '', itemId: '', warehouseId: '', quantity: '5', feeUnitPrice: '10' });
+  const [receiveForm, setReceiveForm] = useState({});
+  const [packForm, setPackForm] = useState({ salesOrderId: '' });
+  const [sourceForm, setSourceForm] = useState({ itemId: '', warehouseId: '', sourceWarehouseId: '', priority: '1', transportLeadTimeDays: '1' });
+  const [returnForm, setReturnForm] = useState({ supplierId: '', warehouseId: '', itemId: '', quantity: '1', purchaseInvoiceId: '', replacement: true, stockStatus: 'UNRESTRICTED', reason: '来料质量问题退货' });
+  const load = async () => {
+    try {
+      const [subRows, packRows, sourceRows, returnRows, reversalRows, invoiceRows] = await Promise.all([
+        api('/production/subcontract-orders'), api('/warehouse/packages'), api('/mrp/item-sources'),
+        api('/quality/supplier-returns'), api('/quality/purchase-invoice-reversals'), api('/purchasing/invoices'),
+      ]);
+      setSubOrders(subRows); setPackages(packRows); setSources(sourceRows); setReturns(returnRows); setReversals(reversalRows); setInvoices(invoiceRows); setLoadError('');
+    } catch (cause) { setLoadError(cause.message); }
+  };
+  useEffect(() => { load(); }, []);
+  const submit = async (action, message) => { await run(action, message); await load(); };
+  const itemOptions = (data.items ?? []).map((row) => [row.id, `${row.code} · ${row.name}`]);
+  const supplierOptions = (data.suppliers ?? []).map((row) => [row.id, `${row.code} · ${row.name}`]);
+  const warehouseOptions = (data.warehouses ?? []).map((row) => [row.id, `${row.code} · ${row.name}`]);
+  const salesOrders = (data.sales ?? []).filter((order) => ['OPEN', 'PARTIAL'].includes(order.status));
+  const tabs = [['production', '生产排程与外协'], ['packing', '包装发运'], ['sources', '多来源调拨'], ['returns', '退供应商与红冲']];
+  return <>
+    <SectionTitle title="业财深化 II" description="工序有限产能排程、外协发料 / 收货、包装发运、多来源调拨与退供应商换货红冲" />
+    {loadError && <div className="alert error">{loadError}</div>}
+    <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>
+    {tab === 'production' && <>
+      <div className="workspace-grid">
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>工序有限产能排程</h3><p>按交期顺序前推排程，占用工作中心日产能并跳过非工作日，结果写回工序排程日期</p></div></div>
+          <form className="form-stack" onSubmit={(event) => { event.preventDefault(); run(async () => { setScheduleResult(await api('/production/schedule', { method: 'POST', body: { startDate: scheduleForm.startDate, horizonDays: Number(scheduleForm.horizonDays || 14) } })); }, '工序排程已完成'); }}>
+            <div className="form-row">
+              <Field label="排程起始日"><input type="date" required value={scheduleForm.startDate} onChange={(e) => setScheduleForm({ ...scheduleForm, startDate: e.target.value })} /></Field>
+              <Field label="排程天数"><input type="number" min="1" max="365" value={scheduleForm.horizonDays} onChange={(e) => setScheduleForm({ ...scheduleForm, horizonDays: e.target.value })} /></Field>
+            </div>
+            <button className="button primary">运行有限产能排程 <span>→</span></button>
+          </form>
+          {scheduleResult && <div className="info-note" style={{ marginTop: 12 }}>区间 {scheduleResult.startDate} ~ {scheduleResult.horizonEnd} · 排程订单 {scheduleResult.scheduledOrderCount} 笔 · 延期 {scheduleResult.lateOrderCount} 笔</div>}
+          {scheduleResult?.orders?.length ? <div className="table-wrap" style={{ marginTop: 12 }}><table><thead><tr><th>生产订单</th><th>开工</th><th>完工</th><th>交期</th><th>延期</th><th>工序排程</th></tr></thead><tbody>
+            {scheduleResult.orders.map((order) => <tr key={order.orderId}>
+              <td className="code">{order.orderNo}</td><td>{order.orderStartDate ?? '—'}</td><td>{order.orderEndDate ?? '—'}</td><td>{order.dueDate ?? '—'}</td>
+              <td>{order.late ? <span className="status-pill status-cancelled">延期</span> : <span className="status-pill status-completed">按期</span>}</td>
+              <td>{order.operations.map((op) => `${op.operationCode} ${op.scheduledStartDate ?? '—'}~${op.scheduledEndDate ?? '—'}（${op.minutes} 分钟）`).join('；')}</td>
+            </tr>)}
+          </tbody></table></div> : null}
+        </section>
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>新建外协订单</h3><p>按外协成品 BOM 生成组件需求；发料转入 1408，收货按材料成本 + 加工费入库并确认应付</p></div></div>
+          <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/production/subcontract-orders', { method: 'POST', body: { supplierId: Number(subForm.supplierId), itemId: Number(subForm.itemId), warehouseId: Number(subForm.warehouseId), quantity: Number(subForm.quantity), feeUnitPrice: Number(subForm.feeUnitPrice) } }), '外协订单已创建'); }}>
+            <div className="form-row">
+              <Field label="外协供应商"><Select value={subForm.supplierId} onChange={(e) => setSubForm({ ...subForm, supplierId: e.target.value })} options={supplierOptions} /></Field>
+              <Field label="外协成品"><Select value={subForm.itemId} onChange={(e) => setSubForm({ ...subForm, itemId: e.target.value })} options={itemOptions} /></Field>
+            </div>
+            <div className="form-row">
+              <Field label="收发仓库"><Select value={subForm.warehouseId} onChange={(e) => setSubForm({ ...subForm, warehouseId: e.target.value })} options={warehouseOptions} /></Field>
+              <Field label="数量"><input type="number" min="0.001" step="0.001" required value={subForm.quantity} onChange={(e) => setSubForm({ ...subForm, quantity: e.target.value })} /></Field>
+              <Field label="加工费单价（元）"><input type="number" min="0" step="0.01" required value={subForm.feeUnitPrice} onChange={(e) => setSubForm({ ...subForm, feeUnitPrice: e.target.value })} /></Field>
+            </div>
+            <button className="button primary">创建外协订单</button>
+          </form>
+        </section>
+      </div>
+      <section className="panel table-panel" style={{ marginTop: 18 }}>
+        <div className="panel-head"><div><h3>外协订单</h3><p>{subOrders.length} 笔 · 组件未全部发料不能收货，超收会被拒绝</p></div></div>
+        {subOrders.length ? <div className="table-wrap"><table><thead><tr><th>外协单号</th><th>供应商 / 成品</th><th>数量</th><th>已收</th><th>加工费单价</th><th>状态</th><th>组件发料</th><th>收货记录</th><th>操作</th></tr></thead><tbody>
+          {subOrders.map((order) => <tr key={order.id}>
+            <td className="code">{order.order_no}</td>
+            <td>{order.supplier_name}<small className="cell-sub">{order.item_code} · {order.item_name} @ {order.warehouse_code}</small></td>
+            <td>{quantity(order.quantity)}</td><td>{quantity(order.received_quantity)}</td><td>{money(Number(order.fee_unit_cents ?? 0) / 100)}</td>
+            <td><span className="status-pill">{order.status}</span></td>
+            <td>{(order.components ?? []).map((component) => `${component.item_code} 已发 ${quantity(component.issued_quantity)}/${quantity(component.required_quantity)}`).join('；') || '—'}</td>
+            <td>{(order.receipts ?? []).map((receipt) => `${receipt.receipt_no} × ${quantity(receipt.quantity)} ${receipt.voucher_no ?? ''}`).join('；') || '—'}</td>
+            <td>{['OPEN', 'PARTIAL'].includes(order.status) ? <div className="form-row">
+              <button className="table-action" onClick={() => submit(() => api(`/production/subcontract-orders/${order.id}/issue-materials`, { method: 'POST' }), '外协组件已发料并转入在制')}>发料 →</button>
+              <input style={{ width: 70 }} type="number" min="0.001" step="0.001" placeholder="收货数" value={receiveForm[order.id] ?? ''} onChange={(e) => setReceiveForm({ ...receiveForm, [order.id]: e.target.value })} />
+              <button className="table-action" onClick={() => submit(() => api(`/production/subcontract-orders/${order.id}/receive`, { method: 'POST', body: { quantity: Number(receiveForm[order.id]) } }), '外协收货已入库并确认应付')}>收货 →</button>
+            </div> : <span className="muted">已关闭</span>}</td>
+          </tr>)}
+        </tbody></table></div> : <p className="muted">暂无外协订单</p>}
+      </section>
+    </>}
+    {tab === 'packing' && <>
+      <section className="panel form-panel">
+        <div className="panel-head"><div><h3>包装工作站</h3><p>把未发货订单数量装入包装单，包装单可整单发运（出库、结转成本、冲减 ATP 预留）</p></div></div>
+        <div className="form-row">
+          <Select value={packForm.salesOrderId} onChange={(e) => setPackForm({ ...packForm, salesOrderId: e.target.value })} options={salesOrders.map((order) => [order.id, `${order.order_no} · ${order.status} · 交期 ${order.delivery_date ?? '未定'}`])} empty="选择待包装销售订单" />
+          <button className="button primary" disabled={!packForm.salesOrderId} onClick={() => submit(() => api('/warehouse/packages', { method: 'POST', body: { salesOrderId: Number(packForm.salesOrderId) } }), '已按剩余未发数量生成包装单')}>包装剩余数量 →</button>
+        </div>
+        <div className="info-note" style={{ marginTop: 10 }}>采购收货与销售下单会自动生成上架 / 拣货任务（来源分别为采购收货行与销售订单行），可在「仓储执行」的任务列表中完成。</div>
+      </section>
+      <section className="panel table-panel" style={{ marginTop: 18 }}>
+        <div className="panel-head"><div><h3>包装单</h3><p>{packages.length} 张</p></div></div>
+        {packages.length ? <div className="table-wrap"><table><thead><tr><th>包装单号</th><th>销售订单</th><th>仓库</th><th>状态</th><th>明细</th><th>发运单</th><th>操作</th></tr></thead><tbody>
+          {packages.map((pkg) => <tr key={pkg.id}>
+            <td className="code">{pkg.package_no}</td><td className="code">{pkg.order_no}</td><td>{pkg.warehouse_code}</td>
+            <td><span className="status-pill">{pkg.status}</span></td>
+            <td>{(pkg.lines ?? []).map((line) => `${line.item_code} × ${quantity(line.quantity)}`).join('；') || '—'}</td>
+            <td className="code">{pkg.delivery_no ?? '—'}</td>
+            <td>{pkg.status === 'PACKED' ? <button className="table-action" onClick={() => submit(() => api(`/warehouse/packages/${pkg.id}/ship`, { method: 'POST' }), '包装单已发运')}>发运 →</button> : <span className="muted">已发运</span>}</td>
+          </tr>)}
+        </tbody></table></div> : <p className="muted">暂无包装单</p>}
+      </section>
+    </>}
+    {tab === 'sources' && <div className="workspace-grid">
+      <section className="panel form-panel">
+        <div className="panel-head"><div><h3>多来源调拨配置</h3><p>MRP 按优先级（1 最高）选择来源仓库，并将运输提前期按工作日顺延调拨下达</p></div></div>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/mrp/item-sources', { method: 'POST', body: { itemId: Number(sourceForm.itemId), warehouseId: Number(sourceForm.warehouseId), sourceWarehouseId: Number(sourceForm.sourceWarehouseId), priority: Number(sourceForm.priority || 1), transportLeadTimeDays: Number(sourceForm.transportLeadTimeDays || 0) } }), '物料来源已配置'); }}>
+          <Field label="物料"><Select value={sourceForm.itemId} onChange={(e) => setSourceForm({ ...sourceForm, itemId: e.target.value })} options={itemOptions} /></Field>
+          <div className="form-row">
+            <Field label="需求仓库"><Select value={sourceForm.warehouseId} onChange={(e) => setSourceForm({ ...sourceForm, warehouseId: e.target.value })} options={warehouseOptions} /></Field>
+            <Field label="来源仓库"><Select value={sourceForm.sourceWarehouseId} onChange={(e) => setSourceForm({ ...sourceForm, sourceWarehouseId: e.target.value })} options={warehouseOptions} /></Field>
+          </div>
+          <div className="form-row">
+            <Field label="优先级（1 最高）"><input type="number" min="1" max="999" value={sourceForm.priority} onChange={(e) => setSourceForm({ ...sourceForm, priority: e.target.value })} /></Field>
+            <Field label="运输提前期（工作日）"><input type="number" min="0" max="365" value={sourceForm.transportLeadTimeDays} onChange={(e) => setSourceForm({ ...sourceForm, transportLeadTimeDays: e.target.value })} /></Field>
+          </div>
+          <button className="button primary">保存来源配置</button>
+        </form>
+      </section>
+      <section className="panel table-panel">
+        <div className="panel-head"><div><h3>物料来源</h3><p>{sources.length} 条 · 未配置来源时按单仓采购 / 生产建议运行</p></div></div>
+        {sources.length ? <div className="table-wrap"><table><thead><tr><th>物料</th><th>需求仓库</th><th>来源仓库</th><th>优先级</th><th>运输提前期</th></tr></thead><tbody>
+          {sources.map((source) => <tr key={source.id}><td>{source.item_code} · {source.item_name}</td><td>{source.warehouse_code}</td><td>{source.source_warehouse_code}</td><td>{source.priority}</td><td>{source.transport_lead_time_days} 天</td></tr>)}
+        </tbody></table></div> : <p className="muted">暂无来源配置</p>}
+      </section>
+    </div>}
+    {tab === 'returns' && <>
+      <div className="workspace-grid">
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>退供应商（可换货）</h3><p>按库存平均成本冲减库存与应付；勾选换货自动生成同价补货采购订单</p></div></div>
+          <form className="form-stack" onSubmit={(event) => { event.preventDefault(); submit(() => api('/quality/supplier-returns', { method: 'POST', body: { supplierId: Number(returnForm.supplierId), warehouseId: Number(returnForm.warehouseId), purchaseInvoiceId: returnForm.purchaseInvoiceId ? Number(returnForm.purchaseInvoiceId) : undefined, replacement: Boolean(returnForm.replacement), stockStatus: returnForm.stockStatus, reason: returnForm.reason, lines: [{ itemId: Number(returnForm.itemId), quantity: Number(returnForm.quantity) }] } }), '退供应商单已过账'); }}>
+            <div className="form-row">
+              <Field label="供应商"><Select value={returnForm.supplierId} onChange={(e) => setReturnForm({ ...returnForm, supplierId: e.target.value })} options={supplierOptions} /></Field>
+              <Field label="仓库"><Select value={returnForm.warehouseId} onChange={(e) => setReturnForm({ ...returnForm, warehouseId: e.target.value })} options={warehouseOptions} /></Field>
+            </div>
+            <div className="form-row">
+              <Field label="退回物料"><Select value={returnForm.itemId} onChange={(e) => setReturnForm({ ...returnForm, itemId: e.target.value })} options={itemOptions} /></Field>
+              <Field label="数量"><input type="number" min="0.001" step="0.001" required value={returnForm.quantity} onChange={(e) => setReturnForm({ ...returnForm, quantity: e.target.value })} /></Field>
+            </div>
+            <div className="form-row">
+              <Field label="库存状态"><Select value={returnForm.stockStatus} onChange={(e) => setReturnForm({ ...returnForm, stockStatus: e.target.value })} options={[['UNRESTRICTED', '可用库存'], ['QUALITY', '质检中'], ['BLOCKED', '冻结库存']]} empty="可用库存" /></Field>
+              <Field label="关联采购发票（红冲用，可空）"><Select value={returnForm.purchaseInvoiceId} onChange={(e) => setReturnForm({ ...returnForm, purchaseInvoiceId: e.target.value })} options={invoices.map((invoice) => [invoice.id, `${invoice.invoice_no} · ${invoice.supplier_name ?? invoice.supplier_id}`])} empty="不关联发票" /></Field>
+            </div>
+            <Field label="退回原因"><input required minLength="2" maxLength="255" value={returnForm.reason} onChange={(e) => setReturnForm({ ...returnForm, reason: e.target.value })} /></Field>
+            <label className="field"><span>换货补货（自动生成补货采购订单）</span><input type="checkbox" checked={returnForm.replacement} onChange={(e) => setReturnForm({ ...returnForm, replacement: e.target.checked })} /></label>
+            <button className="button primary">登记退供应商 <span>→</span></button>
+          </form>
+        </section>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>退供应商单</h3><p>{returns.length} 笔</p></div></div>
+          {returns.length ? <div className="table-wrap"><table><thead><tr><th>退货单号</th><th>供应商 / 仓库</th><th>金额</th><th>明细</th><th>关联发票 / 补货单</th><th>操作</th></tr></thead><tbody>
+            {returns.map((record) => <tr key={record.id}>
+              <td className="code">{record.return_no}</td><td>{record.supplier_name}<small className="cell-sub">{record.warehouse_code}</small></td>
+              <td>{money(Number(record.total_cost_cents) / 100)}</td>
+              <td>{(record.lines ?? []).map((line) => `${line.item_code} × ${quantity(line.quantity)}`).join('；') || '—'}</td>
+              <td>{record.purchase_invoice_id ? `发票 #${record.purchase_invoice_id}` : '—'}{record.replacement_order_id ? <small className="cell-sub">补货采购单 #{record.replacement_order_id}</small> : null}</td>
+              <td><button className="table-action" onClick={() => { if (!record.purchase_invoice_id) { setLoadError('红冲需要退供应商单关联采购发票，请重新登记退货并选择关联发票'); return; } submit(() => api(`/quality/supplier-returns/${record.id}/reverse`, { method: 'POST', body: {} }), '退供应商红字发票已生成，进项税额已转出'); }}>红冲（进项转出）→</button></td>
+            </tr>)}
+          </tbody></table></div> : <p className="muted">暂无退供应商记录</p>}
+        </section>
+      </div>
+      <section className="panel table-panel" style={{ marginTop: 18 }}>
+        <div className="panel-head"><div><h3>采购发票红冲记录</h3><p>{reversals.length} 条 · 红字发票冲减应付、库存商品与进项税额转出</p></div></div>
+        {reversals.length ? <div className="table-wrap"><table><thead><tr><th>红字发票号</th><th>原采购发票</th><th>退供应商单</th><th>不含税</th><th>税额</th><th>价税合计</th><th>凭证</th></tr></thead><tbody>
+          {reversals.map((row) => <tr key={row.id}><td className="code">{row.reversal_no}</td><td className="code">{row.invoice_no}</td><td className="code">{row.return_no}</td><td>{money(Number(row.subtotal_cents) / 100)}</td><td>{money(Number(row.tax_cents) / 100)}</td><td>{money(Number(row.amount_cents) / 100)}</td><td className="code">{row.voucher_no ?? '—'}</td></tr>)}
+        </tbody></table></div> : <p className="muted">暂无红冲记录</p>}
+      </section>
+    </>}
+  </>;
+}
 
 createRoot(document.getElementById('root')).render(<App />);

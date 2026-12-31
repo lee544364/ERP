@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-31 | v0.7.0 | 仓储自动任务与包装发运、有限产能排程与外协、外币与平行账簿、审批矩阵与公司数据域、MRP 有限产能与多来源
+
+- **变更摘要**（逐项落地 `doc/prd/v0.6.0/prd.md` 第 6 节边界条目）：
+  - **仓储**：采购收货自动生成上架（PUTAWAY）任务（来源 `PURCHASE_RECEIPT_LINE`）、销售下单自动生成拣货（PICK）任务（来源 `SALES_ORDER_LINE`）；新增 `packing.js` 独立包装工作站——按剩余未发数量/指定行生成包装单 `PKG-*`，整单发运 `shipPackage` 原子抢占并调用销售交付、失败回滚包装状态、写回 `delivery_no`。
+  - **生产**：新增 `production-advanced.js`——工序级有限产能前推排程 `scheduleProductionOperations`（按交期排序、工作中心日产能与工厂日历跳过非工作日、写回工序 `scheduled_start_date/scheduled_end_date/scheduled_minutes`、统计延期）；外协 `createSubcontractOrder/issueSubcontractMaterials/receiveSubcontractOrder`（按 BOM 生成组件需求、发料过账 借 1408 / 贷 1405、收货按材料成本 + 加工费入库 借 1405 / 贷 1408 / 贷 2203 并生成 `SC` 未清项、分次收货 PARTIAL→CLOSED、超收/未发料/重复发料校验）。
+  - **财务**：新增 `finance-advanced.js`——外币业务单据（订单/发票币种、汇率、外币金额与本位币折算、往来汇率）与期末汇兑重估 `runFxRevaluation`（差额过账 6604 汇兑损益、更新未清项、期间+币种唯一）；平行账簿规则 `createLedgerRule/listLedgerRules` 与 `postJournal` 镜像生成目标账簿凭证（`source_voucher_id`、仅镜像匹配科目、不平衡 409 回滚）；税码有效期与行级多税率销售开票（`invoiceSalesOrder` 行 `tax_code_id/tax_rate/tax_amount_cents`）、纳税申报汇总 `getTaxReturn`（销项按税率/税码、进项、进项转出、应纳税额）、现金流量表 `getCashFlowStatement`（直接法、期初期末衔接、账簿隔离）、所有者权益变动表 `getEquityStatement`。
+  - **平台**：`app_users.company_id/data_scope` 公司数据域（认证暴露范围；公司范围用户创建采购/销售订单强制归属本公司，订单列表按公司过滤）；多级审批矩阵 `approval_policies/approval_steps`（按单据类型 + 金额区间分步、角色校验 403、maker-checker、步骤推进/驳回取消后续步骤、无策略单步通过、步骤明细查询）。
+  - **MRP**：`item_sources` 多来源调拨（优先级 + 运输提前期工作日回推，生成 `STOCK_TRANSFER` 与来源仓 `STOCK_TRANSFER_DEMAND`）；预测消耗策略 `NEAREST/FORWARD/BACKWARD` 与多版本预测（`demand_forecasts.forecast_version`、`mrp_runs.forecast_consumption_strategy/forecast_version`）；物料级时界 `items.time_fence_days`；有限产能 MRP `runMrp({finiteCapacity:true})` 按工作中心日产能顺延计划生产订单并标记 `CAPACITY_DELAYED`、`mrp_runs.finite_capacity`；`POST /api/mrp/runs` 与 `GET /api/mrp/forecasts` 透传/过滤新参数。
+  - **退供应商**：`createSupplierReturn` 支持 `purchaseInvoiceId`（供应商一致校验）与 `replacement`（自动生成同价补货采购订单）；`reverseSupplierReturnInvoice` 红字发票 `PR-*`（借 2203 / 贷 1405 / 贷 2223 进项税额转出，`PURCHASE_RETURN_TAX`）、减少原发票未清应付、重复/超额/未关联发票校验、计入纳税申报进项转出。
+- **架构及数据**：追加 `V008__deepening_v070.sql`（SQLite/MySQL 双套，由 `schema/tables.js` 与生成器产出，不改写 V001–V007）：11 张新表（`item_sources/approval_policies/approval_steps/ledger_rules/subcontract_orders/subcontract_order_components/subcontract_receipts/fx_revaluations/purchase_invoice_reversals/packages/package_lines`）+ 34 个既有表新增列 + 8 个索引（`uniq_approval_policies_type_step`、`uniq_fx_revaluations_period` 唯一索引）+ 科目 `6604/2223` + 凭证类型 `FX/SU/SF/RE` + `SUBCONTRACT_ISSUE` 映射种子；`init.sql`/`seed-config.sql` 同步；`db.js` 迁移白名单加入 `V008`。
+  - 前端：新增「财务深化 II」「业财深化 II」页面；销售订单增加外币与开票税码；MRP 深化增加预测版本/消耗策略/有限产能参数与运行标记；平台治理增加用户数据域与审批策略/步骤明细；`mrpTypeLabels/mrpExceptionLabels` 补充 `STOCK_TRANSFER/INSIDE_TIME_FENCE/CAPACITY_DELAYED`。
+- **文档**：新增 `doc/prd/v0.7.0/prd.md`；`doc/prd/v0.6.0/prd.md` 第 6 节添加 v0.7.0 落地更新说明（原文保留）；`review-response.md` 追加第九节；`doc/prd/erp-complete/{prd,architecture}.md`、`doc/prd/{qm,fi-co,mrp}/prd.md` 追加 v0.7.0 范围与边界；`README.md` 更新版本、功能与测试结果。
+- **测试结果**：
+  - SQLite：`npm test` 共 **100 项：99 通过、1 跳过（MySQL 集成测试默认跳过）、0 失败**。新增：`finance-v070.test.js`（3）、`production-v070.test.js`（4）、`platform-v070.test.js`（2）、`supplier-return-v070.test.js`（1）、`mrp-v070.test.js`（4）、`server-v070.test.js`（1，真实 HTTP 服务数据域/新路由/参数透传/权限）；`migration.test.js` 扩展 V001–V008 及 V008 表/列/索引/种子断言；`mrp-v060.test.js` 算法版本断言更新为 `MRP-1.2`；`src/backend/package.json` 测试脚本改为 `node --test --test-concurrency=4` 避免并行高负载下 HTTP 服务启动超时。
+  - MySQL 8.0 实机：本机 MySQL 8.0.33，重建 `erp_agent_test` 后执行 `npm run test:mysql`，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 13.6s（前次约 12.0s）；覆盖 V001–V008 迁移、V008 11 表/34 列/8 索引（含两个唯一索引）/种子、v0.4.x–v0.6.x 回归及 v0.7.0 全部主要流程。另在 `erp_agent_upgrade_test` 验证真实 MySQL 从 v0.6.0（V001–V007，103 表、科目 19）升级至 V008：版本 V001–V008、表 103 → 114、新表 11、新列 34（缺失 `[]`）、科目 19 → 32、凭证类型 4、映射 2、账簿 2，自定义仓库与演示数据保留。
+  - 构建：`npm run build` 通过（`dist/assets/index-*.js` 约 451 kB，gzip 约 117 kB）。
+- **发布方式**：版本号 0.7.0，提交附 `v0.7.0` 标签并推送 `origin/master` 与标签。
+- **未实现/边界**：波次排序优化；有限产能排程为启发式前推（无优化求解器/换型/并行资源/自动重排）、MRP 有限产能为简单顺延；外协无退货/质检/损耗结算；外币未覆盖库存/固定资产/报表折算与折算差额；平行账簿无准则差异规则引擎与合并抵消；采购发票仍整单单一税率；纳税申报无申报表格式/附加税/所得税；现金流量表仅直接法；固定资产无重估/减值；公司数据域仅覆盖订单列表与新建归属、未全量隔离主数据/库存/凭证/往来/报表；审批矩阵为顺序步骤、无并行会签/条件分支且未强制接入业务单据；退供应商红冲为整单金额比例、换货以补货采购订单表示、无按行部分红冲与供应商绩效；前端无登录页、审计同步写库无归档/防篡改。详见 `doc/prd/v0.7.0/prd.md` 第 6 节与 `review-response.md` 9.3。
+
 ## 2026-12-31 | v0.6.0 | 仓储执行、生产现场、财务深化、平台治理与 MRP 深化
 
 - **变更摘要**：

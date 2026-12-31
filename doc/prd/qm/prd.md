@@ -50,3 +50,8 @@
 - **工序检验**：工艺路线 `inspection_required=1` 的工序报工生成 `PRODUCTION_OPERATION` 检验批并挂起（`INSPECTION_PENDING`）；接受后按累计确认量/计划量更新工序完成状态，拒收/报废回退确认量、置 `REWORK` 并生成 NCR（详见 `doc/prd/v0.6.0/prd.md` §1.2）。
 - **退供应商处置单**：拒收检验批可创建供应商退货单（`supplier_returns/supplier_return_lines`），校验拒收状态、仓库一致、累计退量不超过拒收批次，按状态扣减库存并过账 `PURCHASE_RETURN` 凭证（`supplier-return.test.js` 2 项通过）。
 - 未实现：完工质检不合格的专门返工/让步接收/报废处置流程、退供应商与发票红冲/换货闭环、供应商绩效评分。
+
+## v0.7.0 扩展（2026-12-31）
+
+- **退供应商换货与红冲**：`createSupplierReturn` 支持 `purchaseInvoiceId`（校验发票存在与供应商一致）与 `replacement`（自动生成同价补货采购订单）；`reverseSupplierReturnInvoice` 对已过账退供应商单生成红字发票（`purchase_invoice_reversals`、`PR-*`）并过账 借 2203 / 贷 1405 / 贷 2223（进项税额转出），同步减少原发票未清应付；重复红冲 409 `SUPPLIER_RETURN_ALREADY_REVERSED`、累计超额 409 `REVERSAL_OVER_INVOICE`、未关联发票 400 `PURCHASE_INVOICE_REQUIRED`；`listPurchaseInvoiceReversals` 查询红冲记录；红冲税额进入纳税申报 `reversedInputTaxCents`。测试：`supplier-return-v070.test.js` 通过；MySQL 集成测试覆盖。
+- **未实现**：换货收货核销跟踪、按行/按税额明细部分红冲、红字发票号管理、供应商绩效评分、委外质检。

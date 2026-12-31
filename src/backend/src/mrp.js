@@ -10,7 +10,7 @@ import { createStockTransferInTx } from './warehouse.js';
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 const roundQuantity = (value) => Math.round(value * 1000) / 1000;
 const toNumber = (value) => Number(value ?? 0);
-const ALGORITHM_VERSION = 'MRP-1.1';
+const ALGORITHM_VERSION = 'MRP-1.2';
 
 export const addDays = (date, days) => {
   const value = new Date(`${date}T00:00:00Z`);
@@ -166,20 +166,67 @@ export async function createDemandForecast(input) {
     if (!warehouse.length) fail(400, 'WAREHOUSE_NOT_FOUND', '仓库不存在或已停用');
     const quantity = roundQuantity(input.quantity);
     if (!(quantity > 0)) fail(400, 'INVALID_QUANTITY', '预测量必须大于零');
+    const forecastVersion = String(input.forecastVersion ?? 'BASELINE').trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{1,32}$/.test(forecastVersion)) fail(400, 'INVALID_FORECAST_VERSION', '预测版本编码无效');
     const now = utcNow();
     const result = await tx.query(
-      'INSERT INTO demand_forecasts (item_id, warehouse_id, forecast_date, quantity, status, remark, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [input.itemId, input.warehouseId, input.forecastDate, quantity, 'OPEN', input.remark ?? null, now, now],
+      'INSERT INTO demand_forecasts (item_id, warehouse_id, forecast_date, quantity, status, forecast_version, remark, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [input.itemId, input.warehouseId, input.forecastDate, quantity, 'OPEN', forecastVersion, input.remark ?? null, now, now],
     );
-    return { id: result.insertId, itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), forecastDate: input.forecastDate, quantity };
+    return { id: result.insertId, itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), forecastDate: input.forecastDate, quantity, forecastVersion };
   });
 }
 
-export async function listDemandForecasts({ status } = {}) {
-  const where = status ? 'WHERE f.status=?' : '';
+export async function listDemandForecasts({ status, forecastVersion } = {}) {
+  const conditions = [];
+  const parameters = [];
+  if (status) { conditions.push('f.status=?'); parameters.push(status); }
+  if (forecastVersion) { conditions.push('f.forecast_version=?'); parameters.push(String(forecastVersion).trim().toUpperCase()); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   return (await db.query(`SELECT f.*, i.code AS item_code, i.name AS item_name, i.unit, w.code AS warehouse_code
     FROM demand_forecasts f JOIN items i ON i.id=f.item_id JOIN warehouses w ON w.id=f.warehouse_id
-    ${where} ORDER BY f.forecast_date, f.id DESC LIMIT 200`, status ? [status] : [])).rows;
+    ${where} ORDER BY f.forecast_date, f.id DESC LIMIT 200`, parameters)).rows;
+}
+
+// ---- Multi-source transfer supply (v0.7.0) --------------------------------------------------------------
+
+/**
+ * Configure an item transfer source for a demand warehouse. priority 1 is the preferred source and
+ * transportLeadTimeDays is offset as calendar working days when MRP dates the transfer release.
+ */
+export async function createItemSource(input) {
+  return db.transaction(async (tx) => {
+    const item = await rows(tx, 'SELECT id FROM items WHERE id=? AND active_flag=1', [input.itemId]);
+    if (!item.length) fail(400, 'ITEM_NOT_FOUND', '物料不存在或已停用');
+    const warehouse = await rows(tx, 'SELECT id FROM warehouses WHERE id=? AND active_flag=1', [input.warehouseId]);
+    if (!warehouse.length) fail(400, 'WAREHOUSE_NOT_FOUND', '需求仓库不存在或已停用');
+    const sourceWarehouse = await rows(tx, 'SELECT id FROM warehouses WHERE id=? AND active_flag=1', [input.sourceWarehouseId]);
+    if (!sourceWarehouse.length) fail(400, 'WAREHOUSE_NOT_FOUND', '来源仓库不存在或已停用');
+    if (Number(input.warehouseId) === Number(input.sourceWarehouseId)) fail(400, 'INVALID_SOURCE_WAREHOUSE', '需求仓库不能与来源仓库相同');
+    const priority = input.priority === undefined ? 1 : Math.round(Number(input.priority));
+    if (!(priority >= 1)) fail(400, 'INVALID_PRIORITY', '来源优先级必须为正整数');
+    const transportLeadTimeDays = input.transportLeadTimeDays === undefined ? 0 : Math.round(Number(input.transportLeadTimeDays));
+    if (!(transportLeadTimeDays >= 0)) fail(400, 'INVALID_TRANSPORT_LEAD_TIME', '运输提前期不能为负数');
+    const existing = await rows(tx, 'SELECT id FROM item_sources WHERE item_id=? AND warehouse_id=? AND source_warehouse_id=?',
+      [input.itemId, input.warehouseId, input.sourceWarehouseId]);
+    if (existing.length) fail(409, 'ITEM_SOURCE_EXISTS', '该物料在此需求仓库下已配置相同来源仓库');
+    const now = utcNow();
+    const result = await tx.query(
+      'INSERT INTO item_sources (item_id, warehouse_id, source_warehouse_id, priority, transport_lead_time_days, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      [input.itemId, input.warehouseId, input.sourceWarehouseId, priority, transportLeadTimeDays, now, now],
+    );
+    return { id: Number(result.insertId), itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), sourceWarehouseId: Number(input.sourceWarehouseId), priority, transportLeadTimeDays };
+  });
+}
+
+export async function listItemSources({ itemId, warehouseId } = {}) {
+  const conditions = ['s.active_flag=1'];
+  const parameters = [];
+  if (itemId) { conditions.push('s.item_id=?'); parameters.push(itemId); }
+  if (warehouseId) { conditions.push('s.warehouse_id=?'); parameters.push(warehouseId); }
+  return (await db.query(`SELECT s.*, i.code AS item_code, i.name AS item_name, w.code AS warehouse_code, sw.code AS source_warehouse_code
+    FROM item_sources s JOIN items i ON i.id=s.item_id JOIN warehouses w ON w.id=s.warehouse_id JOIN warehouses sw ON sw.id=s.source_warehouse_id
+    WHERE ${conditions.join(' AND ')} ORDER BY s.item_id, s.warehouse_id, s.priority, s.id`, parameters)).rows;
 }
 
 export async function cancelDemandForecast(id) {
@@ -199,12 +246,16 @@ export async function cancelDemandForecast(id) {
  *  - forecastConsumptionDays: window used to consume open demand forecasts with real sales orders.
  *  - simulate: calculate a what-if plan without persisting run/proposals/traces/elements.
  */
-export async function runMrp({ horizonDays = 30, warehouseId = null, startDate = null, scopeItems = null, timeFenceDays = 0, forecastConsumptionDays = 7, simulate = false } = {}) {
+export async function runMrp({ horizonDays = 30, warehouseId = null, startDate = null, scopeItems = null, timeFenceDays = 0, forecastConsumptionDays = 7, simulate = false, forecastConsumptionStrategy = 'NEAREST', forecastVersion = null, finiteCapacity = false } = {}) {
   const horizonStart = startDate ?? utcDate();
   assertIsoDate(horizonStart, 'INVALID_START_DATE', '计划期起始日期');
   const horizonEnd = addDays(horizonStart, horizonDays - 1);
   const fenceDays = Math.max(0, Math.round(Number(timeFenceDays) || 0));
   const consumptionWindow = Math.max(0, Math.round(Number(forecastConsumptionDays) || 0));
+  const consumptionStrategy = String(forecastConsumptionStrategy ?? 'NEAREST').trim().toUpperCase();
+  if (!['NEAREST', 'FORWARD', 'BACKWARD'].includes(consumptionStrategy)) fail(400, 'INVALID_CONSUMPTION_STRATEGY', '预测消耗策略只能是 NEAREST、FORWARD 或 BACKWARD');
+  const forecastVersionFilter = forecastVersion ? String(forecastVersion).trim().toUpperCase() : null;
+  const capacityConstrained = Boolean(finiteCapacity);
   return db.transaction(async (tx) => {
     if (warehouseId) {
       const warehouse = await rows(tx, 'SELECT id FROM warehouses WHERE id=? AND active_flag=1', [warehouseId]);
@@ -231,8 +282,9 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     const requestedItemIds = scopeItems?.length ? new Set(scopeItems.map(Number)) : null;
 
     // Factory calendar: days explicitly marked as non-working are skipped when offsetting lead times.
-    const calendarRows = await rows(tx, 'SELECT calendar_date, is_workday FROM work_calendar ORDER BY calendar_date');
+    const calendarRows = await rows(tx, 'SELECT calendar_date, is_workday, capacity_minutes FROM work_calendar ORDER BY calendar_date');
     const calendarMap = new Map(calendarRows.map((row) => [String(row.calendar_date).slice(0, 10), Number(row.is_workday) === 1]));
+    const calendarCapacity = new Map(calendarRows.map((row) => [String(row.calendar_date).slice(0, 10), Number(row.capacity_minutes ?? 0)]));
     const isWorkday = (date) => (calendarMap.has(date) ? calendarMap.get(date) : true);
     const workdayBack = (date, days) => {
       let value = date;
@@ -264,7 +316,12 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id
       WHERE o.status IN ('OPEN','PARTIAL') ORDER BY l.id`);
     const pirs = await rows(tx, 'SELECT * FROM planned_independent_requirements WHERE status=? ORDER BY id', ['OPEN']);
-    const forecasts = await rows(tx, "SELECT * FROM demand_forecasts WHERE status='OPEN' ORDER BY forecast_date, id");
+    const forecasts = forecastVersionFilter
+      ? await rows(tx, "SELECT * FROM demand_forecasts WHERE status='OPEN' AND forecast_version=? ORDER BY forecast_date, id", [forecastVersionFilter])
+      : await rows(tx, "SELECT * FROM demand_forecasts WHERE status='OPEN' ORDER BY forecast_date, id");
+    const sourceRows = await rows(tx, 'SELECT * FROM item_sources WHERE active_flag=1 ORDER BY priority, id');
+    const sourcesByKey = new Map();
+    for (const source of sourceRows) bucketPush(sourcesByKey, `${Number(source.item_id)}:${Number(source.warehouse_id)}`, source);
     const purchaseSupplies = await rows(tx, `SELECT l.id AS line_id, l.item_id, o.warehouse_id, o.order_no, COALESCE(o.expected_date, o.order_date) AS due_date,
       (l.ordered_quantity - l.received_quantity) AS quantity
       FROM purchase_order_lines l JOIN purchase_orders o ON o.id=l.order_id
@@ -284,8 +341,12 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       warehouseId: warehouseId ? Number(warehouseId) : null,
       timeFenceDays: fenceDays,
       forecastConsumptionDays: consumptionWindow,
-      calendar: calendarRows.map((row) => ({ date: String(row.calendar_date).slice(0, 10), isWorkday: Number(row.is_workday) })),
-      items: items.map((item) => ({ id: item.id, code: item.code, procurementType: item.procurement_type, leadTimeDays: item.lead_time_days, safetyStock: item.safety_stock, minOrderQty: item.min_order_qty, orderMultiple: item.order_multiple, fixedOrderQty: item.fixed_order_qty, maxOrderQty: item.max_order_qty, sourceWarehouseId: item.source_warehouse_id })),
+      forecastConsumptionStrategy: consumptionStrategy,
+      forecastVersion: forecastVersionFilter,
+      finiteCapacity: capacityConstrained,
+      itemSources: sourceRows.map((source) => ({ itemId: toNumber(source.item_id), warehouseId: toNumber(source.warehouse_id), sourceWarehouseId: toNumber(source.source_warehouse_id), priority: toNumber(source.priority), transportLeadTimeDays: toNumber(source.transport_lead_time_days) })),
+      calendar: calendarRows.map((row) => ({ date: String(row.calendar_date).slice(0, 10), isWorkday: Number(row.is_workday), capacityMinutes: Number(row.capacity_minutes ?? 0) })),
+      items: items.map((item) => ({ id: item.id, code: item.code, procurementType: item.procurement_type, leadTimeDays: item.lead_time_days, safetyStock: item.safety_stock, minOrderQty: item.min_order_qty, orderMultiple: item.order_multiple, fixedOrderQty: item.fixed_order_qty, maxOrderQty: item.max_order_qty, sourceWarehouseId: item.source_warehouse_id, timeFenceDays: item.time_fence_days })),
       boms: [...bomByOutput.entries()].sort((a, b) => a[0] - b[0]).map(([outputId, bom]) => ({ outputId, bomId: bom.bomId, lines: bom.lines })),
       balances: balances.map((row) => ({ itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), qualityQuantity: toNumber(row.quality_quantity), blockedQuantity: toNumber(row.blocked_quantity), id: toNumber(row.id) })),
       salesDemands: salesDemands.map((row) => ({ lineId: toNumber(row.line_id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.demand_date })),
@@ -302,9 +363,9 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     let runId = null;
     if (!simulate) {
       const runResult = await tx.query(
-        `INSERT INTO mrp_runs (run_no, horizon_start, horizon_end, warehouse_id, algorithm_version, input_hash, status, time_fence_days, started_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [runNo, horizonStart, horizonEnd, warehouseId ?? null, ALGORITHM_VERSION, inputHash, 'RUNNING', fenceDays, now, now],
+        `INSERT INTO mrp_runs (run_no, horizon_start, horizon_end, warehouse_id, algorithm_version, input_hash, status, time_fence_days, forecast_consumption_strategy, finite_capacity, started_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [runNo, horizonStart, horizonEnd, warehouseId ?? null, ALGORITHM_VERSION, inputHash, 'RUNNING', fenceDays, consumptionStrategy, capacityConstrained ? 1 : 0, now, now],
       );
       runId = runResult.insertId;
     }
@@ -379,7 +440,23 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     for (const demand of salesDemandEntries) {
       const candidates = (forecastByKey.get(demand.key) ?? [])
         .filter((forecast) => forecast.remaining > 0 && Math.abs(dayDiff(forecast.forecastDate, demand.date)) <= consumptionWindow)
-        .sort((left, right) => Math.abs(dayDiff(left.forecastDate, demand.date)) - Math.abs(dayDiff(right.forecastDate, demand.date)) || (left.forecastDate <= right.forecastDate ? -1 : 1) || (left.id - right.id));
+        .sort((left, right) => {
+          const leftDiff = dayDiff(left.forecastDate, demand.date);
+          const rightDiff = dayDiff(right.forecastDate, demand.date);
+          if (consumptionStrategy === 'FORWARD') {
+            // Prefer forecasts on/after the sales order date, earliest first; then past forecasts latest first.
+            const leftRank = leftDiff >= 0 ? 0 : 1;
+            const rightRank = rightDiff >= 0 ? 0 : 1;
+            return leftRank - rightRank || (leftRank === 0 ? leftDiff - rightDiff : rightDiff - leftDiff) || left.id - right.id;
+          }
+          if (consumptionStrategy === 'BACKWARD') {
+            // Prefer forecasts on/before the sales order date, latest first; then future forecasts earliest first.
+            const leftRank = leftDiff <= 0 ? 0 : 1;
+            const rightRank = rightDiff <= 0 ? 0 : 1;
+            return leftRank - rightRank || (leftRank === 0 ? rightDiff - leftDiff : leftDiff - rightDiff) || left.id - right.id;
+          }
+          return Math.abs(leftDiff) - Math.abs(rightDiff) || (left.forecastDate <= right.forecastDate ? -1 : 1) || left.id - right.id;
+        });
       let quantityLeft = demand.quantity;
       for (const forecast of candidates) {
         if (!(quantityLeft > 0)) break;
@@ -494,7 +571,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       itemCount: 0, proposalCount: 0, purchaseProposalCount: 0, plannedOrderCount: 0, stockTransferProposalCount: 0,
       infeasibleProposalCount: 0, bucketCount: 0, exceptionCount: 0, exceptions: {},
       forecastConsumedQuantity, forecastRemainingQuantity, forecastDemandCount: forecastStates.filter((forecast) => forecast.remaining > 0).length,
-      timeFenceSkippedCount: 0, calendarAdjustedCount: 0, simulated: Boolean(simulate),
+      timeFenceSkippedCount: 0, calendarAdjustedCount: 0, simulated: Boolean(simulate), capacityDelayedCount: 0,
     };
     // While a shortage can only be released before the horizon start it is reported once as infeasible and
     // not counted as supply; later buckets reuse that held exception until a feasible release date is reached.
@@ -503,7 +580,8 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     const pendingProposals = [];
     let tempProposalId = 0;
     const fenceEnd = fenceDays > 0 ? addDays(horizonStart, fenceDays - 1) : null;
-    const exceptionLabels = { BOM_MISSING: '缺少有效 BOM', BOM_COMPONENT_INACTIVE: 'BOM 组件停用或不存在', LOT_SPLIT: '批量拆分', INSIDE_TIME_FENCE: '计划时界内冻结' };
+    const exceptionLabels = { BOM_MISSING: '缺少有效 BOM', BOM_COMPONENT_INACTIVE: 'BOM 组件停用或不存在', LOT_SPLIT: '批量拆分', INSIDE_TIME_FENCE: '计划时界内冻结', CAPACITY_DELAYED: '有限产能顺延' };
+    const capacityProposals = [];
 
     // Process warehouses in descending id so a distribution warehouse (typically created later) is planned
     // before its central source warehouse, allowing same-run transfer dependent demand.
@@ -522,6 +600,15 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
         const safety = safetyApplies ? item.safety_stock : 0;
         if (!hasDirectDemand && !hasSupply && !hasStock && !(safety > 0)) continue;
         summary.itemCount += 1;
+        // Item-level time fence overrides the run-level fence when configured.
+        const itemFenceDays = Number(item.time_fence_days) > 0 ? Math.round(Number(item.time_fence_days)) : fenceDays;
+        const fenceEnd = itemFenceDays > 0 ? addDays(horizonStart, itemFenceDays - 1) : null;
+        const explicitSources = (sourcesByKey.get(key) ?? [])
+          .filter((source) => Number(source.source_warehouse_id) !== warehouse && allWarehouses.includes(Number(source.source_warehouse_id)));
+        const transferOption = explicitSources.length
+          ? { sourceWarehouseId: Number(explicitSources[0].source_warehouse_id), transportLeadTimeDays: Math.max(0, Math.round(Number(explicitSources[0].transport_lead_time_days ?? 0))) }
+          : (item.source_warehouse_id && item.source_warehouse_id !== warehouse && allWarehouses.includes(item.source_warehouse_id)
+            ? { sourceWarehouseId: item.source_warehouse_id, transportLeadTimeDays: 0 } : null);
         const demandByDate = new Map();
         const supplyByDate = new Map();
         for (const demand of demandsByKey.get(key) ?? []) bucketPush(demandByDate, demand.dueDate, demand);
@@ -535,8 +622,9 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
           const supply = roundQuantity(supplyEntries.reduce((sum, entry) => sum + entry.quantity, 0));
           const availableBefore = roundQuantity(projected + supply);
           const shortage = roundQuantity(Math.max(0, demand + safety - availableBefore));
-          const releaseDate = workdayBack(date, item.lead_time_days);
-          const calendarAdjusted = releaseDate !== addDays(date, -item.lead_time_days);
+          const leadTimeDays = transferOption ? transferOption.transportLeadTimeDays : item.lead_time_days;
+          const releaseDate = workdayBack(date, leadTimeDays);
+          const calendarAdjusted = releaseDate !== addDays(date, -leadTimeDays);
           let shortageToPlan = shortage;
           const heldInfeasible = infeasibleCoverage.get(key) ?? 0;
           if (heldInfeasible > 0) {
@@ -567,7 +655,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
               multiple: item.order_multiple,
               fixed: item.fixed_order_qty,
             });
-            const transferSourceId = item.source_warehouse_id && item.source_warehouse_id !== warehouse && allWarehouses.includes(item.source_warehouse_id) ? item.source_warehouse_id : null;
+            const transferSourceId = transferOption?.sourceWarehouseId ?? null;
             const proposalType = transferSourceId ? 'STOCK_TRANSFER' : (item.procurement_type === 'MAKE' ? 'PLANNED_ORDER' : 'PURCHASE_REQUISITION');
             const bom = bomByOutput.get(itemId);
             let baseException = null;
@@ -604,6 +692,9 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
                   [runId, proposalType, itemId, warehouse, sourceWarehouseId, chunk, unit, releaseDate, date, 'PROPOSED', infeasible ? 0 : 1, exceptionCode, reason, coveredJson, now, now],
                 );
                 proposalId = proposalInsert.insertId;
+              }
+              if (proposalType === 'PLANNED_ORDER' && !infeasible) {
+                capacityProposals.push({ proposalId, itemId, quantity: chunk, releaseDate, receiptDate: date });
               }
               summary.proposalCount += 1;
               if (proposalType === 'PURCHASE_REQUISITION') summary.purchaseProposalCount += 1;
@@ -652,8 +743,80 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       }
     }
 
+    // Finite-capacity pass: planned production orders are scheduled against work-centre daily capacity
+    // (factory calendar aware); when completion exceeds the planned receipt date the receipt is delayed.
+    if (capacityConstrained && capacityProposals.length) {
+      const routingRows = await rows(tx, `SELECT pr.output_item_id, pr.sequence_no, pr.standard_minutes_per_unit, pr.work_center_id, wc.daily_capacity_minutes
+        FROM product_routings pr JOIN work_centers wc ON wc.id=pr.work_center_id WHERE pr.active_flag=1 AND wc.active_flag=1 ORDER BY pr.output_item_id, pr.sequence_no, pr.id`);
+      const routingByItem = new Map();
+      const centerCapacity = new Map();
+      for (const row of routingRows) {
+        bucketPush(routingByItem, Number(row.output_item_id), row);
+        if (row.daily_capacity_minutes !== null && row.daily_capacity_minutes !== undefined) centerCapacity.set(Number(row.work_center_id), Number(row.daily_capacity_minutes));
+      }
+      const capacityUsage = new Map();
+      const nextWorkdayDate = (date) => {
+        let value = date;
+        let guard = 0;
+        while (!isWorkday(value) && guard < 3700) { value = addDays(value, 1); guard += 1; }
+        return value;
+      };
+      const allocateMinutes = (workCenterId, minutes, fromDate) => {
+        let date = nextWorkdayDate(fromDate);
+        let left = Math.round(minutes);
+        let guard = 0;
+        let lastDate = date;
+        while (left > 0 && guard < 4000) {
+          const key = `${workCenterId}:${date}`;
+          const calendarCap = calendarCapacity.get(date) ?? 0;
+          const dailyCap = calendarCap > 0 ? calendarCap : (centerCapacity.get(workCenterId) ?? 480);
+          const used = capacityUsage.get(key) ?? 0;
+          const available = dailyCap - used;
+          if (available > 0) {
+            const take = Math.min(available, left);
+            capacityUsage.set(key, used + take);
+            left -= take;
+            lastDate = date;
+          }
+          if (left > 0) { date = nextWorkdayDate(addDays(date, 1)); guard += 1; }
+        }
+        return lastDate;
+      };
+      const orderedProposals = [...capacityProposals].sort((left, right) => left.receiptDate.localeCompare(right.receiptDate) || left.proposalId - right.proposalId);
+      for (const entry of orderedProposals) {
+        const route = routingByItem.get(entry.itemId);
+        if (!route || !route.length) continue;
+        let cursor = entry.releaseDate;
+        let completion = entry.receiptDate;
+        for (const operation of route) {
+          const minutes = Math.round(Number(entry.quantity) * Number(operation.standard_minutes_per_unit ?? 0));
+          if (!(minutes > 0)) continue;
+          cursor = allocateMinutes(Number(operation.work_center_id), minutes, cursor);
+        }
+        completion = cursor;
+        if (completion <= entry.receiptDate) continue;
+        summary.capacityDelayedCount += 1;
+        summary.exceptionCount += 1;
+        summary.exceptions.CAPACITY_DELAYED = (summary.exceptions.CAPACITY_DELAYED ?? 0) + 1;
+        const delayNote = `；有限产能顺延：原预计到货 ${entry.receiptDate} → ${completion}`;
+        if (simulate) {
+          const target = pendingProposals.find((proposal) => proposal.id === entry.proposalId);
+          if (target) {
+            target.receipt_date = completion;
+            target.exception_code = target.exception_code ?? 'CAPACITY_DELAYED';
+            target.reason = `${target.reason}${delayNote}`;
+          }
+        } else {
+          const current = (await rows(tx, 'SELECT exception_code, reason FROM mrp_proposals WHERE id=?', [entry.proposalId]))[0];
+          if (current) {
+            await tx.query('UPDATE mrp_proposals SET receipt_date=?, exception_code=?, reason=?, updated_at=? WHERE id=?',
+              [completion, current.exception_code ?? 'CAPACITY_DELAYED', `${current.reason ?? ''}${delayNote}`, now, entry.proposalId]);
+          }
+        }
+      }
+    }
     if (simulate) {
-      return { simulated: true, id: null, runNo: null, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'SIMULATED', summary, proposals: pendingProposals };
+      return { simulated: true, id: null, runNo: null, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, forecastConsumptionStrategy: consumptionStrategy, forecastVersion: forecastVersionFilter, finiteCapacity: capacityConstrained, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'SIMULATED', summary, proposals: pendingProposals };
     }
 
     for (const element of elements) {
@@ -666,7 +829,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     // Non-firm proposals from earlier runs are superseded by this completed run; firm/converted proposals are preserved.
     await tx.query("UPDATE mrp_proposals SET status='OBSOLETE', updated_at=? WHERE status='PROPOSED' AND run_id<>?", [now, runId]);
     await tx.query('UPDATE mrp_runs SET status=?, summary_json=?, completed_at=? WHERE id=?', ['COMPLETED', JSON.stringify(summary), utcNow(), runId]);
-    return { id: runId, runNo, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'COMPLETED', summary };
+    return { id: runId, runNo, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, forecastConsumptionStrategy: consumptionStrategy, forecastVersion: forecastVersionFilter, finiteCapacity: capacityConstrained, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'COMPLETED', summary };
   });
 }
 

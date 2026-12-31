@@ -62,7 +62,69 @@ export async function postJournal(tx, { eventType, sourceType, sourceId, amountC
   if (docType.rows.length) {
     await tx.query('INSERT INTO finance_document_meta (voucher_id, document_type_code, fiscal_year, period_code, reference_no, created_at) VALUES (?, ?, ?, ?, ?, ?)', [voucherResult.insertId, docType.rows[0].document_type_code, Number(date.slice(0, 4)), periodCode, `${sourceType}-${sourceId}`, now]);
   }
-  return { id: voucherResult.insertId, voucher_no: voucherNo };
+  // Parallel ledger rules: mirror the voucher into secondary ledgers on a best-effort deterministic basis.
+  // Rules match by source ledger + event type ('*' wildcard) + source account; unmatched lines are copied as-is.
+  const parallelVouchers = [];
+  const rules = (await tx.query('SELECT * FROM ledger_rules WHERE source_ledger_id=? AND active_flag=1 ORDER BY target_ledger_id, id', [ledgerId])).rows;
+  if (rules.length) {
+    const byTarget = new Map();
+    for (const rule of rules) {
+      if (rule.event_type !== '*' && rule.event_type !== eventType) continue;
+      const list = byTarget.get(Number(rule.target_ledger_id)) ?? [];
+      list.push(rule);
+      byTarget.set(Number(rule.target_ledger_id), list);
+    }
+    let parallelIndex = 0;
+    for (const [targetLedgerId, targetRules] of byTarget) {
+      if (targetLedgerId === Number(ledgerId)) continue;
+      const targetLedger = (await tx.query('SELECT id, company_id FROM ledgers WHERE id=? AND active_flag=1', [targetLedgerId])).rows[0];
+      if (!targetLedger) continue;
+      const ruleBySourceAccount = new Map(targetRules.map((rule) => [rule.source_account_code, rule]));
+      const mirrored = [];
+      let mirrorDebit = 0;
+      let mirrorCredit = 0;
+      for (const [index, mapping] of mappingResult.rows.entries()) {
+        const lineAmount = mapping.amountCents ?? amountCents;
+        const debit = mapping.side === 'DEBIT' ? lineAmount : 0;
+        const credit = mapping.side === 'CREDIT' ? lineAmount : 0;
+        const rule = ruleBySourceAccount.get(mapping.account_code);
+        const targetAccount = rule ? rule.target_account_code : mapping.account_code;
+        const multiplier = rule ? Number(rule.multiplier_bp) / 10000 : 1;
+        const targetDebit = rule ? Math.round(debit * multiplier) : debit;
+        const targetCredit = rule ? Math.round(credit * multiplier) : credit;
+        if (targetDebit === 0 && targetCredit === 0) continue;
+        let accountName = mapping.account_name;
+        if (rule) {
+          const account = (await tx.query('SELECT account_name FROM gl_accounts WHERE account_code=?', [targetAccount])).rows[0];
+          accountName = account?.account_name ?? mapping.account_name;
+        }
+        mirrorDebit += targetDebit;
+        mirrorCredit += targetCredit;
+        mirrored.push({ line_no: index + 1, account_code: targetAccount, account_name: accountName, debit: targetDebit, credit: targetCredit, mapping });
+      }
+      if (!mirrored.length) continue;
+      if (mirrorDebit !== mirrorCredit) fail(409, 'LEDGER_RULE_UNBALANCED', `账簿规则派生到账簿 ${targetLedgerId} 的平行凭证借贷不平衡`);
+      parallelIndex += 1;
+      const parallelSourceType = `${sourceType}#L${targetLedgerId}`.slice(0, 32);
+      const parallelEvent = await tx.query('INSERT INTO accounting_events (event_type, source_type, source_id, amount_cents, status, occurred_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [eventType, parallelSourceType, sourceId, mirrorDebit, 'POSTED', now, now, now]);
+      const parallelNo = documentNo('JV');
+      const parallelVoucher = await tx.query('INSERT INTO vouchers (voucher_no, event_id, voucher_date, summary, status, ledger_id, company_id, source_voucher_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [parallelNo, parallelEvent.insertId, date, `${summary}（平行账簿 ${targetLedgerId}）`, 'POSTED', targetLedgerId, Number(targetLedger.company_id ?? companyId), voucherResult.insertId, now, now]);
+      let mirrorLineNo = 0;
+      for (const line of mirrored) {
+        mirrorLineNo += 1;
+        const inserted = await tx.query('INSERT INTO voucher_lines (voucher_id, line_no, account_code, account_name, debit_cents, credit_cents, item_id, warehouse_id, source_type, source_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [parallelVoucher.insertId, mirrorLineNo, line.account_code, line.account_name, line.debit, line.credit, line.mapping.itemId ?? itemId, line.mapping.warehouseId ?? warehouseId, sourceType, sourceId, now]);
+        for (const dimension of line.mapping.dimensions ?? dimensions) {
+          await tx.query('INSERT INTO voucher_dimensions (voucher_line_id, dimension_type, dimension_id, dimension_code, dimension_name, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            [inserted.insertId, dimension.type, dimension.id, dimension.code, dimension.name, now]);
+        }
+      }
+      parallelVouchers.push({ id: Number(parallelVoucher.insertId), voucher_no: parallelNo, ledgerId: targetLedgerId });
+    }
+  }
+  return { id: voucherResult.insertId, voucher_no: voucherNo, parallelVouchers };
 }
 
 export async function currentPeriod() {

@@ -1,0 +1,302 @@
+import { db, lockClause } from './db.js';
+import { fail } from './errors.js';
+import { assertIsoDate } from './bounds.js';
+import { documentNo, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
+
+const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
+const CASH_ACCOUNT_CODES = ['1001', '1002', '1012'];
+const INVESTING_ACCOUNT_CODES = ['1601', '1602', '1603', '1611'];
+const FINANCING_ACCOUNT_CODES = ['2001', '2501', '2502'];
+
+async function periodRange(queryable, periodCode) {
+  const period = await rows(queryable, 'SELECT period_code, start_date, end_date, status FROM accounting_periods WHERE period_code=?', [periodCode]);
+  if (!period.length) fail(404, 'PERIOD_NOT_FOUND', '会计期间不存在');
+  return { periodCode, startDate: String(period[0].start_date).slice(0, 10), endDate: String(period[0].end_date).slice(0, 10), status: period[0].status };
+}
+
+// ---- Parallel ledger rules -------------------------------------------------------------------------------------
+
+export async function createLedgerRule(input) {
+  return db.transaction(async (tx) => {
+    const sourceLedgerId = Number(input.sourceLedgerId);
+    const targetLedgerId = Number(input.targetLedgerId);
+    if (sourceLedgerId === targetLedgerId) fail(400, 'LEDGER_RULE_SAME_LEDGER', '源账簿与目标账簿不能相同');
+    const ledgers = await rows(tx, 'SELECT id, code FROM ledgers WHERE id IN (?, ?) AND active_flag=1', [sourceLedgerId, targetLedgerId]);
+    if (ledgers.length !== 2) fail(400, 'LEDGER_NOT_FOUND', '源账簿或目标账簿不存在或已停用');
+    const eventType = String(input.eventType ?? '*').trim().toUpperCase() || '*';
+    if (eventType !== '*' && !/^[A-Z0-9_]{2,32}$/.test(eventType)) fail(400, 'INVALID_EVENT_TYPE', '事件类型无效');
+    const accounts = await rows(tx, 'SELECT account_code FROM gl_accounts WHERE account_code IN (?, ?) AND active_flag=1', [input.sourceAccountCode, input.targetAccountCode]);
+    if (accounts.length < 1 || !accounts.some((row) => row.account_code === input.sourceAccountCode)) fail(400, 'GL_ACCOUNT_NOT_FOUND', '源科目不存在或已停用');
+    if (!accounts.some((row) => row.account_code === input.targetAccountCode)) fail(400, 'GL_ACCOUNT_NOT_FOUND', '目标科目不存在或已停用');
+    const multiplierBp = input.multiplierBp === undefined ? 10000 : Math.round(Number(input.multiplierBp));
+    if (!Number.isFinite(multiplierBp) || multiplierBp < 0 || multiplierBp > 100000) fail(400, 'INVALID_MULTIPLIER', '折算比例必须在 0 到 100000 基点之间');
+    const existing = await rows(tx, 'SELECT id FROM ledger_rules WHERE target_ledger_id=? AND event_type=? AND source_account_code=?', [targetLedgerId, eventType, input.sourceAccountCode]);
+    if (existing.length) fail(409, 'LEDGER_RULE_EXISTS', '该目标账簿的科目映射规则已存在');
+    const now = utcNow();
+    const result = await tx.query(
+      'INSERT INTO ledger_rules (source_ledger_id, target_ledger_id, event_type, source_account_code, target_account_code, multiplier_bp, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      [sourceLedgerId, targetLedgerId, eventType, input.sourceAccountCode, input.targetAccountCode, multiplierBp, now, now],
+    );
+    return { id: Number(result.insertId), sourceLedgerId, targetLedgerId, eventType, sourceAccountCode: input.sourceAccountCode, targetAccountCode: input.targetAccountCode, multiplierBp };
+  });
+}
+
+export async function listLedgerRules() {
+  return (await db.query(`SELECT r.*, sl.code AS source_ledger_code, tl.code AS target_ledger_code
+    FROM ledger_rules r JOIN ledgers sl ON sl.id=r.source_ledger_id JOIN ledgers tl ON tl.id=r.target_ledger_id
+    ORDER BY r.target_ledger_id, r.event_type, r.source_account_code`)).rows;
+}
+
+// ---- Foreign currency revaluation -----------------------------------------------------------------------------
+
+async function closingRateFor(tx, currencyCode, baseCurrency, date) {
+  if (currencyCode === baseCurrency) return 1;
+  const direct = await rows(tx, 'SELECT rate FROM exchange_rates WHERE from_currency=? AND to_currency=? AND effective_date<=? ORDER BY effective_date DESC, id DESC LIMIT 1', [currencyCode, baseCurrency, date]);
+  if (direct.length) return Number(direct[0].rate);
+  const inverse = await rows(tx, 'SELECT rate FROM exchange_rates WHERE from_currency=? AND to_currency=? AND effective_date<=? ORDER BY effective_date DESC, id DESC LIMIT 1', [baseCurrency, currencyCode, date]);
+  if (inverse.length && Number(inverse[0].rate) > 0) return 1 / Number(inverse[0].rate);
+  return null;
+}
+
+/**
+ * Period-end revaluation of open foreign-currency receivables/payables. Each open item is translated at the
+ * closing rate; the difference is posted to 6604 汇兑损益 and the open item is restated in base currency.
+ */
+export async function runFxRevaluation(input = {}, actor = null) {
+  return db.transaction(async (tx) => {
+    const periodCode = input.periodCode ?? utcDate().slice(0, 7);
+    const period = await periodRange(tx, periodCode);
+    const date = input.date ?? period.endDate;
+    assertIsoDate(date, 'INVALID_REVALUATION_DATE', '重估日期');
+    const baseRows = await rows(tx, 'SELECT code FROM currencies WHERE is_base=1 LIMIT 1');
+    const baseCurrency = baseRows[0]?.code ?? 'CNY';
+    const openItems = await rows(tx, `SELECT * FROM subledger_items WHERE status IN ('OPEN','PARTIAL') AND open_amount_cents>0 AND currency_code<>? ORDER BY party_type, party_id, id${lockClause()}`, [baseCurrency]);
+    const now = utcNow();
+    const byCurrency = new Map();
+    for (const item of openItems) {
+      const code = String(item.currency_code).toUpperCase();
+      const list = byCurrency.get(code) ?? [];
+      list.push(item);
+      byCurrency.set(code, list);
+    }
+    const results = [];
+    const journalLines = [];
+    let lineNo = 0;
+    let debitTotal = 0;
+    let creditTotal = 0;
+    let totalNetDiffCents = 0;
+    for (const [currencyCode, items] of byCurrency) {
+      const existing = await rows(tx, 'SELECT id, run_no FROM fx_revaluations WHERE period_code=? AND currency_code=?', [periodCode, currencyCode]);
+      if (existing.length) fail(409, 'FX_REVALUATION_EXISTS', `币种 ${currencyCode} 在期间 ${periodCode} 已完成重估（${existing[0].run_no}）`);
+      const override = input.rates?.[currencyCode];
+      const closingRate = override !== undefined && override !== null ? Number(override) : await closingRateFor(tx, currencyCode, baseCurrency, date);
+      if (!(closingRate > 0)) fail(400, 'EXCHANGE_RATE_NOT_FOUND', `币种 ${currencyCode} 在 ${date} 没有可用期末汇率`);
+      let receivableDiffCents = 0;
+      let payableDiffCents = 0;
+      for (const item of items) {
+        const itemRate = Number(item.exchange_rate) > 0 ? Number(item.exchange_rate) : closingRate;
+        const foreignOpenCents = Math.round(Number(item.open_amount_cents) / itemRate);
+        const convertedCents = Math.round(foreignOpenCents * closingRate);
+        const diff = convertedCents - Number(item.open_amount_cents);
+        if (diff !== 0) {
+          if (item.party_type === 'CUSTOMER') receivableDiffCents += diff;
+          else payableDiffCents += diff;
+          await tx.query('UPDATE subledger_items SET open_amount_cents=?, exchange_rate=?, updated_at=? WHERE id=?', [convertedCents, closingRate, now, item.id]);
+        } else {
+          await tx.query('UPDATE subledger_items SET exchange_rate=?, updated_at=? WHERE id=?', [closingRate, now, item.id]);
+        }
+      }
+      const netDiffCents = receivableDiffCents - payableDiffCents;
+      if (receivableDiffCents > 0) { lineNo += 1; debitTotal += receivableDiffCents; journalLines.push({ line_no: lineNo, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents: receivableDiffCents }); }
+      else if (receivableDiffCents < 0) { lineNo += 1; creditTotal += -receivableDiffCents; journalLines.push({ line_no: lineNo, account_code: '1122', account_name: '应收账款', side: 'CREDIT', amountCents: -receivableDiffCents }); }
+      if (payableDiffCents > 0) { lineNo += 1; creditTotal += payableDiffCents; journalLines.push({ line_no: lineNo, account_code: '2203', account_name: '应付账款', side: 'CREDIT', amountCents: payableDiffCents }); }
+      else if (payableDiffCents < 0) { lineNo += 1; debitTotal += -payableDiffCents; journalLines.push({ line_no: lineNo, account_code: '2203', account_name: '应付账款', side: 'DEBIT', amountCents: -payableDiffCents }); }
+      totalNetDiffCents += netDiffCents;
+      const runNo = documentNo('FXR');
+      results.push({ runNo, currencyCode, closingRate, receivableDiffCents, payableDiffCents, netDiffCents, itemCount: items.length, openingRate: items.map((item) => Number(item.exchange_rate)) });
+    }
+    if (!results.length) {
+      return { periodCode, date, baseCurrency, currencies: [], itemCount: 0, totalNetDiffCents: 0, voucherId: null, voucherNo: null };
+    }
+    if (totalNetDiffCents > 0) { lineNo += 1; creditTotal += totalNetDiffCents; journalLines.push({ line_no: lineNo, account_code: '6604', account_name: '汇兑损益', side: 'CREDIT', amountCents: totalNetDiffCents }); }
+    else if (totalNetDiffCents < 0) { lineNo += 1; debitTotal += -totalNetDiffCents; journalLines.push({ line_no: lineNo, account_code: '6604', account_name: '汇兑损益', side: 'DEBIT', amountCents: -totalNetDiffCents }); }
+    let voucherId = null;
+    let voucherNo = null;
+    if (journalLines.length >= 2) {
+      const voucher = await postJournal(tx, {
+        eventType: 'FX_REVALUATION', sourceType: 'FX_REVALUATION', sourceId: numericSourceId(), amountCents: debitTotal,
+        summary: `外币期末重估 ${periodCode}${actor?.username ? ` / ${actor.username}` : ''}`, date, journalLines,
+      });
+      voucherId = voucher.id;
+      voucherNo = voucher.voucher_no;
+    }
+    for (const entry of results) {
+      await tx.query(
+        'INSERT INTO fx_revaluations (run_no, period_code, currency_code, closing_rate, receivable_diff_cents, payable_diff_cents, net_diff_cents, voucher_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [entry.runNo, periodCode, entry.currencyCode, entry.closingRate, entry.receivableDiffCents, entry.payableDiffCents, entry.netDiffCents, voucherId, now],
+      );
+    }
+    return {
+      periodCode, date, baseCurrency, voucherId, voucherNo, totalNetDiffCents,
+      currencies: results.map(({ runNo, currencyCode, closingRate, receivableDiffCents, payableDiffCents, netDiffCents, itemCount }) => ({ runNo, currencyCode, closingRate, receivableDiffCents, payableDiffCents, netDiffCents, itemCount })),
+    };
+  });
+}
+
+export async function listFxRevaluations({ periodCode } = {}) {
+  const where = periodCode ? 'WHERE f.period_code=?' : '';
+  return (await db.query(`SELECT f.*, v.voucher_no FROM fx_revaluations f LEFT JOIN vouchers v ON v.id=f.voucher_id ${where} ORDER BY f.id DESC LIMIT 200`, periodCode ? [periodCode] : [])).rows;
+}
+
+// ---- Statutory reports: cash flow and equity changes ----------------------------------------------------------
+
+export async function getCashFlowStatement({ periodCode = utcDate().slice(0, 7), ledgerId = null } = {}) {
+  const period = await periodRange(db, periodCode);
+  const ledgerFilter = ledgerId ? 'AND v.ledger_id=?' : '';
+  const parameters = ledgerId ? [period.startDate, period.endDate, ledgerId] : [period.startDate, period.endDate];
+  const lines = await rows(db, `SELECT v.id AS voucher_id, vl.account_code, ga.account_name, ga.account_type, vl.debit_cents, vl.credit_cents
+    FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id JOIN gl_accounts ga ON ga.account_code=vl.account_code
+    WHERE v.status='POSTED' AND v.voucher_date>=? AND v.voucher_date<=? ${ledgerFilter} ORDER BY v.id, vl.line_no`, parameters);
+  const sections = { OPERATING: new Map(), INVESTING: new Map(), FINANCING: new Map() };
+  const voucherMap = new Map();
+  for (const line of lines) {
+    const list = voucherMap.get(Number(line.voucher_id)) ?? [];
+    list.push(line);
+    voucherMap.set(Number(line.voucher_id), list);
+  }
+  let netChangeCents = 0;
+  for (const voucherLines of voucherMap.values()) {
+    const cashLines = voucherLines.filter((line) => CASH_ACCOUNT_CODES.includes(line.account_code));
+    if (!cashLines.length) continue;
+    const counterparts = voucherLines.filter((line) => !CASH_ACCOUNT_CODES.includes(line.account_code));
+    for (const line of counterparts) {
+      // Since every voucher balances, the cash effect of a counterpart line is credit - debit.
+      const flow = Number(line.credit_cents) - Number(line.debit_cents);
+      if (flow === 0) continue;
+      let category = 'OPERATING';
+      if (INVESTING_ACCOUNT_CODES.includes(line.account_code)) category = 'INVESTING';
+      else if (line.account_type === 'EQUITY' || FINANCING_ACCOUNT_CODES.includes(line.account_code)) category = 'FINANCING';
+      const bucket = sections[category];
+      const entry = bucket.get(line.account_code) ?? { accountCode: line.account_code, accountName: line.account_name, amountCents: 0 };
+      entry.amountCents += flow;
+      bucket.set(line.account_code, entry);
+      netChangeCents += flow;
+    }
+  }
+  const asSection = (bucket) => {
+    const items = [...bucket.values()].filter((entry) => entry.amountCents !== 0).sort((left, right) => left.accountCode.localeCompare(right.accountCode));
+    return { items, totalCents: items.reduce((sum, entry) => sum + entry.amountCents, 0) };
+  };
+  const placeholders = CASH_ACCOUNT_CODES.map(() => '?').join(',');
+  const openingRows = await rows(db, `SELECT COALESCE(SUM(vl.debit_cents - vl.credit_cents), 0) AS balance
+    FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id
+    WHERE v.status='POSTED' AND vl.account_code IN (${placeholders}) AND v.voucher_date<? ${ledgerFilter}`,
+    ledgerId ? [...CASH_ACCOUNT_CODES, period.startDate, ledgerId] : [...CASH_ACCOUNT_CODES, period.startDate]);
+  const closingRows = await rows(db, `SELECT COALESCE(SUM(vl.debit_cents - vl.credit_cents), 0) AS balance
+    FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id
+    WHERE v.status='POSTED' AND vl.account_code IN (${placeholders}) AND v.voucher_date<=? ${ledgerFilter}`,
+    ledgerId ? [...CASH_ACCOUNT_CODES, period.endDate, ledgerId] : [...CASH_ACCOUNT_CODES, period.endDate]);
+  const operating = asSection(sections.OPERATING);
+  const investing = asSection(sections.INVESTING);
+  const financing = asSection(sections.FINANCING);
+  const openingCashCents = Number(openingRows[0]?.balance ?? 0);
+  const closingCashCents = Number(closingRows[0]?.balance ?? 0);
+  return {
+    periodCode, from: period.startDate, to: period.endDate, ledgerId: ledgerId ? Number(ledgerId) : null,
+    operating, investing, financing, netChangeCents,
+    openingCashCents, closingCashCents, reconciles: openingCashCents + netChangeCents === closingCashCents,
+  };
+}
+
+export async function getEquityStatement({ periodCode = utcDate().slice(0, 7), ledgerId = null } = {}) {
+  const period = await periodRange(db, periodCode);
+  const ledgerFilter = ledgerId ? 'AND v.ledger_id=?' : '';
+  const equityAccounts = await rows(db, "SELECT account_code, account_name FROM gl_accounts WHERE account_type='EQUITY' AND active_flag=1 ORDER BY account_code");
+  const balances = await rows(db, `SELECT vl.account_code,
+    COALESCE(SUM(CASE WHEN v.voucher_date<? THEN vl.credit_cents - vl.debit_cents ELSE 0 END), 0) AS opening_cents,
+    COALESCE(SUM(CASE WHEN v.voucher_date<=? THEN vl.credit_cents - vl.debit_cents ELSE 0 END), 0) AS closing_cents
+    FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id
+    WHERE v.status='POSTED' AND v.voucher_date<=? AND vl.account_code IN (${equityAccounts.map(() => '?').join(',') || "''"}) ${ledgerFilter}
+    GROUP BY vl.account_code`,
+    ledgerId ? [period.startDate, period.endDate, period.endDate, ...equityAccounts.map((row) => row.account_code), ledgerId] : [period.startDate, period.endDate, period.endDate, ...equityAccounts.map((row) => row.account_code)]);
+  const byAccount = new Map(balances.map((row) => [row.account_code, row]));
+  const accounts = equityAccounts.map((account) => {
+    const row = byAccount.get(account.account_code);
+    const openingCents = Number(row?.opening_cents ?? 0);
+    const closingCents = Number(row?.closing_cents ?? 0);
+    return { accountCode: account.account_code, accountName: account.account_name, openingCents, changeCents: closingCents - openingCents, closingCents };
+  });
+  const incomeParameters = ledgerId ? [period.startDate, period.endDate, ledgerId] : [period.startDate, period.endDate];
+  const plRows = await rows(db, `SELECT ga.account_type, COALESCE(SUM(vl.debit_cents), 0) AS debit_cents, COALESCE(SUM(vl.credit_cents), 0) AS credit_cents
+    FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id JOIN gl_accounts ga ON ga.account_code=vl.account_code
+    WHERE v.status='POSTED' AND v.voucher_date>=? AND v.voucher_date<=? AND ga.account_type IN ('REVENUE','EXPENSE') ${ledgerFilter}
+    GROUP BY ga.account_type`, incomeParameters);
+  let revenueCents = 0;
+  let expenseCents = 0;
+  for (const row of plRows) {
+    if (row.account_type === 'REVENUE') revenueCents = Number(row.credit_cents) - Number(row.debit_cents);
+    else expenseCents = Number(row.debit_cents) - Number(row.credit_cents);
+  }
+  const netIncomeCents = revenueCents - expenseCents;
+  const totals = accounts.reduce((sum, account) => ({ openingCents: sum.openingCents + account.openingCents, changeCents: sum.changeCents + account.changeCents, closingCents: sum.closingCents + account.closingCents }), { openingCents: 0, changeCents: 0, closingCents: 0 });
+  return {
+    periodCode, from: period.startDate, to: period.endDate, ledgerId: ledgerId ? Number(ledgerId) : null,
+    accounts,
+    totals: { ...totals, netIncomeCents, closingWithNetIncomeCents: totals.closingCents + netIncomeCents },
+  };
+}
+
+// ---- Tax return summary (VAT output / input / reversals) -------------------------------------------------------
+
+export async function getTaxReturn({ periodCode = utcDate().slice(0, 7) } = {}) {
+  const period = await periodRange(db, periodCode);
+  const fromDate = period.startDate;
+  const toDate = period.endDate;
+  const bucketKey = (rate, code) => `${Number(rate).toFixed(2)}|${code ?? ''}`;
+  const mergeInto = (map, key, code, rate, taxableCents, taxCents) => {
+    const entry = map.get(key) ?? { taxCode: code ?? null, ratePercent: Number(rate), taxableCents: 0, taxCents: 0 };
+    entry.taxableCents += taxableCents;
+    entry.taxCents += taxCents;
+    map.set(key, entry);
+  };
+  // Output tax: line-level tax codes first.
+  const outputLines = await rows(db, `SELECT l.tax_code_id, t.code AS tax_code_code, l.tax_rate, SUM(l.invoiced_quantity * l.unit_price_cents) AS taxable_cents, SUM(l.tax_amount_cents) AS tax_cents
+    FROM sales_invoice_lines l JOIN sales_invoices i ON i.id=l.invoice_id LEFT JOIN tax_codes t ON t.id=l.tax_code_id
+    WHERE i.invoice_date>=? AND i.invoice_date<=? GROUP BY l.tax_code_id, t.code, l.tax_rate`, [fromDate, toDate]);
+  const outputMap = new Map();
+  for (const line of outputLines) {
+    if (!(Number(line.tax_cents) > 0)) continue;
+    mergeInto(outputMap, bucketKey(line.tax_rate, line.tax_code_code), line.tax_code_code, line.tax_rate, Math.round(Number(line.taxable_cents ?? 0)), Number(line.tax_cents));
+  }
+  const invoiceLevelOutput = await rows(db, `SELECT i.tax_code_id, t.code AS tax_code_code, i.tax_rate, SUM(i.subtotal_cents) AS taxable_cents, SUM(i.tax_amount_cents) AS tax_cents
+    FROM sales_invoices i LEFT JOIN tax_codes t ON t.id=i.tax_code_id
+    WHERE i.invoice_date>=? AND i.invoice_date<=? AND i.tax_amount_cents>0
+      AND NOT EXISTS (SELECT 1 FROM sales_invoice_lines l WHERE l.invoice_id=i.id AND l.tax_amount_cents<>0)
+    GROUP BY i.tax_code_id, t.code, i.tax_rate`, [fromDate, toDate]);
+  for (const line of invoiceLevelOutput) {
+    mergeInto(outputMap, bucketKey(line.tax_rate, line.tax_code_code), line.tax_code_code, line.tax_rate, Number(line.taxable_cents ?? 0), Number(line.tax_cents));
+  }
+  // Input tax from posted purchase invoices.
+  const inputRows = await rows(db, `SELECT tax_rate, SUM(subtotal_cents) AS taxable_cents, SUM(tax_amount_cents) AS tax_cents
+    FROM purchase_invoices WHERE status='POSTED' AND invoice_date>=? AND invoice_date<=? GROUP BY tax_rate`, [fromDate, toDate]);
+  const inputMap = new Map();
+  for (const line of inputRows) {
+    if (!(Number(line.tax_cents) > 0)) continue;
+    mergeInto(inputMap, bucketKey(line.tax_rate, null), null, line.tax_rate, Number(line.taxable_cents ?? 0), Number(line.tax_cents));
+  }
+  const reversedRows = await rows(db, `SELECT COALESCE(SUM(tax_cents), 0) AS tax_cents FROM purchase_invoice_reversals WHERE substr(created_at, 1, 10)>=? AND substr(created_at, 1, 10)<=?`, [fromDate, toDate]);
+  const outputByRate = [...outputMap.values()].sort((left, right) => left.ratePercent - right.ratePercent);
+  const inputByRate = [...inputMap.values()].sort((left, right) => left.ratePercent - right.ratePercent);
+  const outputTaxCents = outputByRate.reduce((sum, entry) => sum + entry.taxCents, 0);
+  const outputTaxableCents = outputByRate.reduce((sum, entry) => sum + entry.taxableCents, 0);
+  const inputTaxCents = inputByRate.reduce((sum, entry) => sum + entry.taxCents, 0);
+  const inputTaxableCents = inputByRate.reduce((sum, entry) => sum + entry.taxableCents, 0);
+  const reversedInputTaxCents = Number(reversedRows[0]?.tax_cents ?? 0);
+  return {
+    periodCode, from: fromDate, to: toDate,
+    output: { byRate: outputByRate, totalTaxableCents: outputTaxableCents, totalTaxCents: outputTaxCents },
+    input: { byRate: inputByRate, totalTaxableCents: inputTaxableCents, totalTaxCents: inputTaxCents },
+    reversedInputTaxCents,
+    netTaxPayableCents: outputTaxCents - inputTaxCents + reversedInputTaxCents,
+  };
+}

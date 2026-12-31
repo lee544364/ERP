@@ -150,11 +150,52 @@ export async function createTaxCode(input) {
     const account = await rows(tx, 'SELECT account_code FROM gl_accounts WHERE account_code=? AND active_flag=1', [input.taxAccountCode ?? (taxType === 'OUTPUT' ? '2222' : '2221')]);
     if (!account.length) fail(400, 'GL_ACCOUNT_NOT_FOUND', '税科目不存在或已停用');
     const taxAccountCode = input.taxAccountCode ?? (taxType === 'OUTPUT' ? '2222' : '2221');
+    const effectiveFrom = input.effectiveFrom ?? null;
+    const effectiveTo = input.effectiveTo ?? null;
+    if (effectiveFrom) assertIsoDate(String(effectiveFrom), 'INVALID_EFFECTIVE_FROM', '税码生效日期');
+    if (effectiveTo) assertIsoDate(String(effectiveTo), 'INVALID_EFFECTIVE_TO', '税码失效日期');
+    if (effectiveFrom && effectiveTo && String(effectiveTo) < String(effectiveFrom)) fail(400, 'INVALID_TAX_PERIOD', '税码失效日期不能早于生效日期');
     const now = utcNow();
-    const result = await tx.query('INSERT INTO tax_codes (code, name, tax_type, rate_percent, tax_account_code, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
-      [input.code, input.name, taxType, rate, taxAccountCode, now, now]);
-    return { id: result.insertId, code: input.code, name: input.name, taxType, ratePercent: rate, taxAccountCode };
+    const result = await tx.query('INSERT INTO tax_codes (code, name, tax_type, rate_percent, tax_account_code, effective_from, effective_to, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      [input.code, input.name, taxType, rate, taxAccountCode, effectiveFrom, effectiveTo, now, now]);
+    return { id: result.insertId, code: input.code, name: input.name, taxType, ratePercent: rate, taxAccountCode, effectiveFrom, effectiveTo };
   });
+}
+
+/**
+ * Resolve a tax code that is active and effective on the given date, optionally constrained by tax type.
+ */
+export async function loadEffectiveTaxCode(queryable, { taxCodeCode = null, taxCodeId = null, date = utcDate(), taxType = null, label = '税码' }) {
+  if (!taxCodeId && !taxCodeCode) fail(400, 'TAX_CODE_REQUIRED', '必须指定税码');
+  const found = taxCodeId
+    ? await rows(queryable, 'SELECT * FROM tax_codes WHERE id=? AND active_flag=1', [taxCodeId])
+    : await rows(queryable, 'SELECT * FROM tax_codes WHERE code=? AND active_flag=1', [String(taxCodeCode).toUpperCase()]);
+  if (!found.length) fail(400, 'TAX_CODE_NOT_FOUND', `${label} ${taxCodeCode ?? taxCodeId} 不存在或已停用`);
+  const taxCode = found[0];
+  if (taxType && taxCode.tax_type !== taxType) fail(400, 'TAX_TYPE_MISMATCH', `${label} ${taxCode.code} 类型为 ${taxCode.tax_type}，不能用于 ${taxType}`);
+  const checkDate = String(date).slice(0, 10);
+  if (taxCode.effective_from && String(taxCode.effective_from).slice(0, 10) > checkDate) fail(409, 'TAX_CODE_NOT_EFFECTIVE', `${label} ${taxCode.code} 在 ${checkDate} 尚未生效`);
+  if (taxCode.effective_to && String(taxCode.effective_to).slice(0, 10) < checkDate) fail(409, 'TAX_CODE_NOT_EFFECTIVE', `${label} ${taxCode.code} 在 ${checkDate} 已失效`);
+  return taxCode;
+}
+
+/**
+ * Resolve a document currency + exchange rate to the base currency (CNY). When no explicit rate is supplied
+ * the latest effective rate on or before the document date is used.
+ */
+export async function resolveCurrencyRate(tx, { currencyCode = 'CNY', exchangeRate = null, date = utcDate() } = {}) {
+  const code = String(currencyCode ?? 'CNY').trim().toUpperCase();
+  const currencies = await rows(tx, 'SELECT code, is_base FROM currencies WHERE code=? AND active_flag=1', [code]);
+  if (!currencies.length) fail(400, 'CURRENCY_NOT_FOUND', `币种 ${code} 不存在或已停用`);
+  if (exchangeRate !== null && exchangeRate !== undefined) {
+    const rate = Number(exchangeRate);
+    if (!(rate > 0)) fail(400, 'INVALID_EXCHANGE_RATE', '汇率必须大于零');
+    return { currencyCode: code, exchangeRate: rate };
+  }
+  if (Number(currencies[0].is_base) === 1) return { currencyCode: code, exchangeRate: 1 };
+  const rate = await findRate(tx, code, 'CNY', date);
+  if (rate === null || rate === undefined) fail(400, 'EXCHANGE_RATE_NOT_FOUND', `币种 ${code} 在 ${date} 没有可用汇率`);
+  return { currencyCode: code, exchangeRate: Number(rate) };
 }
 
 async function loadTaxCode(queryable, { taxCodeCode, taxCodeId }) {
@@ -173,6 +214,9 @@ async function loadTaxCode(queryable, { taxCodeCode, taxCodeId }) {
 
 export async function calculateTax({ taxCodeCode, taxCodeId, amount, taxInclusive = false }) {
   const taxCode = await loadTaxCode(db, { taxCodeCode, taxCodeId });
+  const date = utcDate();
+  if (taxCode.effective_from && String(taxCode.effective_from).slice(0, 10) > date) fail(409, 'TAX_CODE_NOT_EFFECTIVE', `税码 ${taxCode.code} 尚未生效`);
+  if (taxCode.effective_to && String(taxCode.effective_to).slice(0, 10) < date) fail(409, 'TAX_CODE_NOT_EFFECTIVE', `税码 ${taxCode.code} 已失效`);
   const gross = amountCents(amount);
   if (!(gross >= 0)) fail(400, 'INVALID_TAX_AMOUNT', '计税金额不能为负数');
   const rate = Number(taxCode.rate_percent);

@@ -142,3 +142,40 @@ DB_NAME=erp_agent_test DB_USER=root DB_PASSWORD=<本地测试口令> npm run tes
 - **MRP 深化**：有限产能排程（CRP）与能力约束自动排程；多来源仓优先级、运输提前期与调拨批量；预测消耗策略配置与多版本预测；按物料/物料组差异化时界与自动 firm/重排队列；多情景 what-if 方案管理。
 - **退供应商处置**：与采购发票红冲、换货补货、供应商绩效的完整闭环。
 - **其他**：前端无登录页（通过 Token 输入模拟身份）；审计日志同步写入、仅写操作、无归档/防篡改链；无备份/高可用/多租户。
+
+## 九、v0.7.0 落地情况（2026-12-31）：v0.6.0 边界项逐项推进
+
+> 本节逐项对应 v0.6.0 `doc/prd/v0.6.0/prd.md` 第 6 节边界项，按**实际已实现并有测试覆盖**与**仍未完整实现**分别列出。完整需求、接口、数据模型与验收标准见 `doc/prd/v0.7.0/prd.md`。
+
+### 9.1 已实现并验证（自动化测试覆盖）
+
+| 边界项（v0.6.0 §6） | 已实现范围 | 代码位置 | 自动化测试 |
+| --- | --- | --- | --- |
+| 仓储：自动任务、包装发运 | 采购收货自动生成 PUTAWAY 任务（来源收货行）、销售下单自动生成 PICK 任务（来源订单行）；独立包装工作站（按剩余数量/指定行包装、超包/重复/状态校验）与整单发运（原子抢占、调用交付、失败回滚包装状态、写回 `delivery_no`） | `src/backend/src/operations.js`、`src/backend/src/packing.js`；路由 `/api/warehouse/packages*` | `production-v070.test.js`（自动任务、包装发运用例）；MySQL 集成测试覆盖 |
+| 生产：有限产能排程、外协 | 工序有限产能前推排程（工作中心日产能/工厂日历，跳过非工作日，写回工序排程日期与延期统计）；外协订单按 BOM 生成组件需求，委外发料过账 1408/1405，收货按材料成本 + 加工费入库并确认应付与 SC 未清项，分次收货 PARTIAL→CLOSED | `src/backend/src/production-advanced.js`；路由 `/api/production/schedule`、`/api/production/subcontract-orders*` | `production-v070.test.js`（排程、外协用例）；MySQL 集成测试覆盖 |
+| 财务：外币业务单据与汇兑重估 | 采购/销售订单与发票支持币种/汇率/外币金额，发票本位币折算入账，往来未清项记录汇率；期末 `runFxRevaluation` 按期末汇率重估应收/应付，差额过账 6604 汇兑损益并更新未清项，期间+币种唯一 | `src/backend/src/finance-advanced.js`、`operations.js`、`accounting.js`；路由 `/api/finance/fx-revaluations` | `finance-v070.test.js`（外币+重估用例）；MySQL 集成测试覆盖 |
+| 财务：平行账簿自动规则 | 科目映射 + 事件类型 + 比例（基点）规则；源凭证过账同事务生成目标账簿镜像凭证（`source_voucher_id`），仅镜像匹配科目，不平衡 409 回滚源业务；账簿试算隔离不重复 | `src/backend/src/finance-advanced.js`、`accounting.js`；路由 `/api/finance/ledger-rules` | `finance-v070.test.js`（平行账簿用例）；MySQL 集成测试覆盖 |
+| 财务：税码有效期、多税行、纳税申报 | 税码 `effectiveFrom/effectiveTo` 校验与有效期检查；销售开票行级税码与多税率（行税额落库、凭证 1122/6001/2222）；`getTaxReturn` 销项按税码/税率、进项按发票税率、进项转出与应纳税额汇总 | `src/backend/src/finance-deep.js`、`operations.js`、`finance-advanced.js`；路由 `/api/finance/tax/return` | `finance-v070.test.js`（税码/多税率/申报用例）、`supplier-return-v070.test.js`（进项转出）；MySQL 集成测试覆盖 |
+| 财务：现金流量表、所有者权益变动表 | 直接法现金流量表（经营/投资/筹资按对方科目归集、期初期末衔接校验、账簿隔离）；权益变动表（权益科目期初/变动/期末、净利润与含损益权益合计） | `src/backend/src/finance-advanced.js`；路由 `/api/finance/reports/cash-flow|equity` | `finance-v070.test.js`（报表用例）；MySQL 集成测试覆盖 |
+| 平台：公司数据域 | `app_users.company_id/data_scope`，认证返回范围；公司范围用户创建采购/销售订单强制归属本公司，订单列表按公司过滤；用户管理校验与列表展示 | `src/backend/src/platform.js`、`server.js`；路由 `/api/platform/users`、`/api/orders/*` | `platform-v070.test.js`（数据域用例）、`server-v070.test.js`（HTTP 隔离）；MySQL 集成测试覆盖 |
+| 平台：多级审批矩阵 | 策略按单据类型 + 金额区间分档配置步骤与要求角色（唯一约束）；审批按步骤推进/驳回取消后续步骤，步骤角色校验 403、maker-checker 409、非待审批 409；无策略单步通过；步骤明细查询 | `src/backend/src/platform.js`、`validation.js`、`server.js`；路由 `/api/platform/approval-policies`、`/api/platform/approvals*` | `platform-v070.test.js`（审批矩阵用例）、`server-v070.test.js`；MySQL 集成测试覆盖 |
+| MRP：有限产能、多来源、预测策略/版本、物料时界 | `runMrp` 有限产能按工作中心日产能顺延计划生产订单（`CAPACITY_DELAYED`）；`item_sources` 多来源优先级与运输提前期（工作日回推）；预测消耗 `NEAREST/FORWARD/BACKWARD` 与预测版本过滤（`mrp_runs` 落库）；物料 `time_fence_days` 覆盖运行级时界；路由透传新参数 | `src/backend/src/mrp.js`、`validation.js`、`server.js`；路由 `/api/mrp/item-sources`、`/api/mrp/runs`、`/api/mrp/forecasts` | `mrp-v070.test.js`（4 项）、`server-v070.test.js`（路由参数透传）；MySQL 集成测试覆盖 |
+| 退供应商换货与采购发票红冲 | 退供应商可选关联采购发票并自动生成换货补货采购订单；红冲生成红字发票与 借 2203 / 贷 1405 / 贷 2223 进项税额转出凭证，减少原发票未清应付，计入申报进项转出；重复/超额/未关联发票等错误分支 | `src/backend/src/purchasing.js`；路由 `/api/quality/supplier-returns/:id/reverse`、`/api/quality/purchase-invoice-reversals` | `supplier-return-v070.test.js`；MySQL 集成测试覆盖 |
+
+### 9.2 数据与测试结果
+
+- **数据库**：V008 追加 11 张表 + 34 个既有表新增列 + 8 个索引（含 `uniq_approval_policies_type_step`、`uniq_fx_revaluations_period` 唯一索引）+ 科目 `6604/2223` + 凭证类型 `FX/SU/RE/SF` + `SUBCONTRACT_ISSUE` 映射种子；`init.sql`、`seed-config.sql` 同步；V001–V007 未改写；`db.js` 迁移白名单加入 `V008`。
+- **SQLite 全量**：`npm test` 共 **100 项：99 通过、1 跳过（MySQL 集成测试按设计跳过）、0 失败**；新增测试文件：`finance-v070.test.js`（3）、`production-v070.test.js`（4）、`platform-v070.test.js`（2）、`supplier-return-v070.test.js`（1）、`mrp-v070.test.js`（4）、`server-v070.test.js`（1）；`migration.test.js` 更新为 V001–V008 断言并校验 V008 表/列/索引/种子；`mrp-v060.test.js` 断言 `MRP-1.2`。
+- **MySQL 8.0 实机**：本机 MySQL 8.0.33，重建 `erp_agent_test` 后执行 `npm run test:mysql`，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 13.6s（前次约 12.0s）；覆盖 V001–V008 迁移、V008 11 表/34 列/8 索引（含两个唯一索引）/种子、v0.4.x–v0.6.x 回归及 v0.7.0 全部主要流程。
+- **升级验证**：`erp_agent_upgrade_test` 模拟 v0.6.0 库（V001–V007、103 表、科目 19，含自定义仓库），执行 `initializeDatabase()` 后升级为 V001–V008、**表 103 → 114**、V008 新表 11、新列 34（缺失 `[]`）、科目 19 → 32、凭证类型 4、映射 2、账簿 2，自定义仓库与演示物料保留（未重复种 demo）。
+- **构建**：`npm run build` 通过（`dist/assets/index-*.js` 约 451 kB，gzip 约 117 kB）。
+
+### 9.3 仍未完整实现（保留声明）
+
+- **仓储**：波次排序/拣货路径优化未实现；包装发运无物流单/装车计划。
+- **生产**：有限产能排程为启发式前推（无求解器、换型、并行资源与自动重排）；外协无退货/质检/损耗结算/价格条件；MRP 有限产能为简单顺延，未与工序排程联动。
+- **财务**：外币未覆盖库存/固定资产/报表折算与折算差额；平行账簿无准则差异规则引擎与合并抵消；采购发票仍整单税率（无行级多税率）；纳税申报无申报表格式/附加税/所得税；现金流量表仅直接法，无间接法调节表；固定资产无重估/减值。
+- **平台**：公司数据域仅覆盖订单列表过滤与新建归属，未覆盖主数据/库存/凭证/往来/报表的全面隔离及组织单元范围；审批矩阵为顺序步骤，无并行会签/条件分支/委托/超时升级，且尚未强制接入采购/销售单据；无字段级权限。
+- **MRP**：有限产能按工作中心顺序分配，无优先级优化/能力均衡；多来源无批量约束与多级调拨链；预测无按物料差异化区间与准确度分析；时界无物料组级与自动 firm 队列。
+- **退供应商**：换货以同价补货采购订单表示，无换货收货核销跟踪；红冲为整单金额比例，无按行部分红冲与红字发票号管理；无供应商绩效。
+- **其他**：前端无登录页（Token 输入模拟）；审计同步写入、无归档/防篡改；无备份/高可用/多租户。

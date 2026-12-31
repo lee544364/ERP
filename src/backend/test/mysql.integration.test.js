@@ -30,11 +30,14 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   const warehouse = await import('../src/warehouse.js');
   const production = await import('../src/production.js');
   const platform = await import('../src/platform.js');
+  const financeAdvanced = await import('../src/finance-advanced.js');
+  const productionAdvanced = await import('../src/production-advanced.js');
+  const packing = await import('../src/packing.js');
 
   await database.initializeDatabase();
   const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
   const versions = migrations.rows.map((row) => row.version);
-  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
+  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
   assert.equal(database.dbClient, 'mysql');
 
   // V006 schema additions (review fixes) must be present after migration.
@@ -97,6 +100,59 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.ok(Number(v7Seeds.currencies) >= 3, '缺少币种种子数据');
   assert.ok(Number(v7Seeds.roles) >= 5, '缺少角色种子数据');
   assert.ok(Number(v7Seeds.users) >= 5, '缺少用户种子数据');
+
+  // V008 schema additions (v0.7.0): 11 new tables, 34 new columns, unique indexes and seeds.
+  const v8Tables = [
+    'item_sources', 'approval_policies', 'approval_steps', 'ledger_rules', 'subcontract_orders', 'subcontract_order_components',
+    'subcontract_receipts', 'fx_revaluations', 'purchase_invoice_reversals', 'packages', 'package_lines',
+  ];
+  const v8TableRows = await db.query(
+    `SELECT TABLE_NAME AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (${v8Tables.map(() => '?').join(',')})`,
+    v8Tables,
+  );
+  const foundV8Tables = new Set(v8TableRows.rows.map((row) => row.table_name));
+  for (const table of v8Tables) assert.ok(foundV8Tables.has(table), `缺少 V008 表 ${table}`);
+  const v8ColumnPairs = [
+    ['items', 'time_fence_days'], ['items', 'tax_code_id'],
+    ['purchase_orders', 'currency_code'], ['purchase_orders', 'exchange_rate'], ['purchase_orders', 'company_id'],
+    ['sales_orders', 'currency_code'], ['sales_orders', 'exchange_rate'], ['sales_orders', 'company_id'],
+    ['production_orders', 'company_id'], ['vouchers', 'source_voucher_id'],
+    ['purchase_invoices', 'currency_code'], ['purchase_invoices', 'exchange_rate'], ['purchase_invoices', 'foreign_amount_cents'],
+    ['sales_invoices', 'currency_code'], ['sales_invoices', 'exchange_rate'], ['sales_invoices', 'foreign_amount_cents'],
+    ['sales_invoice_lines', 'tax_code_id'], ['sales_invoice_lines', 'tax_rate'], ['sales_invoice_lines', 'tax_amount_cents'],
+    ['subledger_items', 'exchange_rate'], ['mrp_runs', 'forecast_consumption_strategy'], ['mrp_runs', 'finite_capacity'],
+    ['production_operations', 'scheduled_start_date'], ['production_operations', 'scheduled_end_date'], ['production_operations', 'scheduled_minutes'],
+    ['approval_requests', 'current_step'], ['approval_requests', 'total_steps'],
+    ['app_users', 'company_id'], ['app_users', 'data_scope'],
+    ['supplier_returns', 'purchase_invoice_id'], ['supplier_returns', 'replacement_order_id'],
+    ['tax_codes', 'effective_from'], ['tax_codes', 'effective_to'], ['demand_forecasts', 'forecast_version'],
+  ];
+  const v8ColumnRows = await db.query(
+    `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA=DATABASE() AND (TABLE_NAME, COLUMN_NAME) IN (${v8ColumnPairs.map(() => '(?,?)').join(',')})`,
+    v8ColumnPairs.flat(),
+  );
+  const foundV8Columns = v8ColumnRows.rows.map((row) => `${row.table_name}.${row.column_name}`).sort();
+  assert.deepEqual(foundV8Columns, v8ColumnPairs.map(([table, column]) => `${table}.${column}`).sort());
+  const v8IndexNames = ['idx_item_sources_item', 'idx_approval_steps_request', 'idx_ledger_rules_source', 'idx_subcontract_orders_status',
+    'uniq_approval_policies_type_step', 'uniq_fx_revaluations_period', 'idx_packages_order', 'idx_purchase_invoice_reversals_invoice'];
+  const v8IndexRows = await db.query(
+    `SELECT DISTINCT INDEX_NAME AS index_name, NON_UNIQUE AS non_unique FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA=DATABASE() AND INDEX_NAME IN (${v8IndexNames.map(() => '?').join(',')})`,
+    v8IndexNames,
+  );
+  assert.equal(v8IndexRows.rows.length, v8IndexNames.length, 'V008 索引应全部存在');
+  for (const uniqueName of ['uniq_approval_policies_type_step', 'uniq_fx_revaluations_period']) {
+    const rows = v8IndexRows.rows.filter((row) => row.index_name === uniqueName);
+    assert.ok(rows.length >= 1 && rows.every((row) => Number(row.non_unique) === 0), `索引 ${uniqueName} 必须是唯一索引`);
+  }
+  const v8SeedRow = (await db.query(`SELECT
+      (SELECT COUNT(*) FROM gl_accounts WHERE account_code IN ('6604','2223')) AS accounts,
+      (SELECT COUNT(*) FROM finance_document_types WHERE document_type_code IN ('FX','SU','SF','RE')) AS doc_types,
+      (SELECT COUNT(*) FROM account_mappings WHERE event_type='SUBCONTRACT_ISSUE') AS mappings`)).rows[0];
+  assert.equal(Number(v8SeedRow.accounts), 2, '缺少 V008 汇兑损益/进项转出科目');
+  assert.equal(Number(v8SeedRow.doc_types), 4, '缺少 V008 凭证类型 FX/SU/SF/RE');
+  assert.ok(Number(v8SeedRow.mappings) >= 2, '缺少外协发料科目映射 SUBCONTRACT_ISSUE');
 
   const suffix = Date.now().toString().slice(-7);
   const warehouseId = await operations.createMaster('warehouses', { code: `W-MY-${suffix}`, name: 'MySQL 测试仓' });
@@ -475,6 +531,231 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.equal(v7Comparison.summary.baseProposalCount, 1);
   assert.equal(v7Comparison.summary.compareProposalCount, 1);
   assert.equal(v7Comparison.summary.netQuantityDelta, 0);
+
+  // ---- V008 (v0.7.0) flows on MySQL: FX revaluation, parallel ledgers, tax validity/multi-rate, approval matrix, data scope,
+  //      packing, subcontracting, schedule, supplier return reversal, MRP multi-source/forecast/finite capacity ----
+  await financeDeep.setExchangeRate({ fromCurrency: 'USD', toCurrency: 'CNY', rate: 7.0, effectiveDate: todayText });
+  const v8FxItemId = await operations.createMaster('items', { code: `FG-MY8FX-${suffix}`, name: 'MySQL 外币成品', itemType: 'FINISHED', unit: '件', standardCost: 10 });
+  const v8FxStockOrder = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v8FxItemId, quantity: 5, unitPrice: 10 }] });
+  await operations.receivePurchaseOrder(v8FxStockOrder);
+  const v8FxCustomerId = await operations.createMaster('customers', { code: `CUS-MY8FX-${suffix}`, name: 'MySQL 外币客户', creditLimit: 0, paymentDays: 30 });
+  const v8FxOrder = await operations.createSalesOrder({ customerId: v8FxCustomerId, warehouseId, currencyCode: 'USD', exchangeRate: 7.0, lines: [{ itemId: v8FxItemId, quantity: 5, unitPrice: 10 }] });
+  await operations.deliverSalesOrder(v8FxOrder);
+  const v8FxInvoice = await operations.invoiceSalesOrder(v8FxOrder);
+  assert.equal(v8FxInvoice.currencyCode, 'USD');
+  assert.equal(v8FxInvoice.amountCents, 5000);
+  assert.equal(v8FxInvoice.foreignAmountCents, 714);
+  await financeDeep.setExchangeRate({ fromCurrency: 'USD', toCurrency: 'CNY', rate: 7.5, effectiveDate: todayText });
+  const v8FxReval = await financeAdvanced.runFxRevaluation({ periodCode: v7PeriodCode }, { username: 'accountant' });
+  const v8UsdReval = v8FxReval.currencies.find((entry) => entry.currencyCode === 'USD');
+  assert.ok(v8UsdReval, 'USD 汇兑重估结果缺失');
+  assert.equal(v8UsdReval.closingRate, 7.5);
+  assert.equal(v8UsdReval.receivableDiffCents, 355);
+  assert.ok(v8FxReval.voucherNo);
+  await assert.rejects(financeAdvanced.runFxRevaluation({ periodCode: v7PeriodCode }), (error) => error.code === 'FX_REVALUATION_EXISTS' && error.status === 409);
+  assert.ok((await financeAdvanced.listFxRevaluations({ periodCode: v7PeriodCode })).some((entry) => entry.currency_code === 'USD'));
+
+  // Parallel ledger rules mirror the purchase-invoice voucher into the secondary ledger created above.
+  for (const accountCode of ['2202', '2221', '2203']) {
+    await financeAdvanced.createLedgerRule({ sourceLedgerId: 1, targetLedgerId: v7Ledger.id, eventType: '*', sourceAccountCode: accountCode, targetAccountCode: accountCode });
+  }
+  const v8MirrorOrder = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v7RawId, quantity: 4, unitPrice: 10 }] });
+  await operations.receivePurchaseOrder(v8MirrorOrder);
+  const v8MirrorInvoice = await purchasing.createPurchaseInvoice({ purchaseOrderId: v8MirrorOrder, taxRate: 13 });
+  const v8MirrorSource = (await db.query('SELECT id FROM vouchers WHERE voucher_no=?', [v8MirrorInvoice.voucherNo])).rows[0];
+  const v8MirrorVouchers = await db.query('SELECT id, ledger_id, source_voucher_id FROM vouchers WHERE source_voucher_id=?', [v8MirrorSource.id]);
+  assert.equal(v8MirrorVouchers.rows.length, 1);
+  assert.equal(Number(v8MirrorVouchers.rows[0].ledger_id), Number(v7Ledger.id));
+  const v8MirrorLine = (await db.query(`SELECT account_code, SUM(debit_cents) AS debit, SUM(credit_cents) AS credit FROM voucher_lines
+    WHERE voucher_id=? GROUP BY account_code ORDER BY account_code`, [v8MirrorVouchers.rows[0].id])).rows;
+  assert.deepEqual(v8MirrorLine.map((line) => [line.account_code, Number(line.debit), Number(line.credit)]), [
+    ['2202', 4000, 0], ['2203', 0, 4520], ['2221', 520, 0],
+  ]);
+  const v8MirrorTrial = await financeDeep.getLedgerTrialBalance({ periodCode: v7PeriodCode, ledgerId: v7Ledger.id });
+  assert.equal(v8MirrorTrial.balanced, true);
+  assert.equal(v8MirrorTrial.accounts.find((account) => account.accountCode === '2203').creditCents, 4520);
+  await db.query('UPDATE ledger_rules SET active_flag=0');
+
+  // Tax code effective dates and multi-rate invoice lines.
+  await financeDeep.createTaxCode({ code: `VAT8F-${suffix}`, name: '未来税码', ratePercent: 13, taxType: 'OUTPUT', effectiveFrom: mrp.addDays(todayText, 3) });
+  await assert.rejects(financeDeep.calculateTax({ taxCodeCode: `VAT8F-${suffix}`, amount: 100 }), (error) => error.code === 'TAX_CODE_NOT_EFFECTIVE' && error.status === 409);
+  const v8TaxItemA = await operations.createMaster('items', { code: `FG-MY8TA-${suffix}`, name: 'MySQL 多税率 A', itemType: 'FINISHED', unit: '件', standardCost: 20 });
+  const v8TaxItemB = await operations.createMaster('items', { code: `FG-MY8TB-${suffix}`, name: 'MySQL 多税率 B', itemType: 'FINISHED', unit: '件', standardCost: 20 });
+  const v8MultiStock = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v8TaxItemA, quantity: 5, unitPrice: 20 }, { itemId: v8TaxItemB, quantity: 5, unitPrice: 20 }] });
+  await operations.receivePurchaseOrder(v8MultiStock);
+  const v8MultiCustomer = await operations.createMaster('customers', { code: `CUS-MY8T-${suffix}`, name: 'MySQL 多税率客户', creditLimit: 0, paymentDays: 30 });
+  const v8MultiOrder = await operations.createSalesOrder({ customerId: v8MultiCustomer, warehouseId, lines: [{ itemId: v8TaxItemA, quantity: 5, unitPrice: 100 }, { itemId: v8TaxItemB, quantity: 5, unitPrice: 100 }] });
+  const v8MultiLines = (await db.query('SELECT id, item_id FROM sales_order_lines WHERE order_id=? ORDER BY id', [v8MultiOrder])).rows;
+  await operations.deliverSalesOrder(v8MultiOrder);
+  const v8MultiInvoice = await operations.invoiceSalesOrder(v8MultiOrder, v8MultiLines.map((line) => ({
+    lineId: Number(line.id), quantity: 5, taxCode: Number(line.item_id) === Number(v8TaxItemA) ? 'VAT13' : 'VAT9',
+  })));
+  assert.equal(v8MultiInvoice.subtotalCents, 100000);
+  assert.equal(v8MultiInvoice.taxCents, 11000);
+  assert.equal(v8MultiInvoice.amountCents, 111000);
+  const v8MultiInvoiceRow = (await db.query('SELECT id FROM sales_invoices WHERE invoice_no=?', [v8MultiInvoice.invoiceNo])).rows[0];
+  const v8MultiStoredLines = (await db.query('SELECT tax_rate, tax_amount_cents FROM sales_invoice_lines WHERE invoice_id=? ORDER BY id', [v8MultiInvoiceRow.id])).rows;
+  assert.deepEqual(v8MultiStoredLines.map((line) => [Number(line.tax_rate), Number(line.tax_amount_cents)]), [[13, 6500], [9, 4500]]);
+
+  // Approval policies, multi-step role checks and company data scope.
+  await platform.createApprovalPolicy({ requestType: 'V8_PAYMENT', minAmountCents: 0, stepNo: 1, requiredRoleCode: 'ACCOUNTANT' });
+  await platform.createApprovalPolicy({ requestType: 'V8_PAYMENT', minAmountCents: 500000, stepNo: 2, requiredRoleCode: 'ADMIN' });
+  const v8Approval = await platform.submitApprovalRequest({ requestType: 'V8_PAYMENT', referenceType: 'DOCUMENT', referenceId: 1, title: 'MySQL 多级审批', amountCents: 600000, maker: 'maker-v8' });
+  assert.equal(v8Approval.totalSteps, 2);
+  assert.deepEqual(v8Approval.steps.map((step) => step.status), ['PENDING', 'WAITING']);
+  await assert.rejects(platform.decideApprovalRequest(v8Approval.id, { checker: 'aud-v8', decision: 'APPROVE' }, { username: 'aud-v8', roleCode: 'AUDITOR' }), (error) => error.code === 'APPROVAL_ROLE_MISMATCH' && error.status === 403);
+  const v8Step1 = await platform.decideApprovalRequest(v8Approval.id, { checker: 'acc-v8', decision: 'APPROVE' }, { username: 'acc-v8', roleCode: 'ACCOUNTANT' });
+  assert.equal(v8Step1.status, 'PENDING');
+  assert.equal(v8Step1.nextStep, 2);
+  const v8Step2 = await platform.decideApprovalRequest(v8Approval.id, { checker: 'adm-v8', decision: 'APPROVE' }, { username: 'adm-v8', roleCode: 'ADMIN' });
+  assert.equal(v8Step2.status, 'APPROVED');
+  const v8ApprovalDetail = await platform.getApprovalRequest(v8Approval.id);
+  assert.deepEqual(v8ApprovalDetail.steps.map((step) => step.status), ['APPROVED', 'APPROVED']);
+  const v8Company = await platform.createCompany({ code: `C-MY8-${suffix}`, name: 'MySQL 子公司' });
+  const v8ScopedUser = await platform.createUser({ username: `my-scope-${suffix}`, roleCode: 'PLANNER', apiToken: `my-scope-token-${suffix}`, companyId: v8Company.id, dataScope: 'COMPANY' });
+  assert.equal(v8ScopedUser.dataScope, 'COMPANY');
+  const v8ScopedAuth = await platform.authenticateToken(`my-scope-token-${suffix}`);
+  assert.equal(v8ScopedAuth.dataScope, 'COMPANY');
+  assert.equal(Number(v8ScopedAuth.companyId), Number(v8Company.id));
+  const v8ScopedOrder = await operations.createSalesOrder({ customerId: v8MultiCustomer, warehouseId, companyId: v8Company.id, lines: [{ itemId: v8TaxItemA, quantity: 1, unitPrice: 100 }] });
+  assert.equal(Number((await db.query('SELECT company_id FROM sales_orders WHERE id=?', [v8ScopedOrder])).rows[0].company_id), Number(v8Company.id));
+
+  // Auto warehouse tasks and packing/shipping workbench.
+  const v8PackItemId = await operations.createMaster('items', { code: `FG-MY8P-${suffix}`, name: 'MySQL 包装成品', itemType: 'FINISHED', unit: '件', standardCost: 5 });
+  const v8PackOrderId = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v8PackItemId, quantity: 10, unitPrice: 5 }] });
+  await operations.receivePurchaseOrder(v8PackOrderId);
+  const v8ReceiptLineId = Number((await db.query('SELECT prl.id FROM purchase_receipt_lines prl JOIN purchase_receipts pr ON pr.id=prl.receipt_id WHERE pr.purchase_order_id=? ORDER BY prl.id DESC LIMIT 1', [v8PackOrderId])).rows[0].id);
+  assert.equal(Number((await db.query("SELECT COUNT(*) AS count FROM warehouse_tasks WHERE task_type='PUTAWAY' AND source_type='PURCHASE_RECEIPT_LINE' AND source_id=?", [v8ReceiptLineId])).rows[0].count), 1);
+  const v8PackSalesOrder = await operations.createSalesOrder({ customerId: v8MultiCustomer, warehouseId, lines: [{ itemId: v8PackItemId, quantity: 4, unitPrice: 20 }] });
+  const v8PackLineId = Number((await db.query('SELECT id FROM sales_order_lines WHERE order_id=? ORDER BY id', [v8PackSalesOrder])).rows[0].id);
+  assert.equal(Number((await db.query("SELECT COUNT(*) AS count FROM warehouse_tasks WHERE task_type='PICK' AND source_type='SALES_ORDER_LINE' AND source_id=?", [v8PackLineId])).rows[0].count), 1);
+  const v8Package = await packing.packSalesOrder(v8PackSalesOrder, [{ lineId: v8PackLineId, quantity: 4 }]);
+  assert.equal(v8Package.status, 'PACKED');
+  const v8Shipment = await packing.shipPackage(v8Package.packageId);
+  assert.equal(v8Shipment.status, 'SHIPPED');
+  assert.equal(v8Shipment.deliveredQuantity, 4);
+  assert.equal(v8Shipment.orderStatus, 'COMPLETED');
+  assert.equal(Number((await db.query('SELECT quantity FROM inventory_balances WHERE item_id=? AND warehouse_id=?', [v8PackItemId, warehouseId])).rows[0].quantity), 6);
+
+  // Subcontracting issue/receipt and shop-floor scheduling.
+  const v8SubRawId = await operations.createMaster('items', { code: `RM-MY8S-${suffix}`, name: 'MySQL 外协原料', itemType: 'RAW', unit: '件', standardCost: 10 });
+  const v8SubRawOrder = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v8SubRawId, quantity: 50, unitPrice: 10 }] });
+  await operations.receivePurchaseOrder(v8SubRawOrder);
+  const v8SubFinishedId = await operations.createMaster('items', { code: `FG-MY8S-${suffix}`, name: 'MySQL 外协成品', itemType: 'FINISHED', unit: '件', standardCost: 60 });
+  await operations.createMaster('boms', { code: `BOM-MY8S-${suffix}`, outputItemId: v8SubFinishedId, lines: [{ itemId: v8SubRawId, quantityPerUnit: 2 }] });
+  const v8SubOrder = await productionAdvanced.createSubcontractOrder({ supplierId: 1, itemId: v8SubFinishedId, warehouseId, quantity: 5, feeUnitPrice: 20 });
+  await assert.rejects(productionAdvanced.receiveSubcontractOrder(v8SubOrder.id, { quantity: 1 }), (error) => error.code === 'SUBCONTRACT_MATERIAL_NOT_ISSUED');
+  const v8SubIssue = await productionAdvanced.issueSubcontractMaterials(v8SubOrder.id);
+  assert.equal(v8SubIssue.issuedCents, 10000);
+  const v8SubReceipt = await productionAdvanced.receiveSubcontractOrder(v8SubOrder.id, { quantity: 5 });
+  assert.equal(v8SubReceipt.materialCostCents, 10000);
+  assert.equal(v8SubReceipt.feeCents, 10000);
+  assert.equal(v8SubReceipt.unitCostCents, 4000);
+  assert.equal(v8SubReceipt.status, 'CLOSED');
+  const v8SubVoucher = (await db.query('SELECT SUM(debit_cents) AS debit, SUM(credit_cents) AS credit FROM voucher_lines WHERE voucher_id=(SELECT id FROM vouchers WHERE voucher_no=?)', [v8SubReceipt.voucherNo])).rows[0];
+  assert.equal(Number(v8SubVoucher.debit), 20000);
+  assert.equal(Number(v8SubVoucher.credit), 20000);
+  assert.equal(Number((await db.query("SELECT COUNT(*) AS count FROM subledger_items WHERE party_type='SUPPLIER' AND document_type_code='SC' AND document_id=?", [v8SubReceipt.receiptId])).rows[0].count), 1);
+  const v8ProdOrderId = await operations.createProductionOrder({ outputItemId: v7FinishedId, warehouseId: v7WarehouseId, quantity: 10 });
+  const v8Schedule = await productionAdvanced.scheduleProductionOperations({ startDate: todayText, horizonDays: 10 });
+  const v8Scheduled = v8Schedule.orders.find((entry) => Number(entry.orderId) === Number(v8ProdOrderId));
+  assert.ok(v8Scheduled, '排程结果应包含新建生产订单');
+  assert.equal(v8Scheduled.operations.length, 2);
+  assert.ok(v8Scheduled.operations.every((entry) => entry.minutes === 300 && entry.scheduledStartDate && entry.scheduledEndDate));
+  const v8ScheduledRows = (await db.query('SELECT scheduled_start_date, scheduled_end_date, scheduled_minutes FROM production_operations WHERE production_order_id=? ORDER BY sequence_no', [v8ProdOrderId])).rows;
+  assert.equal(v8ScheduledRows.length, 2);
+  assert.ok(v8ScheduledRows.every((row) => row.scheduled_start_date && row.scheduled_end_date && Number(row.scheduled_minutes) === 300));
+
+  // Supplier return replacement order and purchase invoice red-letter reversal.
+  const v8ReturnItemId = await operations.createMaster('items', { code: `FG-MY8R-${suffix}`, name: 'MySQL 退货成品', itemType: 'FINISHED', unit: '件', standardCost: 12, procurementType: 'PURCHASE', leadTimeDays: 0 });
+  const v8ReturnPoId = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v8ReturnItemId, quantity: 10, unitPrice: 12 }] });
+  await operations.receivePurchaseOrder(v8ReturnPoId);
+  const v8ReturnInvoice = await purchasing.createPurchaseInvoice({ purchaseOrderId: v8ReturnPoId, taxRate: 13 });
+  assert.equal(v8ReturnInvoice.amountCents, 13560);
+  const v8Return = await purchasing.createSupplierReturn({ supplierId: 1, warehouseId, reason: 'MySQL 退供应商换货', purchaseInvoiceId: v8ReturnInvoice.invoiceId, replacement: true, stockStatus: 'UNRESTRICTED', lines: [{ itemId: v8ReturnItemId, quantity: 4 }] });
+  assert.equal(v8Return.totalCostCents, 4800);
+  assert.ok(v8Return.replacementOrderNo?.startsWith('PO-'));
+  const v8Reversal = await purchasing.reverseSupplierReturnInvoice(v8Return.id);
+  assert.equal(v8Reversal.subtotalCents, 4800);
+  assert.equal(v8Reversal.taxCents, 624);
+  assert.equal(v8Reversal.amountCents, 5424);
+  assert.equal(v8Reversal.subledgerOpenCents, 8136);
+  const v8ReversalVoucher = (await db.query('SELECT SUM(debit_cents) AS debit, SUM(credit_cents) AS credit FROM voucher_lines WHERE voucher_id=(SELECT id FROM vouchers WHERE voucher_no=?)', [v8Reversal.voucherNo])).rows[0];
+  assert.equal(Number(v8ReversalVoucher.debit), 5424);
+  assert.equal(Number(v8ReversalVoucher.credit), 5424);
+  await assert.rejects(purchasing.reverseSupplierReturnInvoice(v8Return.id), (error) => error.code === 'SUPPLIER_RETURN_ALREADY_REVERSED' && error.status === 409);
+  const v8TaxReturn = await financeAdvanced.getTaxReturn({ periodCode: v7PeriodCode });
+  assert.ok(v8TaxReturn.output.byRate.some((entry) => entry.taxCode === 'VAT13' && entry.taxCents >= 6500));
+  assert.ok(v8TaxReturn.output.byRate.some((entry) => entry.taxCode === 'VAT9' && entry.taxCents >= 4500));
+  assert.ok(v8TaxReturn.reversedInputTaxCents >= 624);
+  assert.equal(v8TaxReturn.netTaxPayableCents, v8TaxReturn.output.totalTaxCents - v8TaxReturn.input.totalTaxCents + v8TaxReturn.reversedInputTaxCents);
+
+  // MRP: multi-source priority/transport lead time, forecast strategy and versions, item time fence and finite capacity.
+  const v8MrpSource1 = await operations.createMaster('warehouses', { code: `W-MY8S1-${suffix}`, name: 'MySQL 来源仓 1' });
+  const v8MrpSource2 = await operations.createMaster('warehouses', { code: `W-MY8S2-${suffix}`, name: 'MySQL 来源仓 2' });
+  const v8MrpTarget = await operations.createMaster('warehouses', { code: `W-MY8T-${suffix}`, name: 'MySQL 需求仓' });
+  const v8SourceItem = await operations.createMaster('items', { code: `RM-MY8SRC-${suffix}`, name: 'MySQL 多来源物料', itemType: 'RAW', unit: '件', standardCost: 5, procurementType: 'PURCHASE', leadTimeDays: 1 });
+  await mrp.createItemSource({ itemId: v8SourceItem, warehouseId: v8MrpTarget, sourceWarehouseId: v8MrpSource2, priority: 2, transportLeadTimeDays: 1 });
+  await mrp.createItemSource({ itemId: v8SourceItem, warehouseId: v8MrpTarget, sourceWarehouseId: v8MrpSource1, priority: 1, transportLeadTimeDays: 3 });
+  await mrp.createPlannedIndependentRequirement({ itemId: v8SourceItem, warehouseId: v8MrpTarget, quantity: 8, requirementDate: mrp.addDays(todayText, 6) });
+  const v8SourceRun = await mrp.runMrp({ horizonDays: 10, startDate: todayText, scopeItems: [v8SourceItem] });
+  const v8SourceDetail = await mrp.getMrpRun(v8SourceRun.id);
+  const v8Transfer = v8SourceDetail.proposals.find((proposal) => proposal.proposal_type === 'STOCK_TRANSFER');
+  assert.ok(v8Transfer);
+  assert.equal(Number(v8Transfer.source_warehouse_id), v8MrpSource1);
+  assert.equal(String(v8Transfer.release_date).slice(0, 10), mrp.addDays(todayText, 3));
+  assert.equal(String(v8Transfer.receipt_date).slice(0, 10), mrp.addDays(todayText, 6));
+
+  const v8ForecastItem = await operations.createMaster('items', { code: `FG-MY8F-${suffix}`, name: 'MySQL 预测成品', itemType: 'FINISHED', unit: '件', standardCost: 10, procurementType: 'PURCHASE', leadTimeDays: 0 });
+  const v8ForecastA = await mrp.createDemandForecast({ itemId: v8ForecastItem, warehouseId: v8MrpTarget, forecastDate: mrp.addDays(todayText, 1), quantity: 10 });
+  const v8ForecastB = await mrp.createDemandForecast({ itemId: v8ForecastItem, warehouseId: v8MrpTarget, forecastDate: mrp.addDays(todayText, 6), quantity: 10 });
+  await operations.createSalesOrder({ customerId: v8MultiCustomer, warehouseId: v8MrpTarget, lines: [{ itemId: v8ForecastItem, quantity: 5, unitPrice: 20, confirmedDate: mrp.addDays(todayText, 3) }] });
+  const v8Forward = await mrp.runMrp({ horizonDays: 12, startDate: todayText, scopeItems: [v8ForecastItem], forecastConsumptionDays: 7, forecastConsumptionStrategy: 'FORWARD' });
+  const v8ForwardConsumed = (await mrp.getMrpRun(v8Forward.id)).elements.find((element) => element.element_type === 'FORECAST_CONSUMPTION');
+  assert.equal(Number(v8ForwardConsumed.source_id), v8ForecastB.id);
+  const v8Nearest = await mrp.runMrp({ horizonDays: 12, startDate: todayText, scopeItems: [v8ForecastItem], forecastConsumptionDays: 7, forecastConsumptionStrategy: 'NEAREST' });
+  const v8NearestConsumed = (await mrp.getMrpRun(v8Nearest.id)).elements.find((element) => element.element_type === 'FORECAST_CONSUMPTION');
+  assert.equal(Number(v8NearestConsumed.source_id), v8ForecastA.id);
+
+  const v8VersionItem = await operations.createMaster('items', { code: `FG-MY8V-${suffix}`, name: 'MySQL 预测版本成品', itemType: 'FINISHED', unit: '件', standardCost: 10, procurementType: 'PURCHASE', leadTimeDays: 0 });
+  await mrp.createDemandForecast({ itemId: v8VersionItem, warehouseId: v8MrpTarget, forecastDate: mrp.addDays(todayText, 5), quantity: 7, forecastVersion: 'ROLLING' });
+  await mrp.createDemandForecast({ itemId: v8VersionItem, warehouseId: v8MrpTarget, forecastDate: mrp.addDays(todayText, 5), quantity: 20 });
+  const v8VersionedRun = await mrp.runMrp({ horizonDays: 10, startDate: todayText, scopeItems: [v8VersionItem], forecastVersion: 'ROLLING' });
+  assert.equal(v8VersionedRun.summary.forecastDemandCount, 1);
+  assert.equal(Number((await mrp.getMrpRun(v8VersionedRun.id)).proposals[0].quantity), 7);
+  assert.equal((await mrp.listDemandForecasts({ status: 'OPEN', forecastVersion: 'ROLLING' })).filter((entry) => Number(entry.item_id) === Number(v8VersionItem)).length, 1);
+
+  const v8FenceItem = await operations.createMaster('items', { code: `RM-MY8TF-${suffix}`, name: 'MySQL 时界物料', itemType: 'RAW', unit: '件', standardCost: 5, procurementType: 'PURCHASE', leadTimeDays: 0 });
+  await db.query('UPDATE items SET time_fence_days=2 WHERE id=?', [v8FenceItem]);
+  await mrp.createPlannedIndependentRequirement({ itemId: v8FenceItem, warehouseId: v8MrpTarget, quantity: 3, requirementDate: mrp.addDays(todayText, 1) });
+  const v8FenceRun = await mrp.runMrp({ horizonDays: 10, startDate: todayText, scopeItems: [v8FenceItem] });
+  assert.equal(v8FenceRun.summary.timeFenceSkippedCount, 1);
+  assert.equal(v8FenceRun.summary.exceptions.INSIDE_TIME_FENCE, 1);
+
+  const v8CapacityItem = await operations.createMaster('items', { code: `FG-MY8CAP-${suffix}`, name: 'MySQL 有限产能成品', itemType: 'FINISHED', unit: '件', standardCost: 60, procurementType: 'MAKE', leadTimeDays: 0 });
+  await operations.createMaster('boms', { code: `BOM-MY8CAP-${suffix}`, outputItemId: v8CapacityItem, lines: [{ itemId: v8SubRawId, quantityPerUnit: 1 }] });
+  await db.query(
+    `INSERT INTO product_routings (output_item_id, operation_code, operation_name, work_center_id, sequence_no, standard_minutes_per_unit, inspection_required, active_flag, created_at, updated_at)
+     VALUES (?, 'CAP10', '产能测试工序', ?, 10, 30, 0, 1, ?, ?)`,
+    [v8CapacityItem, v7WorkCenterId, '2026-01-01 00:00:00', '2026-01-01 00:00:00'],
+  );
+  await mrp.createPlannedIndependentRequirement({ itemId: v8CapacityItem, warehouseId: v8MrpTarget, quantity: 20, requirementDate: mrp.addDays(todayText, 2) });
+  const v8CapacityRun = await mrp.runMrp({ horizonDays: 10, warehouseId: v8MrpTarget, startDate: todayText, scopeItems: [v8CapacityItem], finiteCapacity: true });
+  assert.ok(v8CapacityRun.summary.capacityDelayedCount >= 1, '有限产能排程应至少顺延一张生产计划');
+  const v8Delayed = (await mrp.getMrpRun(v8CapacityRun.id)).proposals.find((proposal) => proposal.proposal_type === 'PLANNED_ORDER' && Number(proposal.item_id) === Number(v8CapacityItem));
+  assert.ok(v8Delayed);
+  assert.equal(v8Delayed.exception_code, 'CAPACITY_DELAYED');
+  assert.ok(String(v8Delayed.receipt_date).slice(0, 10) > String(v8Delayed.release_date).slice(0, 10));
+
+  // Statutory cash-flow and equity statements.
+  const v8CashFlow = await financeAdvanced.getCashFlowStatement({ periodCode: v7PeriodCode });
+  assert.equal(v8CashFlow.reconciles, true);
+  assert.equal(v8CashFlow.operating.totalCents + v8CashFlow.investing.totalCents + v8CashFlow.financing.totalCents, v8CashFlow.netChangeCents);
+  const v8Equity = await financeAdvanced.getEquityStatement({ periodCode: v7PeriodCode });
+  assert.ok(v8Equity.accounts.length >= 1);
+  assert.ok(v8Equity.accounts.every((account) => account.closingCents === account.openingCents + account.changeCents));
+  assert.equal(v8Equity.totals.closingWithNetIncomeCents, v8Equity.totals.closingCents + v8Equity.totals.netIncomeCents);
+
 
   const period = acceptedDate().slice(0, 7);
   const trial = await finance.getTrialBalance(period);

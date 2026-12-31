@@ -21,7 +21,7 @@ test('V001 database upgrades to latest schema without losing transactions and se
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -91,6 +91,45 @@ test('V001 database upgrades to latest schema without losing transactions and se
     assert.ok(Number(v7Seeds.rows[0].currencies) >= 3);
     assert.ok(Number(v7Seeds.rows[0].roles) >= 5);
     assert.ok(Number(v7Seeds.rows[0].users) >= 5);
+
+    // ---- V008 (v0.7.0): 11 new tables, 34 new columns, unique indexes, accounts and voucher types ----
+    const v8TableNames = ['item_sources','approval_policies','approval_steps','ledger_rules','subcontract_orders','subcontract_order_components','subcontract_receipts','fx_revaluations','purchase_invoice_reversals','packages','package_lines'];
+    const v8Tables = await db.query(`SELECT name FROM sqlite_master WHERE type='table' AND name IN (${v8TableNames.map((n) => `'${n}'`).join(',')}) ORDER BY name`);
+    assert.equal(v8Tables.rows.length, 11);
+    const v8Columns = [
+      ['items', ['time_fence_days', 'tax_code_id']],
+      ['purchase_orders', ['currency_code', 'exchange_rate', 'company_id']],
+      ['sales_orders', ['currency_code', 'exchange_rate', 'company_id']],
+      ['production_orders', ['company_id']],
+      ['vouchers', ['source_voucher_id']],
+      ['purchase_invoices', ['currency_code', 'exchange_rate', 'foreign_amount_cents']],
+      ['sales_invoices', ['currency_code', 'exchange_rate', 'foreign_amount_cents']],
+      ['sales_invoice_lines', ['tax_code_id', 'tax_rate', 'tax_amount_cents']],
+      ['subledger_items', ['exchange_rate']],
+      ['mrp_runs', ['forecast_consumption_strategy', 'finite_capacity']],
+      ['production_operations', ['scheduled_start_date', 'scheduled_end_date', 'scheduled_minutes']],
+      ['approval_requests', ['current_step', 'total_steps']],
+      ['app_users', ['company_id', 'data_scope']],
+      ['supplier_returns', ['purchase_invoice_id', 'replacement_order_id']],
+      ['tax_codes', ['effective_from', 'effective_to']],
+      ['demand_forecasts', ['forecast_version']],
+    ];
+    for (const [table, columns] of v8Columns) {
+      const actual = (await db.query(`PRAGMA table_info(${table})`)).rows.map((row) => row.name);
+      for (const column of columns) assert.ok(actual.includes(column), `缺少 V008 列 ${table}.${column}`);
+    }
+    const v8Indexes = (await db.query("SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN ('idx_item_sources_item','idx_approval_steps_request','idx_ledger_rules_source','idx_subcontract_orders_status','uniq_approval_policies_type_step','uniq_fx_revaluations_period','idx_packages_order','idx_purchase_invoice_reversals_invoice') ORDER BY name")).rows;
+    assert.equal(v8Indexes.length, 8);
+    assert.match(v8Indexes.find((row) => row.name === 'uniq_approval_policies_type_step').sql, /UNIQUE/i);
+    assert.match(v8Indexes.find((row) => row.name === 'uniq_fx_revaluations_period').sql, /UNIQUE/i);
+    const v8Accounts = await db.query("SELECT COUNT(*) AS count FROM gl_accounts WHERE account_code IN ('6604','2223')");
+    assert.equal(Number(v8Accounts.rows[0].count), 2);
+    const v8DocTypes = await db.query("SELECT COUNT(*) AS count FROM finance_document_types WHERE document_type_code IN ('FX','SU','SF','RE')");
+    assert.equal(Number(v8DocTypes.rows[0].count), 4);
+    const v8Mapping = await db.query("SELECT COUNT(*) AS count FROM account_mappings WHERE event_type='SUBCONTRACT_ISSUE'");
+    assert.ok(Number(v8Mapping.rows[0].count) >= 2);
+    const v8Ledgers = await db.query('SELECT COUNT(*) AS count FROM ledgers');
+    assert.ok(Number(v8Ledgers.rows[0].count) >= 2);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });

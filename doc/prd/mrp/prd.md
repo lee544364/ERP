@@ -42,3 +42,11 @@
 
 - 工厂日历（非工作日跳过并记录 `calendarAdjustedCount`）；需求预测与销售订单窗口冲减（剩余预测进入计划）；调拨供应建议（`source_warehouse_id` 来源仓）与转两步调拨单；时界冻结（`INSIDE_TIME_FENCE`）；模拟运行不落库；运行方案对比。
 - 边界：能力计划仅为粗能力负荷查询（`getCapacityLoad`），无有限产能排程求解；调拨供应为单来源仓，无多来源优先级/运输提前期；预测消耗策略固定按窗口就近冲减；时界为期间级而非物料级。详见 `doc/prd/v0.6.0/prd.md` §1.5、§6。
+
+## v0.7.0 扩展（2026-12-31）
+
+- **有限产能顺延（CRP）**：`runMrp({ finiteCapacity: true })` 对计划生产订单按工作中心路由单件工时 × 数量与工作中心日产能（`daily_capacity_minutes`，默认 480）顺延 `release_date/receipt_date`，标记 `CAPACITY_DELAYED` 例外与 `capacityDelayedCount`，`mrp_runs.finite_capacity` 落库；另提供工序级前推排程 `scheduleProductionOperations`（`production-advanced.js`）写回工序排程日期并统计延期订单。
+- **多来源调拨与运输提前期**：`item_sources`（物料/需求仓库/来源仓库/优先级/运输提前期工作日，重复 409 `ITEM_SOURCE_EXISTS`）；MRP 按优先级（1 最高）选来源仓生成 `STOCK_TRANSFER` 建议，下达日按运输提前期工作日回推，来源仓产生 `STOCK_TRANSFER_DEMAND`；无来源配置时回退单仓采购/生产。
+- **预测消耗策略与多版本预测**：`runMrp` 支持 `forecastConsumptionStrategy`（`NEAREST/FORWARD/BACKWARD`，非法 400）与 `forecastVersion`（仅消耗指定版本预测），`mrp_runs` 落库 `forecast_consumption_strategy/forecast_version`；`createDemandForecast` 支持 `forecastVersion`（默认 `BASELINE`），`listDemandForecasts` 支持按状态与版本过滤。
+- **物料级时界**：`items.time_fence_days`（>0 覆盖运行级 `timeFenceDays`），时界内冻结计 `INSIDE_TIME_FENCE`，时界外再形成提案。
+- 测试：`mrp-v070.test.js`（4 项）、`server-v070.test.js`（路由参数透传）通过；MySQL 集成测试覆盖。仍未实现：CRP 优化求解/能力均衡、调拨批量与多级调拨链、按物料差异化预测冲减窗口与准确度分析、物料组时界与自动 firm 队列。详见 `doc/prd/v0.7.0/prd.md` §6。

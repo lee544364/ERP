@@ -4,6 +4,7 @@ import { assertIsoDate, assertNumberInRange } from './bounds.js';
 import { documentNo, moneyCents, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
 import { createPurchaseOrderInTx } from './operations.js';
 import { applyInventory, getStockBalance } from './inventory.js';
+import { resolveCurrencyRate } from './finance-deep.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 const roundQuantity = (value) => Math.round(Number(value) * 1000) / 1000;
@@ -62,6 +63,8 @@ async function postPurchaseInvoiceInTx(tx, { order, lines, subtotalCents, receiv
   if (taxAmountCents > 0) journalLines.push({ line_no: lineNo++, account_code: '2221', account_name: '应交税费-进项税额', side: 'DEBIT', amountCents: taxAmountCents });
   journalLines.push({ line_no: lineNo++, account_code: '2203', account_name: '应付账款', side: 'CREDIT', amountCents });
   const invoiceNo = documentNo('PI');
+  const currency = await resolveCurrencyRate(tx, { currencyCode: order.currency_code ?? 'CNY', exchangeRate: order.exchange_rate ?? 1, date: invoiceDate });
+  const foreignAmountCents = currency.currencyCode === 'CNY' ? amountCents : Math.round(amountCents / currency.exchangeRate);
   const voucher = await postJournal(tx, {
     eventType: 'PURCHASE_INVOICE', sourceType: 'PURCHASE_INVOICE', sourceId: numericSourceId(), amountCents,
     summary: `采购发票 ${invoiceNo} / ${order.order_no}`, date: invoiceDate, journalLines,
@@ -69,9 +72,9 @@ async function postPurchaseInvoiceInTx(tx, { order, lines, subtotalCents, receiv
   const now = utcNow();
   const invoice = await tx.query(
     `INSERT INTO purchase_invoices
-      (invoice_no, supplier_id, purchase_order_id, supplier_invoice_no, invoice_date, subtotal_cents, tax_rate, tax_amount_cents, price_variance_cents, amount_cents, voucher_id, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [invoiceNo, order.supplier_id, order.id, supplierInvoiceNo, invoiceDate, subtotalCents, taxRate, taxAmountCents, varianceCents, amountCents, voucher.id, 'POSTED', now],
+      (invoice_no, supplier_id, purchase_order_id, supplier_invoice_no, invoice_date, subtotal_cents, tax_rate, tax_amount_cents, price_variance_cents, currency_code, exchange_rate, foreign_amount_cents, amount_cents, voucher_id, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [invoiceNo, order.supplier_id, order.id, supplierInvoiceNo, invoiceDate, subtotalCents, taxRate, taxAmountCents, varianceCents, currency.currencyCode, currency.exchangeRate, foreignAmountCents, amountCents, voucher.id, 'POSTED', now],
   );
   for (const line of lines) {
     await tx.query('INSERT INTO purchase_invoice_lines (invoice_id, purchase_order_line_id, invoiced_quantity, unit_price_cents, receipt_value_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [invoice.insertId, line.lineId, line.quantity, line.unitPriceCents, line.receivedValueCents, now]);
@@ -79,10 +82,10 @@ async function postPurchaseInvoiceInTx(tx, { order, lines, subtotalCents, receiv
   const supplier = await rows(tx, 'SELECT payment_days FROM suppliers WHERE id=?', [order.supplier_id]);
   const dueDate = addDays(invoiceDate, Number(supplier[0]?.payment_days ?? 30));
   await tx.query(
-    'INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ['SUPPLIER', order.supplier_id, 'KR', invoice.insertId, voucher.id, 'CNY', amountCents, amountCents, dueDate, 'OPEN', now, now],
+    'INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, exchange_rate, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ['SUPPLIER', order.supplier_id, 'KR', invoice.insertId, voucher.id, currency.currencyCode, currency.exchangeRate, amountCents, amountCents, dueDate, 'OPEN', now, now],
   );
-  return { status: 'POSTED', invoiceId: invoice.insertId, invoiceNo, supplierInvoiceNo, purchaseOrderId: Number(order.id), amountCents, subtotalCents, taxAmountCents, priceVarianceCents: varianceCents, receivedValueCents, voucherNo: voucher.voucher_no, dueDate, lines };
+  return { status: 'POSTED', invoiceId: invoice.insertId, invoiceNo, supplierInvoiceNo, purchaseOrderId: Number(order.id), amountCents, subtotalCents, taxAmountCents, priceVarianceCents: varianceCents, receivedValueCents, currencyCode: currency.currencyCode, exchangeRate: currency.exchangeRate, foreignAmountCents, voucherNo: voucher.voucher_no, dueDate, lines };
 }
 
 export async function createPurchaseInvoice(input) {
@@ -440,8 +443,97 @@ export async function createSupplierReturn(input) {
       lines.push({ lineId: Number(line.insertId), itemId: Number(requested.itemId), quantity, unitCostCents, costCents: cost, batchNo: requested.batchNo ?? null });
     }
     await tx.query('UPDATE supplier_returns SET total_cost_cents=?, voucher_id=?, updated_at=? WHERE id=?', [totalCostCents, voucherId, now, header.insertId]);
-    return { id: Number(header.insertId), returnNo, supplierId: Number(input.supplierId), warehouseId: Number(input.warehouseId), inspectionLotId: input.inspectionLotId ?? null, returnDate, status: 'POSTED', totalCostCents, voucherId, lines };
+    let purchaseInvoiceId = null;
+    if (input.purchaseInvoiceId) {
+      const invoices = await rows(tx, `SELECT * FROM purchase_invoices WHERE id=?${lockClause()}`, [input.purchaseInvoiceId]);
+      if (!invoices.length) fail(404, 'PURCHASE_INVOICE_NOT_FOUND', '采购发票不存在');
+      if (Number(invoices[0].supplier_id) !== Number(input.supplierId)) fail(400, 'INVOICE_SUPPLIER_MISMATCH', '采购发票供应商与退货供应商不一致');
+      purchaseInvoiceId = Number(input.purchaseInvoiceId);
+      await tx.query('UPDATE supplier_returns SET purchase_invoice_id=? WHERE id=?', [purchaseInvoiceId, header.insertId]);
+    }
+    // Replacement (换货): raise a new purchase order for the returned quantities so the supplier can resupply.
+    let replacementOrderId = null;
+    let replacementOrderNo = null;
+    if (input.replacement) {
+      const quantityByItem = new Map();
+      for (const line of lines) quantityByItem.set(line.itemId, roundQuantity((quantityByItem.get(line.itemId) ?? 0) + line.quantity));
+      replacementOrderId = await createPurchaseOrderInTx(tx, {
+        supplierId: input.supplierId, warehouseId: input.warehouseId, orderDate: returnDate,
+        lines: [...quantityByItem.entries()].map(([itemId, quantity]) => {
+          const unitCostCents = lines.find((line) => line.itemId === itemId).unitCostCents;
+          return { itemId, quantity, unitPrice: unitCostCents / 100 };
+        }),
+      });
+      const replacementOrder = (await rows(tx, 'SELECT order_no FROM purchase_orders WHERE id=?', [replacementOrderId]))[0];
+      replacementOrderNo = replacementOrder?.order_no ?? null;
+      await tx.query('UPDATE supplier_returns SET replacement_order_id=? WHERE id=?', [replacementOrderId, header.insertId]);
+    }
+    return { id: Number(header.insertId), returnNo, supplierId: Number(input.supplierId), warehouseId: Number(input.warehouseId), inspectionLotId: input.inspectionLotId ?? null, returnDate, status: 'POSTED', totalCostCents, voucherId, purchaseInvoiceId, replacementOrderId, replacementOrderNo, lines };
   });
+}
+
+/**
+ * Red-letter reversal (进项转出) of a supplier return against its purchase invoice: reverses the payable and
+ * input VAT and reduces the invoice's open subledger item so the supplier balance stays consistent.
+ */
+export async function reverseSupplierReturnInvoice(returnId, input = {}) {
+  return db.transaction(async (tx) => {
+    const returns = await rows(tx, `SELECT * FROM supplier_returns WHERE id=?${lockClause()}`, [returnId]);
+    if (!returns.length) fail(404, 'SUPPLIER_RETURN_NOT_FOUND', '退供应商单不存在');
+    const record = returns[0];
+    if (record.status !== 'POSTED') fail(409, 'SUPPLIER_RETURN_NOT_POSTED', '只有已过账的退供应商单可以红冲');
+    const existing = await rows(tx, 'SELECT id, reversal_no FROM purchase_invoice_reversals WHERE return_id=?', [returnId]);
+    if (existing.length) fail(409, 'SUPPLIER_RETURN_ALREADY_REVERSED', `退供应商单已红冲（红字发票 ${existing[0].reversal_no}）`);
+    const invoiceId = input.purchaseInvoiceId ?? record.purchase_invoice_id;
+    if (!invoiceId) fail(400, 'PURCHASE_INVOICE_REQUIRED', '红冲必须指定采购发票');
+    const invoices = await rows(tx, `SELECT * FROM purchase_invoices WHERE id=?${lockClause()}`, [invoiceId]);
+    if (!invoices.length) fail(404, 'PURCHASE_INVOICE_NOT_FOUND', '采购发票不存在');
+    const invoice = invoices[0];
+    if (Number(invoice.supplier_id) !== Number(record.supplier_id)) fail(400, 'INVOICE_SUPPLIER_MISMATCH', '采购发票供应商与退货供应商不一致');
+    if (invoice.status !== 'POSTED') fail(409, 'PURCHASE_INVOICE_NOT_POSTED', '采购发票未过账，不能红冲');
+    const prior = await rows(tx, 'SELECT COALESCE(SUM(amount_cents),0) AS amount FROM purchase_invoice_reversals WHERE invoice_id=?', [invoice.id]);
+    const subtotalCents = Number(record.total_cost_cents);
+    if (!(subtotalCents > 0)) fail(409, 'RETURN_AMOUNT_ZERO', '退供应商金额为零，无需红冲');
+    const taxRate = Number(invoice.tax_rate ?? 0);
+    const taxCents = Math.round(subtotalCents * taxRate / 100);
+    const amountCents = subtotalCents + taxCents;
+    if (Number(prior[0].amount) + amountCents > Number(invoice.amount_cents) + 0.0001) {
+      fail(409, 'REVERSAL_OVER_INVOICE', '红冲金额超过采购发票金额');
+    }
+    const reversalNo = documentNo('PR');
+    const reversalDate = input.reversalDate ?? utcDate();
+    assertIsoDate(reversalDate, 'INVALID_REVERSAL_DATE', '红冲日期');
+    const journalLines = [
+      { line_no: 1, account_code: '2203', account_name: '应付账款', side: 'DEBIT', amountCents },
+      { line_no: 2, account_code: '1405', account_name: '库存商品', side: 'CREDIT', amountCents: subtotalCents },
+    ];
+    if (taxCents > 0) journalLines.push({ line_no: 3, account_code: '2223', account_name: '应交税费-进项税额转出', side: 'CREDIT', amountCents: taxCents });
+    const voucher = await postJournal(tx, {
+      eventType: 'PURCHASE_RETURN_TAX', sourceType: 'PURCHASE_INVOICE_REVERSAL', sourceId: numericSourceId(), amountCents,
+      summary: `退供应商红冲 ${reversalNo} / 发票 ${invoice.invoice_no}`, date: reversalDate, journalLines,
+    });
+    const now = utcNow();
+    const insertion = await tx.query(
+      'INSERT INTO purchase_invoice_reversals (reversal_no, invoice_id, return_id, subtotal_cents, tax_cents, amount_cents, voucher_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [reversalNo, invoice.id, record.id, subtotalCents, taxCents, amountCents, voucher.id, now],
+    );
+    const subledgers = await rows(tx, `SELECT * FROM subledger_items WHERE party_type='SUPPLIER' AND document_type_code='KR' AND document_id=?${lockClause()}`, [invoice.id]);
+    let subledgerOpenCents = null;
+    if (subledgers.length) {
+      const item = subledgers[0];
+      const nextOpen = Math.max(0, Number(item.open_amount_cents) - amountCents);
+      await tx.query('UPDATE subledger_items SET open_amount_cents=?, status=?, updated_at=? WHERE id=?', [nextOpen, nextOpen === 0 ? 'CLEARED' : 'PARTIAL', now, item.id]);
+      subledgerOpenCents = nextOpen;
+    }
+    await tx.query('UPDATE supplier_returns SET purchase_invoice_id=? WHERE id=?', [invoice.id, record.id]);
+    return { reversalId: Number(insertion.insertId), reversalNo, invoiceId: Number(invoice.id), invoiceNo: invoice.invoice_no, returnId: Number(record.id), returnNo: record.return_no, subtotalCents, taxCents, amountCents, voucherNo: voucher.voucher_no, subledgerOpenCents, reversalDate };
+  });
+}
+
+export async function listPurchaseInvoiceReversals() {
+  return (await db.query(`SELECT r.*, i.invoice_no, s.return_no, v.voucher_no
+    FROM purchase_invoice_reversals r JOIN purchase_invoices i ON i.id=r.invoice_id JOIN supplier_returns s ON s.id=r.return_id
+    LEFT JOIN vouchers v ON v.id=r.voucher_id ORDER BY r.id DESC LIMIT 200`)).rows;
 }
 
 export async function listSupplierReturns() {

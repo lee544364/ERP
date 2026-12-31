@@ -7,6 +7,7 @@ import { createInspectionLot } from './quality.js';
 import { resolveSalesPrice, atpAtDate, getCustomerCredit } from './sales.js';
 import { consumeInventoryBatches } from './warehouse.js';
 import { ensureProductionOperations } from './production.js';
+import { loadEffectiveTaxCode, resolveCurrencyRate } from './finance-deep.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 
@@ -99,7 +100,10 @@ export async function createPurchaseOrderInTx(tx, input) {
   await assertOrderItems(tx, input.lines, ['RAW', 'SEMI', 'FINISHED']);
   const now = utcNow();
   const orderNo = documentNo('PO');
-  const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, expected_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', input.orderDate ?? utcDate(), input.expectedDate ?? null, now, now]);
+  const orderDate = input.orderDate ?? utcDate();
+  const currency = await resolveCurrencyRate(tx, { currencyCode: input.currencyCode, exchangeRate: input.exchangeRate, date: orderDate });
+  const companyId = input.companyId ? Number(input.companyId) : 1;
+  const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, expected_date, currency_code, exchange_rate, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', orderDate, input.expectedDate ?? null, currency.currencyCode, currency.exchangeRate, companyId, now, now]);
   for (const line of input.lines) await tx.query('INSERT INTO purchase_order_lines (order_id, item_id, ordered_quantity, received_quantity, unit_price_cents, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), now, now]);
   return order.insertId;
 }
@@ -116,6 +120,8 @@ export async function createSalesOrder(input) {
     const now = utcNow();
     const orderDate = input.orderDate ?? utcDate();
     const orderNo = documentNo('SO');
+    const currency = await resolveCurrencyRate(tx, { currencyCode: input.currencyCode, exchangeRate: input.exchangeRate, date: orderDate });
+    const companyId = input.companyId ? Number(input.companyId) : 1;
     const prepared = [];
     const pendingDemand = [];
     let orderTotalCents = 0;
@@ -152,8 +158,8 @@ export async function createSalesOrder(input) {
       creditReason = `订单金额 ${(orderTotalCents / 100).toFixed(2)} 加现有敞口 ${(credit.totalExposureCents / 100).toFixed(2)} 超出信用额度 ${(credit.creditLimitCents / 100).toFixed(2)}`;
     }
     const order = await tx.query(
-      'INSERT INTO sales_orders (order_no, customer_id, warehouse_id, status, order_date, credit_status, credit_reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [orderNo, input.customerId, input.warehouseId, 'OPEN', orderDate, creditStatus, creditReason, now, now],
+      'INSERT INTO sales_orders (order_no, customer_id, warehouse_id, status, order_date, credit_status, credit_reason, currency_code, exchange_rate, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [orderNo, input.customerId, input.warehouseId, 'OPEN', orderDate, creditStatus, creditReason, currency.currencyCode, currency.exchangeRate, companyId, now, now],
     );
     for (const line of prepared) {
       const insertedLine = await tx.query(
@@ -169,6 +175,12 @@ export async function createSalesOrder(input) {
           [order.insertId, insertedLine.insertId, line.itemId, input.warehouseId, line.atpConfirmedQuantity, line.demandDate, now, now],
         );
       }
+      // Outbound warehouse execution: each sales order line automatically raises an open picking task.
+      await tx.query(
+        `INSERT INTO warehouse_tasks (task_no, task_type, status, warehouse_id, item_id, quantity, source_type, source_id, created_by, created_at, updated_at)
+         VALUES (?, 'PICK', 'OPEN', ?, ?, ?, 'SALES_ORDER_LINE', ?, 'system', ?, ?)`,
+        [documentNo('TASK'), input.warehouseId, line.itemId, line.quantity, insertedLine.insertId, now, now],
+      );
     }
     return order.insertId;
   });
@@ -191,7 +203,7 @@ export async function createProductionOrderInTx(tx, input) {
   const plannedOverhead = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.overhead_rate_cents_per_hour), 0));
   const now = utcNow();
   const orderNo = documentNo('MO');
-  const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, due_date, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), input.dueDate ?? null, now, now]);
+  const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, due_date, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), input.dueDate ?? null, input.companyId ? Number(input.companyId) : 1, now, now]);
   await tx.query('INSERT INTO production_order_costs (production_order_id, planned_material_cents, planned_labor_cents, planned_overhead_cents, updated_at) VALUES (?, ?, ?, ?, ?)', [order.insertId, plannedMaterial, plannedLabor, plannedOverhead, now]);
   await ensureProductionOperations(tx, { id: order.insertId, output_item_id: input.outputItemId, planned_quantity: input.quantity });
   return order.insertId;
@@ -234,6 +246,12 @@ export async function receivePurchaseOrder(orderId, requestedLines = null, optio
         inspectionLots.push({ lotId: lot.id, lotNo: lot.lotNo, itemId: Number(line.item_id) });
       }
       await applyInventory(tx, { eventType: 'PURCHASE_RECEIPT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: received, unitCostCents: Number(line.unit_price_cents), stockStatus: requiresInspection ? 'QUALITY' : 'UNRESTRICTED', sourceType: 'PURCHASE_LINE', sourceId: receiptLine.insertId, journalEventType: 'PURCHASE_RECEIPT', summary: `采购收货 ${order.order_no}` });
+      // Inbound warehouse execution: every receipt line automatically raises an open putaway task.
+      await tx.query(
+        `INSERT INTO warehouse_tasks (task_no, task_type, status, warehouse_id, item_id, quantity, source_type, source_id, created_by, created_at, updated_at)
+         VALUES (?, 'PUTAWAY', 'OPEN', ?, ?, ?, 'PURCHASE_RECEIPT_LINE', ?, 'system', ?, ?)`,
+        [documentNo('TASK'), order.warehouse_id, line.item_id, received, receiptLine.insertId, now, now],
+      );
       await tx.query('UPDATE purchase_order_lines SET received_quantity=received_quantity+?, updated_at=? WHERE id=?', [received, now, line.id]);
       total += amount;
     }
@@ -299,43 +317,79 @@ export async function invoiceSalesOrder(orderId, requestedLines = null) {
     const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.shipped_quantity) - Number(line.invoiced_quantity) })).filter((line) => line.quantity > 0);
     if (!quantities.length) fail(409, 'NOTHING_TO_INVOICE', '该订单没有已交付且未开票的数量');
     if (new Set(quantities.map((line) => Number(line.lineId))).size !== quantities.length) fail(400, 'DUPLICATE_ORDER_LINE', '同一订单行不能在一张发票中重复填写');
+    const invoiceDate = utcDate();
     let amountCents = 0;
+    const computedLines = [];
     for (const requested of quantities) {
       const line = lineById.get(Number(requested.lineId));
       if (!line) fail(400, 'SALES_LINE_NOT_FOUND', `销售订单 ${order.order_no} 不包含行 ${requested.lineId}`);
       const unbilled = Number(line.shipped_quantity) - Number(line.invoiced_quantity);
       if (requested.quantity > unbilled + 0.0001) fail(409, 'INVOICE_OVER_DELIVERY', '开票数量不能超过已交付未开票数量');
-      amountCents += Math.round(Number(requested.quantity) * Number(line.unit_price_cents));
+      const lineSubtotal = Math.round(Number(requested.quantity) * Number(line.unit_price_cents));
+      amountCents += lineSubtotal;
+      computedLines.push({ line, quantity: Number(requested.quantity), lineSubtotal, taxCodeCode: requested.taxCode ?? null, taxCodeId: null, taxRate: 0, taxAmountCents: 0 });
     }
-    const invoiceNo = documentNo('SI');
-    const sourceId = numericSourceId();
-    const date = utcDate();
-    const customerTax = await rows(tx, `SELECT t.id AS tax_code_id, t.rate_percent, t.tax_account_code, c.tax_code_id AS customer_tax_code_id
-      FROM customers c LEFT JOIN tax_codes t ON t.id=c.tax_code_id AND t.active_flag=1
-      WHERE c.id=?`, [order.customer_id]);
-    const taxCodeId = customerTax[0]?.tax_code_id ?? null;
-    const taxAmountCents = taxCodeId ? Math.round(amountCents * Number(customerTax[0].rate_percent ?? 0) / 100) : 0;
+    // Tax resolution: line-level tax codes take precedence (multi-rate invoices); without any line tax code
+    // the customer's default tax code applies to the whole invoice (legacy behaviour).
+    const customerTax = await rows(tx, `SELECT c.tax_code_id AS customer_tax_code_id, t.id AS tax_code_id, t.code AS tax_code_code, t.rate_percent, t.tax_account_code
+      FROM customers c LEFT JOIN tax_codes t ON t.id=c.tax_code_id AND t.active_flag=1 WHERE c.id=?`, [order.customer_id]);
+    const customerTaxCode = customerTax[0]?.tax_code_id
+      ? (await rows(tx, 'SELECT * FROM tax_codes WHERE id=?', [customerTax[0].tax_code_id]))[0]
+      : null;
+    const hasLineTax = computedLines.some((entry) => entry.taxCodeCode);
+    const taxByAccount = new Map();
+    let taxAmountCents = 0;
+    let taxCodeId = null;
+    let taxRate = 0;
+    if (hasLineTax) {
+      for (const entry of computedLines) {
+        const code = entry.taxCodeCode ?? customerTaxCode?.code ?? null;
+        if (!code) continue;
+        const taxCode = await loadEffectiveTaxCode(tx, { taxCodeCode: code, date: invoiceDate, taxType: 'OUTPUT', label: '销项税码' });
+        const rate = Number(taxCode.rate_percent);
+        const tax = Math.round(entry.lineSubtotal * rate / 100);
+        entry.taxCodeId = Number(taxCode.id);
+        entry.taxRate = rate;
+        entry.taxAmountCents = tax;
+        taxAmountCents += tax;
+        if (tax > 0) taxByAccount.set(taxCode.tax_account_code || '2222', (taxByAccount.get(taxCode.tax_account_code || '2222') ?? 0) + tax);
+      }
+    } else if (customerTaxCode) {
+      taxCodeId = Number(customerTaxCode.id);
+      taxRate = Number(customerTaxCode.rate_percent ?? 0);
+      taxAmountCents = Math.round(amountCents * taxRate / 100);
+      if (taxAmountCents > 0) taxByAccount.set(customerTaxCode.tax_account_code || '2222', taxAmountCents);
+    }
     const totalCents = amountCents + taxAmountCents;
-    const journalLines = taxAmountCents > 0 ? [
+    const accountNames = { 2222: '应交税费-销项税额', 2221: '应交税费-进项税额' };
+    const journalLines = [
       { line_no: 1, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents: totalCents },
       { line_no: 2, account_code: '6001', account_name: '主营业务收入', side: 'CREDIT', amountCents },
-      { line_no: 3, account_code: customerTax[0].tax_account_code || '2222', account_name: '应交税费-销项税额', side: 'CREDIT', amountCents: taxAmountCents },
-    ] : [
-      { line_no: 1, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents: totalCents },
-      { line_no: 2, account_code: '6001', account_name: '主营业务收入', side: 'CREDIT', amountCents: totalCents },
     ];
-    const voucher = await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId, amountCents: totalCents, summary: `销售发票 ${invoiceNo} / ${order.order_no}`, date, journalLines });
-    const invoice = await tx.query('INSERT INTO sales_invoices (invoice_no, customer_id, sales_order_id, invoice_date, subtotal_cents, tax_rate, tax_amount_cents, tax_code_id, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [invoiceNo, order.customer_id, orderId, date, amountCents, taxCodeId ? Number(customerTax[0].rate_percent ?? 0) : 0, taxAmountCents, taxCodeId, totalCents, voucher.id, 'POSTED', utcNow()]);
-    for (const requested of quantities) {
-      const line = lineById.get(Number(requested.lineId));
-      await tx.query('INSERT INTO sales_invoice_lines (invoice_id, sales_order_line_id, invoiced_quantity, unit_price_cents, created_at) VALUES (?, ?, ?, ?, ?)', [invoice.insertId, line.id, requested.quantity, line.unit_price_cents, utcNow()]);
+    let lineNo = 2;
+    for (const [accountCode, taxCents] of taxByAccount) {
+      if (!(taxCents > 0)) continue;
+      lineNo += 1;
+      journalLines.push({ line_no: lineNo, account_code: accountCode, account_name: accountNames[accountCode] ?? '应交税费', side: 'CREDIT', amountCents: taxCents });
+    }
+    const currency = await resolveCurrencyRate(tx, { currencyCode: order.currency_code ?? 'CNY', exchangeRate: order.exchange_rate ?? 1, date: invoiceDate });
+    const foreignAmountCents = currency.currencyCode === 'CNY' ? totalCents : Math.round(totalCents / currency.exchangeRate);
+    const invoiceNo = documentNo('SI');
+    const sourceId = numericSourceId();
+    const voucher = await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId, amountCents: totalCents, summary: `销售发票 ${invoiceNo} / ${order.order_no}`, date: invoiceDate, journalLines });
+    const now = utcNow();
+    const invoice = await tx.query('INSERT INTO sales_invoices (invoice_no, customer_id, sales_order_id, invoice_date, subtotal_cents, tax_rate, tax_amount_cents, tax_code_id, currency_code, exchange_rate, foreign_amount_cents, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [invoiceNo, order.customer_id, orderId, invoiceDate, amountCents, taxRate, taxAmountCents, taxCodeId, currency.currencyCode, currency.exchangeRate, foreignAmountCents, totalCents, voucher.id, 'POSTED', now]);
+    for (const entry of computedLines) {
+      await tx.query('INSERT INTO sales_invoice_lines (invoice_id, sales_order_line_id, invoiced_quantity, unit_price_cents, tax_code_id, tax_rate, tax_amount_cents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [invoice.insertId, entry.line.id, entry.quantity, entry.line.unit_price_cents, entry.taxCodeId, entry.taxRate, entry.taxAmountCents, now]);
     }
     const customerRow = await rows(tx, 'SELECT payment_days FROM customers WHERE id=?', [order.customer_id]);
     const customerPaymentDays = Number(customerRow[0]?.payment_days ?? 30);
-    const dueDate = new Date(`${date}T00:00:00Z`); dueDate.setUTCDate(dueDate.getUTCDate() + customerPaymentDays);
-    await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['CUSTOMER', order.customer_id, 'DR', invoice.insertId, voucher.id, 'CNY', totalCents, totalCents, dueDate.toISOString().slice(0, 10), 'OPEN', utcNow(), utcNow()]);
-    return { invoiceNo, subtotalCents: amountCents, taxCents: taxAmountCents, amountCents: totalCents, voucherNo: voucher.voucher_no };
+    const dueDate = new Date(`${invoiceDate}T00:00:00Z`); dueDate.setUTCDate(dueDate.getUTCDate() + customerPaymentDays);
+    await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, exchange_rate, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ['CUSTOMER', order.customer_id, 'DR', invoice.insertId, voucher.id, currency.currencyCode, currency.exchangeRate, totalCents, totalCents, dueDate.toISOString().slice(0, 10), 'OPEN', now, now]);
+    return { invoiceNo, subtotalCents: amountCents, taxCents: taxAmountCents, amountCents: totalCents, currencyCode: currency.currencyCode, exchangeRate: currency.exchangeRate, foreignAmountCents, voucherNo: voucher.voucher_no };
   });
 }
 

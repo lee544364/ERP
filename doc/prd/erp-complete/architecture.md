@@ -400,3 +400,10 @@ runMRP(scope, horizon, mode):
 - **V007 迁移**：31 张新表 + 21 个既有表新增列 + 索引 + 科目/凭证类型/种子；双数据库方言（SQLite/MySQL）同步；`db.js` 迁移白名单加入 `V007`。`accounting.js` `postJournal` 写入 `ledger_id/company_id`（默认 1），`ensureOpenPeriod` 在非开放期间返回 409 `PERIOD_CLOSED`。
 - **前端**：`main.jsx` 新增 5 个工作台页面（仓储执行、生产现场、MRP 深化、财务深化、平台治理）与顶部 API Token 输入；`api()` 自动附加 `Authorization: Bearer`。
 - **未实现边界**：与 `doc/prd/v0.6.0/prd.md` 第 6 节一致（自动排程求解/外协、外币业务单据与账簿折算、平行账簿自动规则、完整税务引擎与申报、业务单据公司级数据域隔离、有限产能排程、多来源调拨、退供应商发票红冲/换货闭环等）。
+
+## 附录 C · v0.7.0 模块与数据扩展（2026-12-31）
+
+- **新增模块**：`finance-advanced.js`（平行账簿规则镜像、外币期末重估、现金流量表/权益变动表/纳税申报汇总）、`production-advanced.js`（工序有限产能前推排程、外协订单/发料/收货）、`packing.js`（包装工作站与整单发运）；`mrp.js` 扩展多来源 `item_sources`、预测消耗策略与版本、物料级时界、有限产能顺延；`platform.js` 扩展公司数据域与多级审批矩阵；`purchasing.js` 扩展退供应商关联发票/换货与红字发票红冲；`operations.js`/`accounting.js`/`finance-deep.js`/`validation.js`/`server.js` 增量扩展，保持既有 `/api` 路径兼容。
+- **V008 迁移**：11 张新表（`item_sources/approval_policies/approval_steps/ledger_rules/subcontract_orders/subcontract_order_components/subcontract_receipts/fx_revaluations/purchase_invoice_reversals/packages/package_lines`）+ 34 个既有表新增列 + 8 个索引（2 个唯一索引）+ 种子科目 `6604/2223` 与凭证类型 `FX/SU/SF/RE`、`SUBCONTRACT_ISSUE` 映射；双数据库方言同步；`db.js` 迁移白名单加入 `V008`。
+- **前端**：`main.jsx` 新增“财务深化 II”（`FinanceAdvancedPage`）与“业财深化 II”（`OperationsAdvancedPage`）页面；增强销售订单（外币/开票税码）、MRP 深化（预测版本/消耗策略/有限产能）、平台治理（用户数据域、审批策略与步骤）；`mrpTypeLabels/mrpExceptionLabels` 补充 `STOCK_TRANSFER/INSIDE_TIME_FENCE/CAPACITY_DELAYED`。
+- **未实现边界**：与 `doc/prd/v0.7.0/prd.md` 第 6 节一致（波次排序优化、CRP 优化求解、外协退货质检、外币库存/报表折算、采购多税率、并行会签、全量公司隔离、按行部分红冲等）。

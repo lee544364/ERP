@@ -50,7 +50,7 @@ test('factory calendar skips non-working days when offsetting lead time release 
   await mrp.setWorkCalendarDay({ date: holiday, isWorkday: false, remark: '工厂停电' });
   await mrp.createPlannedIndependentRequirement({ itemId, warehouseId, quantity: 5, requirementDate });
   const run = await mrp.runMrp({ horizonDays: 10, warehouseId, startDate, scopeItems: [itemId] });
-  assert.equal(run.algorithmVersion, 'MRP-1.1');
+  assert.equal(run.algorithmVersion, 'MRP-1.2');
   assert.equal(run.summary.calendarAdjustedCount, 1);
   const detail = await mrp.getMrpRun(run.id);
   assert.equal(detail.proposals.length, 1);

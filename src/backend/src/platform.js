@@ -6,7 +6,7 @@ import { documentNo, utcNow } from './accounting.js';
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 
 export const SYSTEM_USER = Object.freeze({
-  id: 0, username: 'system', displayName: '系统默认用户', roleCode: 'ADMIN', permissions: ['*'], system: true,
+  id: 0, username: 'system', displayName: '系统默认用户', roleCode: 'ADMIN', permissions: ['*'], system: true, companyId: null, dataScope: 'ALL',
 });
 
 export function hasPermission(permissions, required) {
@@ -22,7 +22,7 @@ export function hasPermission(permissions, required) {
 
 export async function authenticateToken(token) {
   if (!token) return null;
-  const users = await db.query(`SELECT u.id, u.username, u.display_name, u.role_code, u.api_token, u.active_flag, r.permissions_json, r.active_flag AS role_active
+  const users = await db.query(`SELECT u.id, u.username, u.display_name, u.role_code, u.api_token, u.active_flag, u.company_id, u.data_scope, r.permissions_json, r.active_flag AS role_active
     FROM app_users u LEFT JOIN roles r ON r.code=u.role_code WHERE u.api_token=?`, [token]);
   if (!users.rows.length) fail(401, 'AUTHENTICATION_FAILED', 'API 令牌无效');
   const user = users.rows[0];
@@ -34,6 +34,7 @@ export async function authenticateToken(token) {
   return {
     id: Number(user.id), username: user.username, displayName: user.display_name, roleCode: user.role_code,
     permissions: Array.isArray(permissions) ? permissions : [], system: false,
+    companyId: user.company_id ? Number(user.company_id) : null, dataScope: user.data_scope ?? 'ALL',
   };
 }
 
@@ -62,8 +63,8 @@ export async function createRole(input) {
 }
 
 export async function listUsers() {
-  return (await db.query(`SELECT u.id, u.username, u.display_name, u.role_code, u.active_flag, u.created_at, r.name AS role_name
-    FROM app_users u LEFT JOIN roles r ON r.code=u.role_code ORDER BY u.id`)).rows;
+  return (await db.query(`SELECT u.id, u.username, u.display_name, u.role_code, u.active_flag, u.company_id, u.data_scope, u.created_at, r.name AS role_name, c.name AS company_name
+    FROM app_users u LEFT JOIN roles r ON r.code=u.role_code LEFT JOIN companies c ON c.id=u.company_id ORDER BY u.id`)).rows;
 }
 
 export async function createUser(input) {
@@ -72,13 +73,20 @@ export async function createUser(input) {
     if (!role.length) fail(400, 'ROLE_NOT_FOUND', '角色不存在或已停用');
     const existing = await rows(tx, 'SELECT id FROM app_users WHERE username=?', [input.username]);
     if (existing.length) fail(409, 'USER_EXISTS', `用户名 ${input.username} 已存在`);
+    const dataScope = input.dataScope ?? 'ALL';
+    if (!['ALL', 'COMPANY'].includes(dataScope)) fail(400, 'INVALID_DATA_SCOPE', '数据范围只能是 ALL 或 COMPANY');
+    if (dataScope === 'COMPANY' && !input.companyId) fail(400, 'COMPANY_REQUIRED', '公司数据范围必须指定所属公司');
+    if (input.companyId) {
+      const company = await rows(tx, 'SELECT id FROM companies WHERE id=? AND active_flag=1', [input.companyId]);
+      if (!company.length) fail(400, 'COMPANY_NOT_FOUND', '公司不存在或已停用');
+    }
     const token = input.apiToken?.trim() || documentNo('TOK');
     const duplicateToken = await rows(tx, 'SELECT id FROM app_users WHERE api_token=?', [token]);
     if (duplicateToken.length) fail(409, 'API_TOKEN_EXISTS', 'API 令牌已被使用');
     const now = utcNow();
-    const result = await tx.query('INSERT INTO app_users (username, display_name, role_code, api_token, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
-      [input.username, input.displayName ?? input.username, input.roleCode, token, now, now]);
-    return { id: result.insertId, username: input.username, displayName: input.displayName ?? input.username, roleCode: input.roleCode, apiToken: token };
+    const result = await tx.query('INSERT INTO app_users (username, display_name, role_code, api_token, company_id, data_scope, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      [input.username, input.displayName ?? input.username, input.roleCode, token, input.companyId ?? null, dataScope, now, now]);
+    return { id: result.insertId, username: input.username, displayName: input.displayName ?? input.username, roleCode: input.roleCode, companyId: input.companyId ?? null, dataScope, apiToken: token };
   });
 }
 
@@ -120,14 +128,31 @@ export async function listAuditLogs({ actor, method, pathPrefix, entityType, lim
 
 export async function createApprovalInTx(tx, input, actor = null) {
   const maker = input.maker?.trim() || actor?.username || SYSTEM_USER.username;
+  const amountCents = Math.round(Number(input.amountCents ?? 0));
   const now = utcNow();
   const result = await tx.query(
     `INSERT INTO approval_requests (request_type, reference_type, reference_id, title, amount_cents, status, maker, payload_json, submitted_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
-    [input.requestType, input.referenceType, input.referenceId, input.title, Math.round(Number(input.amountCents ?? 0)), maker,
+    [input.requestType, input.referenceType, input.referenceId, input.title, amountCents, maker,
       input.payload === undefined ? null : JSON.stringify(input.payload), now, now, now],
   );
-  return { id: result.insertId, requestType: input.requestType, referenceType: input.referenceType, referenceId: Number(input.referenceId), title: input.title, status: 'PENDING', maker };
+  // Multi-level approval matrix: policies whose amount band covers this request create ordered approval steps.
+  const policies = await rows(tx, `SELECT * FROM approval_policies WHERE request_type=? AND active_flag=1
+    AND min_amount_cents<=? AND (max_amount_cents IS NULL OR max_amount_cents>=?) ORDER BY step_no, id`, [input.requestType, amountCents, amountCents]);
+  const steps = [];
+  for (const [index, policy] of policies.entries()) {
+    const stepStatus = index === 0 ? 'PENDING' : 'WAITING';
+    await tx.query('INSERT INTO approval_steps (request_id, step_no, required_role_code, status, created_at) VALUES (?, ?, ?, ?, ?)',
+      [result.insertId, policy.step_no, policy.required_role_code, stepStatus, now]);
+    steps.push({ stepNo: Number(policy.step_no), requiredRoleCode: policy.required_role_code, status: stepStatus });
+  }
+  if (steps.length) {
+    await tx.query('UPDATE approval_requests SET current_step=?, total_steps=? WHERE id=?', [steps[0].stepNo, steps.length, result.insertId]);
+  }
+  return {
+    id: result.insertId, requestType: input.requestType, referenceType: input.referenceType, referenceId: Number(input.referenceId), title: input.title,
+    status: 'PENDING', maker, amountCents, totalSteps: steps.length, currentStep: steps.length ? steps[0].stepNo : 0, steps,
+  };
 }
 
 export async function submitApprovalRequest(input, actor = null) {
@@ -145,6 +170,34 @@ export async function decideApprovalRequest(id, input, actor = null) {
     if (checker === request.maker) fail(409, 'MAKER_CHECKER_VIOLATION', '制单人与审批人不能为同一人（maker-checker 原则）');
     const decision = input.decision === 'REJECT' ? 'REJECTED' : 'APPROVED';
     const now = utcNow();
+    const totalSteps = Number(request.total_steps ?? 0);
+    let stepResult = {};
+    if (totalSteps > 0) {
+      const steps = await rows(tx, `SELECT * FROM approval_steps WHERE request_id=? ORDER BY step_no${lockClause()}`, [id]);
+      const currentStep = steps.find((step) => Number(step.step_no) === Number(request.current_step))
+        ?? steps.find((step) => step.status === 'PENDING');
+      if (!currentStep) fail(409, 'APPROVAL_STEP_NOT_FOUND', '当前审批步骤不存在或已完成');
+      if (actor && !actor.system && actor.roleCode !== 'ADMIN' && actor.roleCode !== currentStep.required_role_code) {
+        fail(403, 'APPROVAL_ROLE_MISMATCH', `当前步骤需要角色 ${currentStep.required_role_code}，当前用户角色为 ${actor.roleCode ?? '未知'}`);
+      }
+      await tx.query('UPDATE approval_steps SET status=?, approver=?, note=?, decided_at=? WHERE id=?',
+        [decision, checker, input.note ?? null, now, currentStep.id]);
+      const remaining = steps.filter((step) => Number(step.step_no) > Number(currentStep.step_no));
+      if (decision === 'APPROVED' && remaining.length) {
+        const nextStep = remaining[0];
+        await tx.query("UPDATE approval_steps SET status='PENDING' WHERE id=?", [nextStep.id]);
+        await tx.query('UPDATE approval_requests SET current_step=?, updated_at=? WHERE id=?', [nextStep.step_no, now, id]);
+        return {
+          id: Number(request.id), requestType: request.request_type, referenceType: request.reference_type, referenceId: Number(request.reference_id),
+          status: 'PENDING', maker: request.maker, checker, decisionNote: input.note ?? null, totalSteps,
+          checkedStep: Number(currentStep.step_no), stepStatus: 'APPROVED', nextStep: Number(nextStep.step_no), nextRole: nextStep.required_role_code,
+        };
+      }
+      if (decision === 'REJECTED') {
+        await tx.query("UPDATE approval_steps SET status='CANCELLED' WHERE request_id=? AND status='WAITING'", [id]);
+      }
+      stepResult = { checkedStep: Number(currentStep.step_no), stepStatus: decision };
+    }
     const updated = await tx.query(
       "UPDATE approval_requests SET status=?, checker=?, decision_note=?, decided_at=?, updated_at=? WHERE id=? AND status='PENDING'",
       [decision, checker, input.note ?? null, now, now, id],
@@ -156,9 +209,36 @@ export async function decideApprovalRequest(id, input, actor = null) {
     }
     return {
       id: Number(request.id), requestType: request.request_type, referenceType: request.reference_type, referenceId: Number(request.reference_id),
-      status: decision, maker: request.maker, checker, decisionNote: input.note ?? null, decidedAt: now,
+      status: decision, maker: request.maker, checker, decisionNote: input.note ?? null, decidedAt: now, totalSteps, ...stepResult,
     };
   });
+}
+
+export async function createApprovalPolicy(input) {
+  return db.transaction(async (tx) => {
+    const requestType = String(input.requestType).trim().toUpperCase();
+    const role = await rows(tx, 'SELECT code FROM roles WHERE code=? AND active_flag=1', [input.requiredRoleCode]);
+    if (!role.length) fail(400, 'ROLE_NOT_FOUND', '审批角色不存在或已停用');
+    const minAmountCents = Math.round(Number(input.minAmountCents ?? 0));
+    if (!(minAmountCents >= 0)) fail(400, 'INVALID_AMOUNT', '起批金额不能为负数');
+    const maxAmountCents = input.maxAmountCents === undefined || input.maxAmountCents === null ? null : Math.round(Number(input.maxAmountCents));
+    if (maxAmountCents !== null && maxAmountCents < minAmountCents) fail(400, 'INVALID_AMOUNT_RANGE', '上限金额不能小于起批金额');
+    const stepNo = Math.round(Number(input.stepNo ?? 1));
+    if (!(stepNo >= 1)) fail(400, 'INVALID_STEP_NO', '审批步骤必须大于零');
+    const existing = await rows(tx, 'SELECT id FROM approval_policies WHERE request_type=? AND step_no=?', [requestType, stepNo]);
+    if (existing.length) fail(409, 'APPROVAL_POLICY_EXISTS', '该审批类型与步骤的审批策略已存在');
+    const now = utcNow();
+    const result = await tx.query(
+      'INSERT INTO approval_policies (request_type, min_amount_cents, max_amount_cents, step_no, required_role_code, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      [requestType, minAmountCents, maxAmountCents, stepNo, input.requiredRoleCode, now, now],
+    );
+    return { id: Number(result.insertId), requestType, minAmountCents, maxAmountCents, stepNo, requiredRoleCode: input.requiredRoleCode };
+  });
+}
+
+export async function listApprovalPolicies({ requestType } = {}) {
+  const where = requestType ? 'WHERE request_type=?' : '';
+  return (await db.query(`SELECT * FROM approval_policies ${where} ORDER BY request_type, step_no`, requestType ? [String(requestType).toUpperCase()] : [])).rows;
 }
 
 export async function listApprovalRequests({ status, referenceType, referenceId } = {}) {
@@ -175,7 +255,8 @@ export async function getApprovalRequest(id) {
   const records = await rows(db, 'SELECT * FROM approval_requests WHERE id=?', [id]);
   if (!records.length) fail(404, 'APPROVAL_NOT_FOUND', '审批请求不存在');
   const payload = records[0].payload_json ? JSON.parse(records[0].payload_json) : null;
-  return { ...records[0], payload };
+  const steps = await rows(db, 'SELECT * FROM approval_steps WHERE request_id=? ORDER BY step_no', [id]);
+  return { ...records[0], payload, steps, currentStep: Number(records[0].current_step ?? 0), totalSteps: Number(records[0].total_steps ?? 0) };
 }
 
 // ---- Company / organisation / ledger master data ------------------------------------------------------------
