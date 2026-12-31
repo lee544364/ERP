@@ -86,22 +86,22 @@ test('v0.8.0 data scope: ORG users, company enforcement and field-level masking'
     { id: 1, code: 'C1', credit_limit_cents: 500000, name: '客户一' },
     { id: 2, code: 'C2', credit_limit_cents: 0, name: '客户二' },
   ];
-  const plain = platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'customers', records);
+  const plain = await platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'customers', records);
   assert.equal(plain[0].credit_limit_cents, null);
   assert.equal(plain[1].credit_limit_cents, null);
   assert.deepEqual(plain[0].maskedFields, ['credit_limit_cents']);
   assert.equal(plain[0].name, '客户一');
-  const permitted = platform.maskSensitiveFields({ username: 'fin', permissions: ['field:customers.creditLimit'] }, 'customers', records);
+  const permitted = await platform.maskSensitiveFields({ username: 'fin', permissions: ['field:customers.creditLimit'] }, 'customers', records);
   assert.equal(permitted[0].credit_limit_cents, 500000);
   assert.equal(permitted[0].maskedFields, undefined);
-  const wildcard = platform.maskSensitiveFields({ username: 'wild', permissions: ['field:*'] }, 'suppliers', [{ id: 1, tax_code_id: 3, name: '供应商' }]);
+  const wildcard = await platform.maskSensitiveFields({ username: 'wild', permissions: ['field:*'] }, 'suppliers', [{ id: 1, tax_code_id: 3, name: '供应商' }]);
   assert.equal(wildcard[0].tax_code_id, 3);
-  const supplierMasked = platform.maskSensitiveFields({ username: 'plain', permissions: ['finance:read'] }, 'suppliers', [{ id: 1, tax_code_id: 3, name: '供应商' }]);
+  const supplierMasked = await platform.maskSensitiveFields({ username: 'plain', permissions: ['finance:read'] }, 'suppliers', [{ id: 1, tax_code_id: 3, name: '供应商' }]);
   assert.equal(supplierMasked[0].tax_code_id, null);
   assert.deepEqual(supplierMasked[0].maskedFields, ['tax_code_id']);
-  const systemMasked = platform.maskSensitiveFields(platform.SYSTEM_USER, 'customers', records);
+  const systemMasked = await platform.maskSensitiveFields(platform.SYSTEM_USER, 'customers', records);
   assert.equal(systemMasked[0].credit_limit_cents, 500000);
-  const unknown = platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'items', records);
+  const unknown = await platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'items', records);
   assert.deepEqual(unknown, records);
 });
 

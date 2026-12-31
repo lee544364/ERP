@@ -211,15 +211,22 @@ export async function createItemSource(input) {
     if (!(minTransferQuantity >= 0)) fail(400, 'INVALID_MIN_TRANSFER_QUANTITY', '最小调拨量不能为负数');
     const transferMultiple = input.transferMultiple === undefined ? 0 : Number(input.transferMultiple);
     if (!(transferMultiple >= 0)) fail(400, 'INVALID_TRANSFER_MULTIPLE', '调拨批量倍数不能为负数');
+    const transferTransitDays = input.transferTransitDays === undefined ? 0 : Math.round(Number(input.transferTransitDays));
+    if (!(transferTransitDays >= 0)) fail(400, 'INVALID_TRANSIT_DAYS', '在途天数不能为负数');
+    const maxTransferPerDay = input.maxTransferPerDay === undefined ? 0 : Number(input.maxTransferPerDay);
+    if (!(maxTransferPerDay >= 0)) fail(400, 'INVALID_MAX_TRANSFER_PER_DAY', '每日最大调拨量不能为负数');
     const existing = await rows(tx, 'SELECT id FROM item_sources WHERE item_id=? AND warehouse_id=? AND source_warehouse_id=?',
       [input.itemId, input.warehouseId, input.sourceWarehouseId]);
     if (existing.length) fail(409, 'ITEM_SOURCE_EXISTS', '该物料在此需求仓库下已配置相同来源仓库');
     const now = utcNow();
     const result = await tx.query(
-      'INSERT INTO item_sources (item_id, warehouse_id, source_warehouse_id, priority, transport_lead_time_days, min_transfer_quantity, transfer_multiple, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
-      [input.itemId, input.warehouseId, input.sourceWarehouseId, priority, transportLeadTimeDays, minTransferQuantity, transferMultiple, now, now],
+      'INSERT INTO item_sources (item_id, warehouse_id, source_warehouse_id, priority, transport_lead_time_days, min_transfer_quantity, transfer_multiple, transfer_transit_days, max_transfer_per_day, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      [input.itemId, input.warehouseId, input.sourceWarehouseId, priority, transportLeadTimeDays, minTransferQuantity, transferMultiple, transferTransitDays, maxTransferPerDay, now, now],
     );
-    return { id: Number(result.insertId), itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), sourceWarehouseId: Number(input.sourceWarehouseId), priority, transportLeadTimeDays, minTransferQuantity, transferMultiple };
+    return {
+      id: Number(result.insertId), itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), sourceWarehouseId: Number(input.sourceWarehouseId),
+      priority, transportLeadTimeDays, minTransferQuantity, transferMultiple, transferTransitDays, maxTransferPerDay,
+    };
   });
 }
 
@@ -250,13 +257,23 @@ export async function cancelDemandForecast(id) {
  *  - forecastConsumptionDays: window used to consume open demand forecasts with real sales orders.
  *  - simulate: calculate a what-if plan without persisting run/proposals/traces/elements.
  */
-export async function runMrp({ horizonDays = 30, warehouseId = null, startDate = null, scopeItems = null, timeFenceDays = 0, forecastConsumptionDays = 7, simulate = false, forecastConsumptionStrategy = 'NEAREST', forecastVersion = null, finiteCapacity = false, autoFirmDays = 0, levelCapacity = false } = {}) {
+export async function runMrp({ horizonDays = 30, warehouseId = null, startDate = null, scopeItems = null, timeFenceDays = 0, forecastConsumptionDays = 7, simulate = false, forecastConsumptionStrategy = 'NEAREST', forecastVersion = null, finiteCapacity = false, autoFirmDays = 0, levelCapacity = false, capacityPriorityWeight = 0, itemPriorities = null, scopeOrgUnitIds = null } = {}) {
   const horizonStart = startDate ?? utcDate();
   assertIsoDate(horizonStart, 'INVALID_START_DATE', '计划期起始日期');
   const horizonEnd = addDays(horizonStart, horizonDays - 1);
   const fenceDays = Math.max(0, Math.round(Number(timeFenceDays) || 0));
   const autoFirmWindowDays = Math.max(0, Math.round(Number(autoFirmDays) || 0));
   const levelingEnabled = Boolean(levelCapacity);
+  const priorityWeight = Math.max(0, Math.min(100, Math.round(Number(capacityPriorityWeight) || 0)));
+  const priorityByItem = new Map();
+  if (itemPriorities && typeof itemPriorities === 'object') {
+    const entries = Array.isArray(itemPriorities) ? itemPriorities.map((entry) => [entry.itemId ?? entry.id, entry.priority ?? entry.weight]) : Object.entries(itemPriorities);
+    for (const [itemId, priority] of entries) {
+      const numeric = Math.max(0, Math.round(Number(priority) || 0));
+      if (numeric > 0) priorityByItem.set(Number(itemId), numeric);
+    }
+  }
+  const orgScope = Array.isArray(scopeOrgUnitIds) && scopeOrgUnitIds.length ? scopeOrgUnitIds.map(Number) : null;
   const QTY_EPSILON = 0.0001;
   const consumptionWindow = Math.max(0, Math.round(Number(forecastConsumptionDays) || 0));
   const consumptionStrategy = String(forecastConsumptionStrategy ?? 'NEAREST').trim().toUpperCase();
@@ -320,11 +337,12 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     }
 
     const balances = await rows(tx, 'SELECT id, item_id, warehouse_id, quantity, quality_quantity, blocked_quantity FROM inventory_balances ORDER BY item_id, warehouse_id');
+    const orgFilterSql = orgScope ? ` AND o.org_unit_id IN (${orgScope.map(() => '?').join(',')})` : '';
     const salesDemands = await rows(tx, `SELECT l.id AS line_id, l.item_id, o.warehouse_id, o.order_no, o.order_date,
       COALESCE(l.confirmed_date, l.requested_date, o.order_date) AS demand_date,
       (l.ordered_quantity - l.shipped_quantity) AS quantity
       FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id
-      WHERE o.status IN ('OPEN','PARTIAL') ORDER BY l.id`);
+      WHERE o.status IN ('OPEN','PARTIAL')${orgFilterSql} ORDER BY l.id`, orgScope ?? []);
     const pirs = await rows(tx, 'SELECT * FROM planned_independent_requirements WHERE status=? ORDER BY id', ['OPEN']);
     const forecasts = forecastVersionFilter
       ? await rows(tx, "SELECT * FROM demand_forecasts WHERE status='OPEN' AND forecast_version=? ORDER BY forecast_date, id", [forecastVersionFilter])
@@ -354,7 +372,10 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       forecastConsumptionStrategy: consumptionStrategy,
       forecastVersion: forecastVersionFilter,
       finiteCapacity: capacityConstrained,
-      itemSources: sourceRows.map((source) => ({ itemId: toNumber(source.item_id), warehouseId: toNumber(source.warehouse_id), sourceWarehouseId: toNumber(source.source_warehouse_id), priority: toNumber(source.priority), transportLeadTimeDays: toNumber(source.transport_lead_time_days) })),
+      capacityPriorityWeight: priorityWeight,
+      itemPriorities: [...priorityByItem.entries()].sort((a, b) => a[0] - b[0]),
+      scopeOrgUnitIds: orgScope,
+      itemSources: sourceRows.map((source) => ({ itemId: toNumber(source.item_id), warehouseId: toNumber(source.warehouse_id), sourceWarehouseId: toNumber(source.source_warehouse_id), priority: toNumber(source.priority), transportLeadTimeDays: toNumber(source.transport_lead_time_days), transferTransitDays: toNumber(source.transfer_transit_days), maxTransferPerDay: toNumber(source.max_transfer_per_day) })),
       calendar: calendarRows.map((row) => ({ date: String(row.calendar_date).slice(0, 10), isWorkday: Number(row.is_workday), capacityMinutes: Number(row.capacity_minutes ?? 0) })),
       items: items.map((item) => ({ id: item.id, code: item.code, procurementType: item.procurement_type, leadTimeDays: item.lead_time_days, safetyStock: item.safety_stock, minOrderQty: item.min_order_qty, orderMultiple: item.order_multiple, fixedOrderQty: item.fixed_order_qty, maxOrderQty: item.max_order_qty, sourceWarehouseId: item.source_warehouse_id, timeFenceDays: item.time_fence_days })),
       boms: [...bomByOutput.entries()].sort((a, b) => a[0] - b[0]).map(([outputId, bom]) => ({ outputId, bomId: bom.bomId, lines: bom.lines })),
@@ -585,7 +606,9 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       infeasibleProposalCount: 0, bucketCount: 0, exceptionCount: 0, exceptions: {},
       forecastConsumedQuantity, forecastRemainingQuantity, forecastDemandCount: forecastStates.filter((forecast) => forecast.remaining > 0).length,
       timeFenceSkippedCount: 0, calendarAdjustedCount: 0, simulated: Boolean(simulate), capacityDelayedCount: 0,
-      autoFirmedCount: 0, levelCapacity: levelingEnabled, leveledProposalCount: 0,
+      autoFirmedCount: 0, refirmedCount: 0, levelCapacity: levelingEnabled, leveledProposalCount: 0,
+      capacityPriorityWeight: priorityWeight, priorityWeightedCount: 0,
+      transferSplitCount: 0, transferPriorityConflictCount: 0, inTransitTransferCount: 0,
     };
     // Source-warehouse availability tracking for transfers: once a transfer is planned out of a source
     // warehouse its quantity is reserved so later proposals do not promise the same source stock twice.
@@ -622,16 +645,20 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
         const itemFenceDays = Number(item.time_fence_days) > 0 ? Math.round(Number(item.time_fence_days)) : groupFenceDays > 0 ? groupFenceDays : fenceDays;
         const fenceEnd = itemFenceDays > 0 ? addDays(horizonStart, itemFenceDays - 1) : null;
         const explicitSources = (sourcesByKey.get(key) ?? [])
-          .filter((source) => Number(source.source_warehouse_id) !== warehouse && allWarehouses.includes(Number(source.source_warehouse_id)));
-        const transferOption = explicitSources.length
-          ? {
-            sourceWarehouseId: Number(explicitSources[0].source_warehouse_id),
-            transportLeadTimeDays: Math.max(0, Math.round(Number(explicitSources[0].transport_lead_time_days ?? 0))),
-            minTransferQuantity: Math.max(0, Number(explicitSources[0].min_transfer_quantity ?? 0)),
-            transferMultiple: Math.max(0, Number(explicitSources[0].transfer_multiple ?? 0)),
-          }
+          .filter((source) => Number(source.source_warehouse_id) !== warehouse && allWarehouses.includes(Number(source.source_warehouse_id)))
+          .sort((left, right) => Number(left.priority ?? 1) - Number(right.priority ?? 1) || Number(left.id) - Number(right.id));
+        const transferOptions = explicitSources.length
+          ? explicitSources.map((source) => ({
+            sourceWarehouseId: Number(source.source_warehouse_id),
+            transportLeadTimeDays: Math.max(0, Math.round(Number(source.transport_lead_time_days ?? 0))),
+            transitDays: Math.max(0, Math.round(Number(source.transfer_transit_days ?? 0))),
+            maxTransferPerDay: Math.max(0, Number(source.max_transfer_per_day ?? 0)),
+            minTransferQuantity: Math.max(0, Number(source.min_transfer_quantity ?? 0)),
+            transferMultiple: Math.max(0, Number(source.transfer_multiple ?? 0)),
+          }))
           : (item.source_warehouse_id && item.source_warehouse_id !== warehouse && allWarehouses.includes(item.source_warehouse_id)
-            ? { sourceWarehouseId: item.source_warehouse_id, transportLeadTimeDays: 0, minTransferQuantity: 0, transferMultiple: 0 } : null);
+            ? [{ sourceWarehouseId: item.source_warehouse_id, transportLeadTimeDays: 0, transitDays: 0, maxTransferPerDay: 0, minTransferQuantity: 0, transferMultiple: 0 }] : []);
+        const transferOption = transferOptions[0] ?? null;
         const demandByDate = new Map();
         const supplyByDate = new Map();
         for (const demand of demandsByKey.get(key) ?? []) bucketPush(demandByDate, demand.dueDate, demand);
@@ -645,7 +672,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
           const supply = roundQuantity(supplyEntries.reduce((sum, entry) => sum + entry.quantity, 0));
           const availableBefore = roundQuantity(projected + supply);
           const shortage = roundQuantity(Math.max(0, demand + safety - availableBefore));
-          const leadTimeDays = transferOption ? transferOption.transportLeadTimeDays : item.lead_time_days;
+          const leadTimeDays = transferOption ? transferOption.transportLeadTimeDays + transferOption.transitDays : item.lead_time_days;
           const releaseDate = workdayBack(date, leadTimeDays);
           const calendarAdjusted = releaseDate !== addDays(date, -leadTimeDays);
           let shortageToPlan = shortage;
@@ -674,36 +701,65 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
           if (shortageToPlan > 0) {
             const originalShortage = shortageToPlan;
             const planEntries = [];
-            const transferSourceId = transferOption?.sourceWarehouseId ?? null;
-            if (transferSourceId) {
-              // Transfer lot sizing honours the source's minimum transfer quantity / transfer multiple and
-              // caps the transfer at the source warehouse's remaining available stock. Shortage that cannot
-              // be sourced from the source warehouse falls back to purchase requisition / planned order.
-              const sourceKey = keyOf(itemId, transferSourceId);
-              const sourceBalance = balanceByKey.get(sourceKey);
-              const sourceAvailable = roundQuantity((sourceBalance?.quantity ?? 0) - (transferReserved.get(sourceKey) ?? 0));
-              const transferMinimum = Math.max(0, Number(transferOption.minTransferQuantity ?? 0));
-              const transferMultiple = Math.max(0, Number(transferOption.transferMultiple ?? 0));
-              let desired = shortageToPlan;
-              if (transferMinimum > 0 && desired < transferMinimum) desired = transferMinimum;
-              if (transferMultiple > 0) desired = Math.ceil(desired / transferMultiple - 1e-9) * transferMultiple;
-              // When the source warehouse is itself inside this planning scope its own MRP pass nets the
-              // transfer demand against its stock and replenishes any shortfall, so the transfer is not
-              // capped here. When the source is outside the scope (single-warehouse run) only its currently
-              // unreserved stock can be promised; excess demand falls back to a local purchase/planned order.
-              const sourceInPlan = warehouseSet.has(transferSourceId);
-              let transferQuantity = 0;
-              if (sourceInPlan || sourceAvailable > 0) {
-                let capped = sourceInPlan ? desired : Math.min(desired, sourceAvailable);
-                if (transferMinimum > 0 && capped < transferMinimum - QTY_EPSILON) capped = 0;
-                if (transferMultiple > 0 && capped > 0) capped = Math.floor((capped + QTY_EPSILON) / transferMultiple) * transferMultiple;
-                transferQuantity = roundQuantity(Math.max(0, capped));
-              }
-              if (transferQuantity > 0) {
+            if (transferOptions.length) {
+              // Multi-source transfer with priority conflict resolution: try sources in priority order, cap each
+              // at its unreserved stock, and fall back to the next source / local procurement for the remainder.
+              // Transit days shift the release date; maxTransferPerDay splits a transfer across daily buckets.
+              let remainingShortage = shortageToPlan;
+              for (const option of transferOptions) {
+                if (!(remainingShortage > QTY_EPSILON)) break;
+                const sourceKey = keyOf(itemId, option.sourceWarehouseId);
+                const sourceBalance = balanceByKey.get(sourceKey);
+                const sourceAvailable = roundQuantity((sourceBalance?.quantity ?? 0) - (transferReserved.get(sourceKey) ?? 0));
+                const transferMinimum = option.minTransferQuantity;
+                const transferMultiple = option.transferMultiple;
+                let desired = remainingShortage;
+                if (transferMinimum > 0 && desired < transferMinimum) desired = transferMinimum;
+                if (transferMultiple > 0) desired = Math.ceil(desired / transferMultiple - 1e-9) * transferMultiple;
+                // When the source warehouse is itself inside this planning scope its own MRP pass nets the
+                // transfer demand against its stock and replenishes any shortfall, so the transfer is not
+                // capped here. When the source is outside the scope (single-warehouse run) only its currently
+                // unreserved stock can be promised; excess demand falls back to the next source / local order.
+                const sourceInPlan = warehouseSet.has(option.sourceWarehouseId);
+                let transferQuantity = 0;
+                if (sourceInPlan || sourceAvailable > 0) {
+                  let capped = sourceInPlan ? desired : Math.min(desired, sourceAvailable);
+                  if (transferMinimum > 0 && capped < transferMinimum - QTY_EPSILON) capped = 0;
+                  if (transferMultiple > 0 && capped > 0) capped = Math.floor((capped + QTY_EPSILON) / transferMultiple) * transferMultiple;
+                  transferQuantity = roundQuantity(Math.max(0, capped));
+                }
+                if (!(transferQuantity > 0)) {
+                  if (transferOptions.length > 1) summary.transferPriorityConflictCount += 1;
+                  continue;
+                }
+                if (transferQuantity + QTY_EPSILON < remainingShortage) summary.transferPriorityConflictCount += 1;
                 transferReserved.set(sourceKey, roundQuantity((transferReserved.get(sourceKey) ?? 0) + transferQuantity));
-                planEntries.push({ type: 'STOCK_TRANSFER', quantity: transferQuantity, sourceWarehouseId: transferSourceId });
-                shortageToPlan = transferQuantity + QTY_EPSILON >= shortageToPlan ? 0 : roundQuantity(shortageToPlan - transferQuantity);
+                const lead = option.transportLeadTimeDays + option.transitDays;
+                if (option.maxTransferPerDay > 0 && transferQuantity > option.maxTransferPerDay + QTY_EPSILON) {
+                  let left = transferQuantity;
+                  let dayOffset = 0;
+                  while (left > QTY_EPSILON && dayOffset < 400) {
+                    const chunkQuantity = roundQuantity(Math.min(option.maxTransferPerDay, left));
+                    const chunkReceiptDate = addDays(date, dayOffset);
+                    planEntries.push({
+                      type: 'STOCK_TRANSFER', quantity: chunkQuantity, sourceWarehouseId: option.sourceWarehouseId,
+                      receiptDate: chunkReceiptDate, releaseDate: workdayBack(chunkReceiptDate, lead), transitDays: option.transitDays,
+                    });
+                    if (dayOffset > 0) bucketPush(supplyByDate, chunkReceiptDate, { quantity: chunkQuantity, dueDate: chunkReceiptDate, sourceType: 'STOCK_TRANSFER', sourceId: null, sourceNo: 'MRP-TRANSFER' });
+                    left = roundQuantity(left - chunkQuantity);
+                    dayOffset += 1;
+                    summary.transferSplitCount += 1;
+                  }
+                } else {
+                  planEntries.push({
+                    type: 'STOCK_TRANSFER', quantity: transferQuantity, sourceWarehouseId: option.sourceWarehouseId,
+                    receiptDate: date, releaseDate: workdayBack(date, lead), transitDays: option.transitDays,
+                  });
+                }
+                if (option.transitDays > 0) summary.inTransitTransferCount += 1;
+                remainingShortage = transferQuantity + QTY_EPSILON >= remainingShortage ? 0 : roundQuantity(remainingShortage - transferQuantity);
               }
+              shortageToPlan = remainingShortage;
             }
             if (shortageToPlan > QTY_EPSILON) {
               const fallbackType = item.procurement_type === 'MAKE' ? 'PLANNED_ORDER' : 'PURCHASE_REQUISITION';
@@ -727,18 +783,22 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
               return null;
             };
             const unit = item.unit;
+            const itemPriority = priorityByItem.get(itemId) ?? 0;
             if (calendarAdjusted) summary.calendarAdjustedCount += 1;
             for (const entry of planEntries) {
               const proposalType = entry.type;
               const sourceWarehouseId = entry.sourceWarehouseId;
+              const entryReceiptDate = entry.receiptDate ?? date;
+              const entryReleaseDate = entry.releaseDate ?? releaseDate;
+              const entryInfeasible = entryReleaseDate < horizonStart;
               const baseException = matrixException(proposalType);
               const chunk = entry.quantity;
               const lotSplit = (proposalType === 'PURCHASE_REQUISITION' || proposalType === 'PLANNED_ORDER') && sameTypeCount(proposalType) > 1;
-              const exceptionCode = infeasible ? 'RELEASE_DATE_BEFORE_HORIZON' : (baseException ?? (lotSplit ? 'LOT_SPLIT' : null));
-              const nestedException = infeasible && baseException ? `；${exceptionLabels[baseException] ?? baseException}` : '';
-              const reason = infeasible
-                ? `不可行：下达日 ${releaseDate} 早于计划期起始日 ${horizonStart}，未计入预计可用量（净需求 ${originalShortage}：需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}${nestedException}）`
-                : `净需求 ${originalShortage}（需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}）${calendarAdjusted ? `；工厂日历调整下达日 ${releaseDate}` : ''}`;
+              const exceptionCode = entryInfeasible ? 'RELEASE_DATE_BEFORE_HORIZON' : (baseException ?? (lotSplit ? 'LOT_SPLIT' : null));
+              const nestedException = entryInfeasible && baseException ? `；${exceptionLabels[baseException] ?? baseException}` : '';
+              const reason = entryInfeasible
+                ? `不可行：下达日 ${entryReleaseDate} 早于计划期起始日 ${horizonStart}，未计入预计可用量（净需求 ${originalShortage}：需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}${nestedException}）`
+                : `净需求 ${originalShortage}（需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}）${calendarAdjusted ? `；工厂日历调整下达日 ${entryReleaseDate}` : ''}${entry.transitDays > 0 ? `；在途 ${entry.transitDays} 天` : ''}`;
               const coveredJson = JSON.stringify(demandEntries.map((item) => ({ sourceType: item.sourceType, sourceId: item.sourceId, sourceNo: item.sourceNo, quantity: item.quantity })));
               let proposalId;
               if (simulate) {
@@ -746,20 +806,20 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
                 proposalId = tempProposalId;
                 pendingProposals.push({
                   id: proposalId, run_id: null, proposal_type: proposalType, item_id: itemId, warehouse_id: warehouse,
-                  source_warehouse_id: sourceWarehouseId, quantity: chunk, unit, release_date: releaseDate, receipt_date: date,
-                  status: 'PROPOSED', feasible_flag: infeasible ? 0 : 1, exception_code: exceptionCode, reason, covered_json: coveredJson,
+                  source_warehouse_id: sourceWarehouseId, quantity: chunk, unit, release_date: entryReleaseDate, receipt_date: entryReceiptDate,
+                  status: 'PROPOSED', feasible_flag: entryInfeasible ? 0 : 1, exception_code: exceptionCode, reason, covered_json: coveredJson, priority: itemPriority, queue_seq: 0,
                 });
               } else {
                 const proposalInsert = await tx.query(
                   `INSERT INTO mrp_proposals
-                    (run_id, proposal_type, item_id, warehouse_id, source_warehouse_id, quantity, unit, release_date, receipt_date, status, feasible_flag, exception_code, reason, covered_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                  [runId, proposalType, itemId, warehouse, sourceWarehouseId, chunk, unit, releaseDate, date, 'PROPOSED', infeasible ? 0 : 1, exceptionCode, reason, coveredJson, now, now],
+                    (run_id, proposal_type, item_id, warehouse_id, source_warehouse_id, quantity, unit, release_date, receipt_date, status, feasible_flag, exception_code, reason, covered_json, priority, queue_seq, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+                  [runId, proposalType, itemId, warehouse, sourceWarehouseId, chunk, unit, entryReleaseDate, entryReceiptDate, 'PROPOSED', entryInfeasible ? 0 : 1, exceptionCode, reason, coveredJson, itemPriority, now, now],
                 );
                 proposalId = proposalInsert.insertId;
               }
-              if (proposalType === 'PLANNED_ORDER' && !infeasible) {
-                capacityProposals.push({ proposalId, itemId, quantity: chunk, releaseDate, receiptDate: date });
+              if (proposalType === 'PLANNED_ORDER' && !entryInfeasible) {
+                capacityProposals.push({ proposalId, itemId, quantity: chunk, releaseDate: entryReleaseDate, receiptDate: entryReceiptDate, priority: itemPriority });
               }
               summary.proposalCount += 1;
               if (proposalType === 'PURCHASE_REQUISITION') summary.purchaseProposalCount += 1;
@@ -769,7 +829,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
                 summary.exceptionCount += 1;
                 summary.exceptions[exceptionCode] = (summary.exceptions[exceptionCode] ?? 0) + 1;
               }
-              if (infeasible) {
+              if (entryInfeasible) {
                 // Keep the unmet shortage visible in the trace and do not explode components for a release that cannot happen.
                 summary.infeasibleProposalCount += 1;
                 infeasibleCoverage.set(key, roundQuantity((infeasibleCoverage.get(key) ?? 0) + chunk));
@@ -784,18 +844,18 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
                   const componentQuantity = roundQuantity(chunk * line.quantityPerUnit);
                   if (!(componentQuantity > 0)) continue;
                   // Dependent demand is picked up when the lower-level component is processed later in the same run.
-                  bucketPush(demandsByKey, keyOf(componentItemId, warehouse), { quantity: componentQuantity, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
-                  addElement(componentItemId, warehouse, { elementType: 'DEPENDENT_DEMAND', direction: 'DEMAND', quantity: componentQuantity, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: null });
+                  bucketPush(demandsByKey, keyOf(componentItemId, warehouse), { quantity: componentQuantity, dueDate: entryReleaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
+                  addElement(componentItemId, warehouse, { elementType: 'DEPENDENT_DEMAND', direction: 'DEMAND', quantity: componentQuantity, dueDate: entryReleaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: null });
                 }
               }
               if (proposalType === 'STOCK_TRANSFER' && warehouseSet.has(sourceWarehouseId)) {
                 // The source warehouse must replenish what the transfer will ship out. Because the source
                 // warehouse may itself be configured with a source, this creates a multi-level transfer chain;
                 // each level adds a demand for its own source warehouse during the same run.
-                bucketPush(demandsByKey, keyOf(itemId, sourceWarehouseId), { quantity: chunk, dueDate: releaseDate, sourceType: 'STOCK_TRANSFER_DEMAND', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
-                addElement(itemId, sourceWarehouseId, { elementType: 'TRANSFER_DEMAND', direction: 'DEMAND', quantity: chunk, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: `调拨至仓库 ${warehouse}` });
+                bucketPush(demandsByKey, keyOf(itemId, sourceWarehouseId), { quantity: chunk, dueDate: entryReleaseDate, sourceType: 'STOCK_TRANSFER_DEMAND', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
+                addElement(itemId, sourceWarehouseId, { elementType: 'TRANSFER_DEMAND', direction: 'DEMAND', quantity: chunk, dueDate: entryReleaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: `调拨至仓库 ${warehouse}` });
               }
-              plannedReceipt = roundQuantity(plannedReceipt + chunk);
+              if (entryReceiptDate === date) plannedReceipt = roundQuantity(plannedReceipt + chunk);
             }
           }
           projected = roundQuantity(availableBefore + plannedReceipt - demand);
@@ -812,14 +872,23 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     }
 
     // Auto-firm: proposals whose receipt date falls inside the auto-firm window are created as FIRMED so the
-    // next MRP run treats them as fixed supply instead of re-planning them.
+    // next MRP run treats them as fixed supply instead of re-planning them. The FIRMED queue is then
+    // re-sequenced by receipt/release date (queue_seq) so the execution queue follows the firm horizon.
     if (autoFirmWindowDays > 0) {
       const firmUntil = addDays(horizonStart, autoFirmWindowDays - 1);
       if (simulate) {
-        summary.autoFirmedCount = pendingProposals.filter((proposal) => proposal.feasible_flag === 1 && String(proposal.receipt_date) <= firmUntil).length;
+        const eligible = pendingProposals
+          .filter((proposal) => proposal.feasible_flag === 1 && String(proposal.receipt_date) <= firmUntil)
+          .sort((left, right) => String(left.receipt_date).localeCompare(String(right.receipt_date)) || String(left.release_date).localeCompare(String(right.release_date)) || left.id - right.id);
+        eligible.forEach((proposal, index) => { proposal.queue_seq = index + 1; });
+        summary.autoFirmedCount = eligible.length;
+        summary.refirmedCount = eligible.length;
       } else {
         const firmResult = await tx.query("UPDATE mrp_proposals SET status='FIRMED', updated_at=? WHERE run_id=? AND status='PROPOSED' AND feasible_flag=1 AND receipt_date<=?", [now, runId, firmUntil]);
         summary.autoFirmedCount = Number(firmResult.affectedRows ?? summary.autoFirmedCount ?? 0);
+        const queue = await rows(tx, 'SELECT id FROM mrp_proposals WHERE status=? AND receipt_date<=? ORDER BY receipt_date, release_date, id', ['FIRMED', firmUntil]);
+        for (const [index, row] of queue.entries()) await tx.query('UPDATE mrp_proposals SET queue_seq=?, updated_at=? WHERE id=?', [index + 1, now, row.id]);
+        summary.refirmedCount = queue.length;
       }
     }
 
@@ -886,10 +955,18 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
         }
         return lastDate;
       };
-      const orderedProposals = [...capacityProposals].sort((left, right) => left.receiptDate.localeCompare(right.receiptDate) || left.proposalId - right.proposalId);
+      const orderedProposals = [...capacityProposals].sort((left, right) => {
+        if (levelingEnabled && priorityWeight > 0) {
+          const leftScore = (left.priority ?? 0) * priorityWeight;
+          const rightScore = (right.priority ?? 0) * priorityWeight;
+          if (leftScore !== rightScore) return rightScore - leftScore;
+        }
+        return left.receiptDate.localeCompare(right.receiptDate) || left.proposalId - right.proposalId;
+      });
       for (const entry of orderedProposals) {
         const route = routingByItem.get(entry.itemId);
         if (!route || !route.length) continue;
+        if (levelingEnabled && priorityWeight > 0 && (entry.priority ?? 0) > 0) summary.priorityWeightedCount += 1;
         let cursor = entry.releaseDate;
         let completion = entry.receiptDate;
         for (const operation of route) {
@@ -1201,8 +1278,47 @@ export async function getForecastAccuracy({ from = null, to = null } = {}) {
     };
   }).sort((left, right) => right.mapePercent - left.mapePercent || left.itemId - right.itemId);
   const overallMape = items.length ? Math.round((items.reduce((sum, item) => sum + item.mapePercent, 0) / items.length) * 100) / 100 : 0;
+  // Forecast version comparison (V010): each forecast_version is evaluated against the same actual sales.
+  const versionRows = await rows(db, `SELECT COALESCE(forecast_version, 'DEFAULT') AS version, item_id, substr(forecast_date, 1, 7) AS period, SUM(quantity) AS forecast_quantity
+    FROM demand_forecasts WHERE forecast_date>=? AND forecast_date<=? GROUP BY COALESCE(forecast_version, 'DEFAULT'), item_id, substr(forecast_date, 1, 7)`, [fromDate, toDate]);
+  const actualByKey = new Map();
+  for (const row of actualRows) actualByKey.set(`${Number(row.item_id)}|${row.period}`, roundQuantity(Number(row.actual_quantity ?? 0)));
+  const versionMap = new Map();
+  for (const row of versionRows) {
+    const version = String(row.version ?? 'DEFAULT');
+    const list = versionMap.get(version) ?? [];
+    list.push({ itemId: Number(row.item_id), period: row.period, forecastQuantity: roundQuantity(Number(row.forecast_quantity ?? 0)), actualQuantity: actualByKey.get(`${Number(row.item_id)}|${row.period}`) ?? 0 });
+    versionMap.set(version, list);
+  }
+  const byVersion = [...versionMap.entries()].map(([forecastVersion, rowsList]) => {
+    const forecastTotal = roundQuantity(rowsList.reduce((sum, entry) => sum + entry.forecastQuantity, 0));
+    const actualTotal = roundQuantity(rowsList.reduce((sum, entry) => sum + entry.actualQuantity, 0));
+    const errorRates = rowsList.map((entry) => {
+      const absoluteError = Math.abs(entry.forecastQuantity - entry.actualQuantity);
+      return entry.actualQuantity > 0 ? Math.round((absoluteError / entry.actualQuantity) * 10000) / 100 : entry.forecastQuantity > 0 ? 100 : 0;
+    });
+    const mapePercent = errorRates.length ? Math.round((errorRates.reduce((sum, value) => sum + value, 0) / errorRates.length) * 100) / 100 : 0;
+    return {
+      forecastVersion, itemCount: new Set(rowsList.map((entry) => entry.itemId)).size, periodCount: rowsList.length,
+      forecastTotal, actualTotal,
+      biasPercent: actualTotal > 0 ? Math.round(((forecastTotal - actualTotal) / actualTotal) * 10000) / 100 : null,
+      mapePercent, accuracyPercent: Math.max(0, Math.round((100 - mapePercent) * 100) / 100),
+    };
+  }).sort((left, right) => left.mapePercent - right.mapePercent || left.forecastVersion.localeCompare(right.forecastVersion));
+  // Actual demand by organisation unit (sales order org_unit_id) for org-level forecast analysis.
+  const orgActualRows = await rows(db, `SELECT COALESCE(o.org_unit_id, 0) AS org_unit_id, ou.code AS org_code, ou.name AS org_name,
+    COUNT(DISTINCT o.id) AS order_count, SUM(l.ordered_quantity - l.shipped_quantity) AS actual_quantity
+    FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id LEFT JOIN org_units ou ON ou.id=o.org_unit_id
+    WHERE o.status<>'CANCELLED' AND COALESCE(l.confirmed_date, l.requested_date, o.order_date)>=? AND COALESCE(l.confirmed_date, l.requested_date, o.order_date)<=?
+    GROUP BY COALESCE(o.org_unit_id, 0), ou.code, ou.name ORDER BY actual_quantity DESC`, [fromDate, toDate]);
+  const byOrgUnit = orgActualRows.map((row) => ({
+    orgUnitId: Number(row.org_unit_id) > 0 ? Number(row.org_unit_id) : null,
+    orgUnitCode: row.org_code ?? null, orgUnitName: row.org_name ?? '未分配组织',
+    orderCount: Number(row.order_count ?? 0), actualQuantity: roundQuantity(Number(row.actual_quantity ?? 0)),
+  }));
   return {
     from: fromDate, to: toDate, itemCount: items.length, items,
+    byVersion, byOrgUnit,
     overall: {
       forecastTotal: roundQuantity(items.reduce((sum, item) => sum + item.forecastTotal, 0)),
       actualTotal: roundQuantity(items.reduce((sum, item) => sum + item.actualTotal, 0)),
@@ -1220,22 +1336,86 @@ export async function getForecastAccuracy({ from = null, to = null } = {}) {
 export async function runWhatIfScenarios({ base = {}, scenarios = [] } = {}) {
   if (!Array.isArray(scenarios) || !scenarios.length) fail(400, 'SCENARIOS_REQUIRED', '至少需要提供一个模拟情景');
   if (scenarios.length > 10) fail(400, 'TOO_MANY_SCENARIOS', '一次最多运行 10 个模拟情景');
-  const results = [];
+  const scenarioResults = [];
   for (const [index, scenario] of scenarios.entries()) {
     const name = String(scenario?.name ?? `SCENARIO-${index + 1}`).trim();
     const overrides = scenario?.overrides && typeof scenario.overrides === 'object' ? scenario.overrides : {};
     const result = await runMrp({ ...base, ...overrides, simulate: true });
+    scenarioResults.push({ name, overrides, result });
+  }
+  const hasBaseOptions = base && typeof base === 'object' && Object.keys(base).length > 0;
+  const baselineResult = hasBaseOptions ? await runMrp({ ...base, simulate: true }) : scenarioResults[0].result;
+  const summarizeProposals = (proposals) => {
+    const map = new Map();
+    for (const proposal of proposals) {
+      const key = [proposal.item_id, proposal.warehouse_id, proposal.proposal_type, String(proposal.receipt_date).slice(0, 10), proposal.source_warehouse_id ?? ''].join('|');
+      const existing = map.get(key);
+      if (existing) existing.quantity = roundQuantity(existing.quantity + Number(proposal.quantity));
+      else map.set(key, {
+        key, itemId: Number(proposal.item_id), warehouseId: Number(proposal.warehouse_id), proposalType: proposal.proposal_type,
+        receiptDate: String(proposal.receipt_date).slice(0, 10), sourceWarehouseId: proposal.source_warehouse_id ? Number(proposal.source_warehouse_id) : null,
+        quantity: roundQuantity(Number(proposal.quantity)),
+      });
+    }
+    return map;
+  };
+  const baselineProposals = summarizeProposals(baselineResult.proposals ?? []);
+  const baselineQuantity = roundQuantity([...baselineProposals.values()].reduce((sum, entry) => sum + entry.quantity, 0));
+  const metricKeys = ['proposalCount', 'purchaseProposalCount', 'plannedOrderCount', 'stockTransferProposalCount', 'infeasibleProposalCount', 'exceptionCount', 'capacityDelayedCount', 'transferSplitCount', 'autoFirmedCount'];
+  const results = [];
+  const sensitivityMap = new Map();
+  for (const { name, overrides, result } of scenarioResults) {
+    const summary = result.summary;
+    const proposalMap = summarizeProposals(result.proposals ?? []);
+    const totalQuantity = roundQuantity([...proposalMap.values()].reduce((sum, entry) => sum + entry.quantity, 0));
+    const deltas = {};
+    for (const key of metricKeys) deltas[key] = Number(summary[key] ?? 0) - Number(baselineResult.summary[key] ?? 0);
+    deltas.totalPlannedQuantity = roundQuantity(totalQuantity - baselineQuantity);
+    const added = [];
+    const removed = [];
+    const changed = [];
+    for (const [key, entry] of proposalMap) {
+      const baseEntry = baselineProposals.get(key);
+      if (!baseEntry) added.push({ ...entry, quantity: roundQuantity(entry.quantity) });
+      else if (Math.abs(entry.quantity - baseEntry.quantity) > 0.0001) changed.push({ ...entry, baseQuantity: baseEntry.quantity, delta: roundQuantity(entry.quantity - baseEntry.quantity) });
+    }
+    for (const [key, entry] of baselineProposals) if (!proposalMap.has(key)) removed.push({ ...entry });
+    const differenceDetails = { added: added.slice(0, 100), removed: removed.slice(0, 100), changed: changed.slice(0, 100) };
     results.push({
       name, horizonStart: result.horizonStart, horizonEnd: result.horizonEnd,
-      overrides, summary: result.summary,
-      proposalCount: result.summary.proposalCount,
-      purchaseProposalCount: result.summary.purchaseProposalCount,
-      plannedOrderCount: result.summary.plannedOrderCount,
-      stockTransferProposalCount: result.summary.stockTransferProposalCount,
-      infeasibleProposalCount: result.summary.infeasibleProposalCount,
-      exceptionCount: result.summary.exceptionCount,
-      capacityDelayedCount: result.summary.capacityDelayedCount,
+      overrides, summary,
+      proposalCount: summary.proposalCount,
+      purchaseProposalCount: summary.purchaseProposalCount,
+      plannedOrderCount: summary.plannedOrderCount,
+      stockTransferProposalCount: summary.stockTransferProposalCount,
+      infeasibleProposalCount: summary.infeasibleProposalCount,
+      exceptionCount: summary.exceptionCount,
+      capacityDelayedCount: summary.capacityDelayedCount,
+      totalPlannedQuantity: totalQuantity,
+      deltas, differenceDetails,
     });
+    // Sensitivity: aggregate the effect of each override parameter across scenarios that set it.
+    for (const [key, value] of Object.entries(overrides)) {
+      const entry = sensitivityMap.get(key) ?? { parameter: key, scenarioCount: 0, values: [], totalProposalDelta: 0, totalQuantityDelta: 0, maxAbsQuantityDelta: 0 };
+      entry.scenarioCount += 1;
+      entry.values.push(value);
+      entry.totalProposalDelta += deltas.proposalCount;
+      entry.totalQuantityDelta = roundQuantity(entry.totalQuantityDelta + deltas.totalPlannedQuantity);
+      entry.maxAbsQuantityDelta = roundQuantity(Math.max(entry.maxAbsQuantityDelta, Math.abs(deltas.totalPlannedQuantity)));
+      sensitivityMap.set(key, entry);
+    }
   }
-  return { simulated: true, scenarioCount: results.length, base, scenarios: results };
+  const sensitivity = [...sensitivityMap.values()].map((entry) => ({
+    ...entry,
+    averageProposalDelta: entry.scenarioCount ? Math.round((entry.totalProposalDelta / entry.scenarioCount) * 100) / 100 : 0,
+    averageQuantityDelta: entry.scenarioCount ? roundQuantity(entry.totalQuantityDelta / entry.scenarioCount) : 0,
+  })).sort((left, right) => Math.abs(right.totalQuantityDelta) - Math.abs(left.totalQuantityDelta) || left.parameter.localeCompare(right.parameter));
+  return {
+    simulated: true, scenarioCount: results.length, base,
+    baseline: {
+      summary: baselineResult.summary, proposalCount: baselineResult.summary.proposalCount,
+      totalPlannedQuantity: baselineQuantity,
+    },
+    scenarios: results, sensitivity,
+  };
 }

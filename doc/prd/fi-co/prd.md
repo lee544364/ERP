@@ -49,3 +49,14 @@
 - **外币折算差额与间接法现金流**：`postTranslationReserve` 将未清外币往来折算净差额过账 4001（幂等）；`getCashFlowIndirect` 从净利润调节营运资本变动并与直接法勾稽（`reconciles`）。
 - **合并报表**：`getConsolidationReport` 按公司汇总并支持内部应收/应付/收入/费用参数化抵消。
 - 测试：`v080-finance.test.js`（3 项）、`v080-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：完整法定申报表/纳税调整/递延所得税、外币报表折算与合并折算差额、跨账簿/权益/未实现内部损益抵消与少数股东权益、重估增值折旧追溯与减值转回、间接法 EQC 细分。详见 `doc/prd/v0.8.0/prd.md` §6。
+
+## v0.8.1 扩展（2026-12-31）
+
+- **法定申报表与纳税调整**：`getTaxReturn` 新增 `statutoryReturns`（`vatReturn` 增值税申报、`surtaxReturn` 附加税申报、`incomeTaxReturn` 所得税申报）；`taxAdjustments` 支持 `permanentDifferencesCents`（纳税调整净额）、`researchSuperDeductionCents`（研发加计扣除）、`lossCarryforwardCents`（弥补以前年度亏损），非法 400 `INVALID_TAX_ADJUSTMENT`；`incomeTax` 返回 `taxableIncomeCents/effectiveRatePercent` 等；路由 `GET /api/finance/tax/return?taxAdjustments=<JSON>`。
+- **递延所得税**：`accruePeriodTaxes({deferredTaxCents})`——正数（应纳税暂时性差异）借 6801 / 贷 2226 递延所得税负债，负数（可抵扣暂时性差异）借 1811 递延所得税资产 / 贷 6801，`eventType='DEFERRED_TAX_ACCRUAL'`、`sourceId=period*10+4` 幂等。
+- **外币货币性/非货币性区分**：`getFxExposure`（`GET /api/finance/fx-exposure`）按 `MONETARY_ACCOUNT_CODES` 划分 `monetary`（期末汇率重估）与 `nonMonetary`（历史成本，`restatedAtClosingRate=false`）并汇总未清外币往来 `openFxItems`。
+- **外币报表折算**：`translateStatements`（`POST /api/finance/translation-statements`）资产/负债按 `closingRate`、权益按 `historicalRate`、收入/费用按 `averageRate` 折算，差额 `translationDifferenceCents` 可 `post:true` 过账（正差 借 1122 / 贷 4001，负差 借 4001 / 贷 2203，`TRANSLATION_RESERVE`）；非法汇率 400 `INVALID_TRANSLATION_RATE`。
+- **合并报表扩展**：`getConsolidationReport` 支持 `ledgerIds` 跨账簿汇总、`companies.ownership_percent` 计算少数股东权益（`nonControllingInterestEquityCents/parentEquityCents/nonControllingInterestCents`，越界 400 `INVALID_OWNERSHIP`）、抵消 `unrealizedProfitCents`（未实现内部损益）与 `equityInvestmentCents`（权益抵消），路由支持 `ledgerIds/eliminateUnrealizedProfit/eliminateEquityInvestment/minorityInterest`。
+- **固定资产**：`revalueFixedAsset` 记录 `revaluation_date/accumulated_at_revaluation_cents` 并返回追溯折旧调整 `retrospectiveAdjustmentCents` 与重估后月折旧 `monthlyDepreciationAfterCents`；`reverseFixedAssetImpairment`（`POST /api/finance/fixed-assets/:id/reverse-impairment`）借 1603 / 贷 6701 转回减值，上限为已计提减值与可折旧成本（`NO_IMPAIRMENT_TO_REVERSE`/`IMPAIRMENT_REVERSAL_EXCEEDS_IMPAIRMENT`/`IMPAIRMENT_REVERSAL_EXCEEDS_CARRYING`）。
+- **间接法现金流 EQC 细分**：`getCashFlowIndirect` 返回 `cashEquivalents{cashOnHandCents, cashEquivalentsCents, totalCents, accounts[]}`（1001/1002 为现金，其余现金科目为现金等价物）。
+- 测试：`v081-finance.test.js`（4 项）、`v081-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：税局标准申报报文、按暂时性差异明细自动计算递延税、按科目/币种细分折算汇率与折算差额分摊至少数股东权益、内部交易自动识别与逐笔对账抵消、重估追溯重述以前年度折旧费用。详见 `doc/prd/v0.8.1/prd.md` §6。

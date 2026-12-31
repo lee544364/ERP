@@ -12,7 +12,7 @@ import { masterSchemas, orderSchemas, parse } from './validation.js';
 import { createInspectionPlan, decideInspectionLot, getInspectionLot, listInspectionLots, listInspectionPlans, listNonconformances, recordInspectionResult, reviewInspectionResults, updateNonconformance, verifyNonconformance, closeNonconformance, createCapa, listCapas, addCapaAction, completeCapaAction, verifyCapa, closeCapa } from './quality.js';
 import { cancelDemandForecast, cancelPlannedIndependentRequirement, compareMrpRuns, convertProposal, createDemandForecast, createItemGroup, createItemSource, createPlannedIndependentRequirement, firmProposal, getForecastAccuracy, getMrpRun, listDemandForecasts, listItemGroups, listItemSources, listMrpProposals, listMrpRuns, listPlannedIndependentRequirements, listWorkCalendar, runMrp, runWhatIfScenarios, setWorkCalendarDay, unfirmProposal } from './mrp.js';
 import { approveRequisition, convertRequisitionToPurchaseOrder, createPurchaseRequisition, listRequisitions, rejectRequisition } from './procurement.js';
-import { addQuote, approvePurchaseInvoiceHold, awardQuote, createContract, createPurchaseInvoice, createPurchaseOrderFromContract, createRfq, createSupplierReturn, getSupplierPerformance, invoicePurchaseOrder, listContracts, listPurchaseInvoiceHolds, listPurchaseInvoices, listPurchaseOrderLines, listPurchaseInvoiceReversals, listRfqs, listSupplierReturns, rejectPurchaseInvoiceHold, reverseSupplierReturnInvoice } from './purchasing.js';
+import { addQuote, approvePurchaseInvoiceHold, awardQuote, createContract, createPurchaseInvoice, createPurchaseOrderFromContract, createRfq, createSupplierClaim, createSupplierReturn, decideSupplierClaim, getSupplierPerformance, invoicePurchaseOrder, listContracts, listPurchaseInvoiceHolds, listPurchaseInvoices, listPurchaseOrderLines, listPurchaseInvoiceReversals, listRfqs, listSupplierClaims, listSupplierReturns, rejectPurchaseInvoiceHold, reverseSupplierReturnInvoice, voidPurchaseInvoiceReversal } from './purchasing.js';
 import { createSalesCreditMemo, createSalesPriceCondition, createSalesReturn, getAtp, getCreditOverview, listAtpReservations, listCreditMemos, listSalesOrderLines, listSalesPriceConditions, listSalesReturns, releaseCreditHold } from './sales.js';
 import {
   completeWarehouseTask, createCycleCount, createInternalTransferTask, createLocation, createPickTask, createPutawayTask, createStockTransfer, createWave, getWarehouseTask,
@@ -20,20 +20,20 @@ import {
   registerSerial, releaseWave, shipStockTransfer, updateSerialStatus,
 } from './warehouse.js';
 import { backflushProductionOrder, confirmOperation, getCapacityLoad, issueProductionMaterials, listProductionOperations, listProductionScraps, reportProductionScrap, returnProductionMaterials } from './production.js';
-import { closeSubcontractOrder, createSubcontractOrder, issueSubcontractMaterials, listSubcontractOrders, lockProductionOperation, receiveSubcontractOrder, returnSubcontractComponents, scheduleProductionOperations, settleSubcontractOrder } from './production-advanced.js';
-import { accruePeriodTaxes, createLedgerRule, getCashFlowIndirect, getCashFlowStatement, getConsolidationReport, getEquityStatement, getTaxReturn, listFxRevaluations, listLedgerRules, postTranslationReserve, runFxRevaluation } from './finance-advanced.js';
-import { listPackages, listShipments, markShipmentDelivered, packSalesOrder, shipPackage } from './packing.js';
+import { closeSubcontractOrder, createSetupMatrix, createSubcontractOrder, createSubcontractPriceTier, issueSubcontractMaterials, listSetupMatrices, listSubcontractOrders, listSubcontractPriceTiers, lockProductionOperation, receiveSubcontractOrder, returnSubcontractComponents, scheduleProductionOperations, settleSubcontractOrder } from './production-advanced.js';
+import { accruePeriodTaxes, createLedgerRule, getCashFlowIndirect, getCashFlowStatement, getConsolidationReport, getEquityStatement, getFxExposure, getTaxReturn, listFxRevaluations, listLedgerRules, postTranslationReserve, runFxRevaluation, translateStatements } from './finance-advanced.js';
+import { addShipmentTrackingEvent, addShipmentsToLoadPlan, consolidatePackages, createLoadPlan, dispatchLoadPlan, listLoadPlans, listPackages, listShipmentTracking, listShipments, markShipmentDelivered, packSalesOrder, settleLoadPlanFreight, shipPackage } from './packing.js';
 import {
   autoApplyUnappliedCash, autoMatchBankStatement, autoSettleParty, calculateTax, cancelPaymentProposal, convertCurrency, createCurrency, createFixedAsset,
   createPaymentProposal, createPeriodAdjustment, createTaxCode, disposeFixedAsset, executePaymentProposal, exportPaymentFile, getBalanceSheet,
   getBankStatement, getCurrencyExposure, getExchangeRate, getIncomeStatement, getLedgerTrialBalance, getPaymentProposal, getStatutoryReports, getTaxSummary, impairFixedAsset, importBankStatement,
-  listBankStatements, listCurrencies, listExchangeRates, listFixedAssets, listPaymentProposals, listTaxCodes, matchBankStatementLine, revalueFixedAsset, runDepreciation,
+  listBankStatements, listCurrencies, listExchangeRates, listFixedAssets, listPaymentProposals, listTaxCodes, matchBankStatementLine, revalueFixedAsset, reverseFixedAssetImpairment, runDepreciation,
   setExchangeRate, submitPaymentProposal,
 } from './finance-deep.js';
 import {
-  authenticateToken, createApprovalDelegation, createApprovalPolicy, createCompany, createLedger, createOrgUnit, createRole, createUser, decideApprovalRequest, deactivateUser,
-  escalateOverdueApprovals, getApprovalRequest, hasPermission, listApprovalDelegations, listApprovalPolicies, listApprovalRequests, listAuditLogs, listCompanies, listLedgers,
-  listMasterVersions, listOrgUnits, listRoles, listUsers, maskSensitiveFields, recordMasterVersion, resolveDataScope, resolveMasterVersion, submitApprovalRequest, SYSTEM_USER,
+  archiveAuditLogs, assertFieldWritePermissions, authenticateToken, createApprovalDelegation, createApprovalPolicy, createCompany, createFieldPermissionPolicy, createLedger, createOrgUnit, createRole, createUser, decideApprovalRequest, deactivateUser,
+  escalateOverdueApprovals, getApprovalRequest, getOrgHierarchySummary, hasPermission, listApprovalDelegations, listApprovalPolicies, listApprovalRequests, listAuditArchives, listAuditLogs, listCompanies, listFieldPermissionPolicies, listLedgers,
+  listMasterVersions, listOrgUnits, listRoles, listUsers, maskSensitiveFields, recordMasterVersion, resolveDataScope, resolveMasterVersion, resolveOrgScope, submitApprovalRequest, SYSTEM_USER, verifyAuditChain, writeAuditLog,
 } from './platform.js';
 
 await initializeDatabase();
@@ -78,12 +78,11 @@ app.use((request, response, next) => {
     audited = true;
     const requestId = request.get('x-request-id') || null;
     const path = request.originalUrl.split('?')[0];
-    const record = () => db.query(
-      `INSERT INTO audit_logs (request_id, actor, actor_role, method, path, action, entity_type, entity_id, status_code, detail_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [requestId, request.user?.username ?? 'anonymous', request.user?.roleCode ?? null, request.method, path, `${request.method} ${path}`,
-        null, null, response.statusCode, body && typeof body === 'object' ? JSON.stringify(sanitizeForAudit(body)).slice(0, 4000) : null, new Date().toISOString().replace('T', ' ').slice(0, 19)],
-    ).catch(() => {});
+    const record = () => writeAuditLog({
+      requestId, actor: request.user?.username ?? 'anonymous', actorRole: request.user?.roleCode ?? null, method: request.method, path,
+      action: `${request.method} ${path}`, entityType: null, entityId: null, statusCode: response.statusCode,
+      detail: body && typeof body === 'object' ? sanitizeForAudit(body) : null,
+    }).catch(() => {});
     record().finally(() => originalJson(body));
     return response;
   };
@@ -104,7 +103,7 @@ function requiredPermissionFor(method, path) {
   if (path.startsWith('/api/finance') || path.startsWith('/api/vouchers')) return read ? 'finance:read' : 'finance:write';
   if (path.startsWith('/api/platform/approvals')) return read ? 'platform:read' : 'finance:approve';
   if (path.startsWith('/api/platform') || path.startsWith('/api/masters/versions')) return read ? 'platform:read' : 'platform:write';
-  if (path.startsWith('/api/audit')) return 'audit:read';
+  if (path.startsWith('/api/audit')) return read ? 'audit:read' : 'platform:write';
   if (path.startsWith('/api/approvals')) return read ? 'platform:read' : 'finance:approve';
   if (path.startsWith('/api/dashboard')) return 'report:read';
   if (path.startsWith('/api/masters') && !read) return 'master:write';
@@ -144,13 +143,14 @@ app.get('/api/dictionaries/:type', asyncRoute(async (request, response) => {
 app.get('/api/masters/:name', asyncRoute(async (request, response) => {
   const scope = resolveDataScope(request.user, request.query.companyId ? idParam(request.query.companyId) : null);
   const list = await listMasters(request.params.name, { companyId: scope.companyId });
-  response.json({ code: 'OK', data: maskSensitiveFields(request.user, request.params.name, list) });
+  response.json({ code: 'OK', data: await maskSensitiveFields(request.user, request.params.name, list) });
 }));
 
 app.post('/api/masters/:name', asyncRoute(async (request, response) => {
   const schemaKey = { items: 'item', customers: 'customer', suppliers: 'supplier', warehouses: 'warehouse', boms: 'bom' }[request.params.name];
   if (!schemaKey) fail(404, 'RESOURCE_NOT_FOUND', '主数据类型不存在');
   const input = parse(masterSchemas[schemaKey], request.body);
+  await assertFieldWritePermissions(request.user, request.params.name, input);
   const scope = resolveDataScope(request.user, input.companyId ?? null);
   if (scope.companyId) input.companyId = scope.companyId;
   const id = await createMaster(request.params.name, input);
@@ -177,17 +177,29 @@ app.get('/api/orders/:type', asyncRoute(async (request, response) => {
   if (!config) fail(404, 'RESOURCE_NOT_FOUND', '订单类型不存在');
   // Company data scope: users bound to a single company only see orders of their own company.
   const scopedCompanyId = ['COMPANY', 'ORG'].includes(request.user?.dataScope) && request.user.companyId ? Number(request.user.companyId) : null;
+  // Org data scope: ORG users only see orders belonging to their org unit and its descendants.
+  const orgScope = request.user?.dataScope === 'ORG' ? await resolveOrgScope(request.user) : null;
+  const orgUnitIds = orgScope ? (orgScope.orgUnitIds ?? []) : null;
   const parameters = [];
+  const conditions = [];
+  if (scopedCompanyId) { conditions.push('o.company_id=?'); parameters.push(scopedCompanyId); }
+  if (orgUnitIds) {
+    if (orgUnitIds.length) {
+      conditions.push(`o.org_unit_id IN (${orgUnitIds.map(() => '?').join(',')})`);
+      parameters.push(...orgUnitIds);
+    } else {
+      conditions.push('1=0');
+    }
+  }
+  const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   let query;
   if (config.line) {
     query = `SELECT o.*, p.name AS ${config.name}, w.name AS warehouse_name, COUNT(l.id) AS line_count,
       SUM(l.ordered_quantity) AS order_quantity, SUM(l.${config.qty}) AS completed_quantity${request.params.type === 'sales' ? ', MIN(COALESCE(l.confirmed_date, l.requested_date, o.order_date)) AS delivery_date' : ''}
       FROM ${config.table} o JOIN ${config.party} p ON p.id=o.${config.partyField} JOIN warehouses w ON w.id=o.warehouse_id
-      LEFT JOIN ${config.line} l ON l.order_id=o.id ${scopedCompanyId ? 'WHERE o.company_id=?' : ''} GROUP BY o.id ORDER BY o.id DESC LIMIT 200`;
-    if (scopedCompanyId) parameters.push(scopedCompanyId);
+      LEFT JOIN ${config.line} l ON l.order_id=o.id ${whereClause} GROUP BY o.id ORDER BY o.id DESC LIMIT 200`;
   } else {
-    query = `SELECT o.*, i.name AS ${config.name}, w.name AS warehouse_name FROM ${config.table} o JOIN items i ON i.id=o.output_item_id JOIN warehouses w ON w.id=o.warehouse_id ${scopedCompanyId ? 'WHERE o.company_id=?' : ''} ORDER BY o.id DESC LIMIT 200`;
-    if (scopedCompanyId) parameters.push(scopedCompanyId);
+    query = `SELECT o.*, i.name AS ${config.name}, w.name AS warehouse_name FROM ${config.table} o JOIN items i ON i.id=o.output_item_id JOIN warehouses w ON w.id=o.warehouse_id ${whereClause} ORDER BY o.id DESC LIMIT 200`;
   }
   response.json({ code: 'OK', data: (await db.query(query, parameters)).rows });
 }));
@@ -309,6 +321,7 @@ app.post('/api/mrp/runs', asyncRoute(async (request, response) => {
     horizonDays, warehouseId: input.warehouseId ?? null, startDate: input.startDate ?? null,
     timeFenceDays: input.timeFenceDays ?? 0, forecastConsumptionDays: input.forecastConsumptionDays ?? 7, simulate: input.simulate ?? false,
     forecastConsumptionStrategy: input.forecastConsumptionStrategy ?? 'NEAREST', forecastVersion: input.forecastVersion ?? null, finiteCapacity: input.finiteCapacity ?? false,
+    capacityPriorityWeight: input.capacityPriorityWeight ?? 0, itemPriorities: input.itemPriorities ?? null, scopeOrgUnitIds: input.scopeOrgUnitIds ?? null,
   });
   response.status(201).json({ code: 'CREATED', data });
 }));
@@ -536,7 +549,18 @@ app.get('/api/finance/reports/cash-flow-indirect', asyncRoute(async (request, re
 app.get('/api/finance/reports/equity', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getEquityStatement({
   periodCode: String(request.query.period ?? request.query.periodCode ?? utcDate().slice(0, 7)), ledgerId: request.query.ledgerId ? idParam(request.query.ledgerId) : null, companyId: scopedCompanyId(request),
 }) })));
-app.get('/api/finance/tax/return', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getTaxReturn({ periodCode: String(request.query.period ?? request.query.periodCode ?? utcDate().slice(0, 7)) }) })));
+app.get('/api/finance/tax/return', asyncRoute(async (request, response) => {
+  let taxAdjustments = {};
+  if (request.query.taxAdjustments) {
+    try {
+      const parsed = JSON.parse(String(request.query.taxAdjustments));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) taxAdjustments = parsed;
+    } catch {
+      fail(400, 'INVALID_TAX_ADJUSTMENT', '纳税调整参数格式无效');
+    }
+  }
+  response.json({ code: 'OK', data: await getTaxReturn({ periodCode: String(request.query.period ?? request.query.periodCode ?? utcDate().slice(0, 7)), taxAdjustments }) });
+}));
 app.get('/api/finance/fx-revaluations', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listFxRevaluations({ periodCode: request.query.period ? String(request.query.period) : undefined }) })));
 app.post('/api/finance/fx-revaluations', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await runFxRevaluation(parse(orderSchemas.fxRevaluation, request.body ?? {}) ?? {}, request.user) })));
 app.get('/api/finance/ledger-rules', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listLedgerRules() })));
@@ -575,6 +599,7 @@ app.post('/api/production/subcontract-orders/:id/close', asyncRoute(async (reque
 app.post('/api/production/subcontract-orders/:id/settle', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await settleSubcontractOrder(idParam(request.params.id)) })));
 app.get('/api/quality/supplier-performance', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getSupplierPerformance({
   from: request.query.from ? String(request.query.from) : null, to: request.query.to ? String(request.query.to) : null,
+  autoSuspend: request.query.autoSuspend === 'true' || request.query.autoSuspend === '1',
 }) })));
 app.post('/api/finance/fixed-assets/:id/revalue', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await revalueFixedAsset(idParam(request.params.id), parse(orderSchemas.assetRevaluation, request.body)) })));
 app.post('/api/finance/fixed-assets/:id/impair', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await impairFixedAsset(idParam(request.params.id), parse(orderSchemas.assetImpairment, request.body)) })));
@@ -583,14 +608,18 @@ app.post('/api/finance/translation-reserve', asyncRoute(async (request, response
 app.get('/api/finance/reports/consolidation', asyncRoute(async (request, response) => {
   const scoped = scopedCompanyId(request);
   const companyIds = request.query.companyIds ? String(request.query.companyIds).split(',').map((value) => idParam(value.trim())) : (scoped ? [scoped] : null);
+  const ledgerIds = request.query.ledgerIds ? String(request.query.ledgerIds).split(',').map((value) => idParam(value.trim())) : null;
   const cents = (value) => (value === undefined || value === null || value === '' ? 0 : Math.round(Number(value) * 100));
   const eliminations = {
     intercompanyReceivablesCents: cents(request.query.eliminateReceivables),
     intercompanyPayablesCents: cents(request.query.eliminatePayables),
     intercompanyRevenueCents: cents(request.query.eliminateRevenue),
     intercompanyExpenseCents: cents(request.query.eliminateExpense),
+    unrealizedProfitCents: cents(request.query.eliminateUnrealizedProfit),
+    equityInvestmentCents: cents(request.query.eliminateEquityInvestment),
+    minorityInterestCents: request.query.minorityInterest === undefined || request.query.minorityInterest === '' ? null : cents(request.query.minorityInterest),
   };
-  response.json({ code: 'OK', data: await getConsolidationReport({ periodCode: String(request.query.period ?? request.query.periodCode ?? utcDate().slice(0, 7)), companyIds, eliminations }) });
+  response.json({ code: 'OK', data: await getConsolidationReport({ periodCode: String(request.query.period ?? request.query.periodCode ?? utcDate().slice(0, 7)), companyIds, ledgerIds, eliminations }) });
 }));
 app.get('/api/platform/approval-delegations', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listApprovalDelegations({
   delegateUsername: request.query.delegate ? String(request.query.delegate) : undefined, delegatorUsername: request.query.delegator ? String(request.query.delegator) : undefined,
@@ -604,6 +633,67 @@ app.get('/api/mrp/forecast-accuracy', asyncRoute(async (request, response) => re
   from: request.query.from ? String(request.query.from) : null, to: request.query.to ? String(request.query.to) : null,
 }) })));
 app.post('/api/mrp/what-if', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await runWhatIfScenarios(parse(orderSchemas.whatIf, request.body)) })));
+
+// ---- v0.8.1: boundary closure (warehouse consolidation/load plans, setup matrix, subcontract tiers, finance, platform, purchasing) ----
+app.post('/api/warehouse/packages/consolidate', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await consolidatePackages(parse(orderSchemas.consolidatePackages, request.body)) })));
+app.get('/api/warehouse/shipments/:id/tracking', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listShipmentTracking(idParam(request.params.id)) })));
+app.post('/api/warehouse/shipments/:id/tracking', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await addShipmentTrackingEvent(idParam(request.params.id), parse(orderSchemas.trackingEvent, request.body), request.user) })));
+app.get('/api/warehouse/load-plans', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listLoadPlans({ status: request.query.status ? String(request.query.status) : undefined }) })));
+app.post('/api/warehouse/load-plans', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createLoadPlan(parse(orderSchemas.loadPlan, request.body ?? {}) ?? {}) })));
+app.post('/api/warehouse/load-plans/:id/shipments', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await addShipmentsToLoadPlan(idParam(request.params.id), parse(orderSchemas.loadPlanShipments, request.body).shipmentIds) })));
+app.post('/api/warehouse/load-plans/:id/dispatch', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await dispatchLoadPlan(idParam(request.params.id)) })));
+app.post('/api/warehouse/load-plans/:id/settle', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await settleLoadPlanFreight(idParam(request.params.id), parse(orderSchemas.loadPlanSettle, request.body)) })));
+app.get('/api/production/setup-matrices', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listSetupMatrices({ workCenterId: request.query.workCenterId ? idParam(request.query.workCenterId) : undefined }) })));
+app.post('/api/production/setup-matrices', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createSetupMatrix(parse(orderSchemas.setupMatrix, request.body)) })));
+app.get('/api/production/subcontract-price-tiers', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listSubcontractPriceTiers({
+  supplierId: request.query.supplierId ? idParam(request.query.supplierId) : undefined, itemId: request.query.itemId ? idParam(request.query.itemId) : undefined,
+}) })));
+app.post('/api/production/subcontract-price-tiers', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createSubcontractPriceTier(parse(orderSchemas.subcontractPriceTier, request.body)) })));
+app.get('/api/finance/fx-exposure', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getFxExposure({ periodCode: String(request.query.period ?? request.query.periodCode ?? utcDate().slice(0, 7)) }) })));
+app.post('/api/finance/translation-statements', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await translateStatements(parse(orderSchemas.translateStatements, request.body ?? {}) ?? {}) })));
+app.post('/api/finance/fixed-assets/:id/reverse-impairment', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await reverseFixedAssetImpairment(idParam(request.params.id), parse(orderSchemas.assetImpairmentReversal, request.body ?? {}) ?? {}) })));
+app.get('/api/platform/field-permission-policies', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listFieldPermissionPolicies({ entityType: request.query.entityType ? String(request.query.entityType) : undefined }) })));
+app.post('/api/platform/field-permission-policies', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createFieldPermissionPolicy(parse(orderSchemas.fieldPermissionPolicy, request.body)) })));
+app.get('/api/platform/org-summary', asyncRoute(async (request, response) => {
+  const summary = await getOrgHierarchySummary({ companyId: scopedCompanyId(request) });
+  if (request.user?.dataScope === 'ORG') {
+    const scope = await resolveOrgScope(request.user);
+    const allowed = new Set(scope.orgUnitIds ?? []);
+    const orgUnits = summary.orgUnits.filter((unit) => allowed.has(unit.orgUnitId));
+    const ids = new Set(orgUnits.map((unit) => unit.orgUnitId));
+    const totals = orgUnits.filter((unit) => unit.parentId === null || !ids.has(unit.parentId)).reduce((sum, unit) => ({
+      purchaseOrderCount: sum.purchaseOrderCount + unit.rollup.purchaseOrderCount,
+      purchaseAmountCents: sum.purchaseAmountCents + unit.rollup.purchaseAmountCents,
+      salesOrderCount: sum.salesOrderCount + unit.rollup.salesOrderCount,
+      salesAmountCents: sum.salesAmountCents + unit.rollup.salesAmountCents,
+      productionOrderCount: sum.productionOrderCount + unit.rollup.productionOrderCount,
+      productionQuantity: sum.productionQuantity + unit.rollup.productionQuantity,
+    }), { purchaseOrderCount: 0, purchaseAmountCents: 0, salesOrderCount: 0, salesAmountCents: 0, productionOrderCount: 0, productionQuantity: 0 });
+    response.json({ code: 'OK', data: { ...summary, orgUnits, totals } });
+    return;
+  }
+  response.json({ code: 'OK', data: summary });
+}));
+app.get('/api/audit/verify', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await verifyAuditChain({
+  fromId: request.query.fromId ? idParam(request.query.fromId) : null, toId: request.query.toId ? idParam(request.query.toId) : null,
+}) })));
+app.get('/api/audit/archives', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listAuditArchives() })));
+app.post('/api/audit/archives', asyncRoute(async (request, response) => {
+  const input = parse(orderSchemas.auditArchive, request.body ?? {});
+  response.status(201).json({ code: 'CREATED', data: await archiveAuditLogs({ beforeId: input.beforeId, createdBy: input.createdBy ?? request.user?.username ?? null }) });
+}));
+app.post('/api/quality/purchase-invoice-reversals/:id/void', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await voidPurchaseInvoiceReversal(idParam(request.params.id), {
+  reason: typeof request.body?.reason === 'string' ? request.body.reason.slice(0, 200) : null,
+  voidDate: request.body?.voidDate ? String(request.body.voidDate) : undefined,
+}) })));
+app.get('/api/quality/supplier-claims', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listSupplierClaims({
+  supplierId: request.query.supplierId ? idParam(request.query.supplierId) : undefined, status: request.query.status ? String(request.query.status) : undefined,
+}) })));
+app.post('/api/quality/supplier-claims', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createSupplierClaim(parse(orderSchemas.supplierClaim, request.body), request.user) })));
+app.post('/api/quality/supplier-claims/:id/decision', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await decideSupplierClaim(idParam(request.params.id), parse(orderSchemas.supplierClaimDecision, request.body ?? {}) ?? {}, request.user) })));
+app.post('/api/quality/supplier-performance/evaluate', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getSupplierPerformance({
+  from: request.body?.from ? String(request.body.from) : null, to: request.body?.to ? String(request.body.to) : null, autoSuspend: request.body?.autoSuspend ?? true,
+}) })));
 
 const frontendDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../frontend/dist');
 if (existsSync(join(frontendDist, 'index.html'))) {

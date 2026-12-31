@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { db, lockClause } from './db.js';
 import { fail } from './errors.js';
 import { assertIsoDate } from './bounds.js';
@@ -113,14 +114,121 @@ export async function deactivateUser(userId) {
 
 // ---- Audit log ----------------------------------------------------------------------------------------------
 
+const AUDIT_GENESIS_HASH = '0'.repeat(64);
+
+function computeAuditHash(prevHash, entry) {
+  const payload = [
+    prevHash ?? '',
+    entry.request_id ?? entry.requestId ?? '',
+    entry.actor ?? '',
+    entry.actor_role ?? entry.actorRole ?? '',
+    entry.method ?? '',
+    entry.path ?? '',
+    entry.action ?? '',
+    entry.entity_type ?? entry.entityType ?? '',
+    entry.entity_id ?? entry.entityId ?? '',
+    entry.status_code ?? entry.statusCode ?? '',
+    entry.detail_json ?? (entry.detail !== undefined && entry.detail !== null ? entry.detail : ''),
+    entry.created_at ?? entry.createdAt ?? '',
+  ].map((value) => String(value ?? '')).join('|');
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+/**
+ * Append an audit log entry with a SHA-256 hash chain (V010): prev_hash points at the previous entry's
+ * entry_hash and entry_hash covers the entry's canonical fields, making tampering detectable.
+ */
 export async function writeAuditLog(entry) {
   const now = utcNow();
-  await db.query(
-    `INSERT INTO audit_logs (request_id, actor, actor_role, method, path, action, entity_type, entity_id, status_code, detail_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [entry.requestId ?? null, entry.actor ?? 'anonymous', entry.actorRole ?? null, entry.method, entry.path, entry.action ?? null,
-      entry.entityType ?? null, entry.entityId ?? null, entry.statusCode ?? null, entry.detail ? JSON.stringify(entry.detail).slice(0, 4000) : null, now],
-  );
+  const detailJson = entry.detail ? JSON.stringify(entry.detail).slice(0, 4000) : null;
+  const record = {
+    requestId: entry.requestId ?? null, actor: entry.actor ?? 'anonymous', actorRole: entry.actorRole ?? null, method: entry.method,
+    path: entry.path, action: entry.action ?? null, entityType: entry.entityType ?? null, entityId: entry.entityId ?? null,
+    statusCode: entry.statusCode ?? null, detail: entry.detail ?? null, detail_json: detailJson, created_at: now,
+  };
+  await db.transaction(async (tx) => {
+    const previous = await rows(tx, 'SELECT entry_hash FROM audit_logs WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1');
+    const prevHash = previous.length ? previous[0].entry_hash : AUDIT_GENESIS_HASH;
+    record.prev_hash = prevHash;
+    record.entry_hash = computeAuditHash(prevHash, record);
+    await tx.query(
+      `INSERT INTO audit_logs (request_id, actor, actor_role, method, path, action, entity_type, entity_id, status_code, detail_json, created_at, prev_hash, entry_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [record.requestId, record.actor, record.actorRole, record.method, record.path, record.action,
+        record.entityType, record.entityId, record.statusCode, detailJson, now, record.prev_hash, record.entry_hash],
+    );
+  });
+}
+
+/**
+ * Verify the audit hash chain over an optional id range. Legacy rows without entry_hash (pre-V010) are
+ * skipped and reset the expected predecessor so historical data does not produce false positives.
+ */
+async function verifyAuditChainOn(executor, { fromId = null, toId = null } = {}) {
+  const conditions = [];
+  const parameters = [];
+  if (fromId) { conditions.push('id>=?'); parameters.push(Number(fromId)); }
+  if (toId) { conditions.push('id<=?'); parameters.push(Number(toId)); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const logs = await rows(executor, `SELECT * FROM audit_logs ${where} ORDER BY id`, parameters);
+  let expectedPrev = null;
+  let checkedCount = 0;
+  let firstId = null;
+  let lastId = null;
+  for (const log of logs) {
+    if (!log.entry_hash) { expectedPrev = null; continue; }
+    if (expectedPrev !== null && log.prev_hash !== expectedPrev) {
+      return { valid: false, checkedCount, brokenAt: Number(log.id), reason: 'PREV_HASH_MISMATCH', firstId, lastId: lastId ?? Number(log.id) };
+    }
+    const recomputed = computeAuditHash(log.prev_hash, log);
+    if (recomputed !== log.entry_hash) {
+      return { valid: false, checkedCount, brokenAt: Number(log.id), reason: 'ENTRY_HASH_MISMATCH', firstId, lastId: lastId ?? Number(log.id) };
+    }
+    expectedPrev = log.entry_hash;
+    checkedCount += 1;
+    if (firstId === null) firstId = Number(log.id);
+    lastId = Number(log.id);
+  }
+  return { valid: true, checkedCount, brokenAt: null, reason: null, firstId, lastId };
+}
+
+export async function verifyAuditChain(options = {}) {
+  return verifyAuditChainOn(db, options);
+}
+
+/**
+ * Archive audit log entries up to (excluding) beforeId into a sealed archive record holding the range's
+ * first/last chain hashes for later tamper verification. Source entries are retained.
+ */
+export async function archiveAuditLogs({ beforeId, createdBy = null } = {}) {
+  const cutoff = Number(beforeId);
+  if (!(cutoff > 0)) fail(400, 'INVALID_ARCHIVE_BOUNDARY', '归档截止日志 ID 必须大于零');
+  return db.transaction(async (tx) => {
+    const lastArchive = await rows(tx, 'SELECT COALESCE(MAX(to_id), 0) AS max_to FROM audit_archives');
+    const afterId = Number(lastArchive[0]?.max_to ?? 0);
+    const logs = await rows(tx, `SELECT * FROM audit_logs WHERE id>? AND id<? ORDER BY id${lockClause()}`, [afterId, cutoff]);
+    if (!logs.length) fail(409, 'NO_AUDIT_LOGS_TO_ARCHIVE', '指定范围内没有可归档的审计日志');
+    const hashed = logs.filter((log) => log.entry_hash);
+    const verification = await verifyAuditChainOn(tx, { fromId: Number(logs[0].id), toId: Number(logs[logs.length - 1].id) });
+    if (!verification.valid) fail(409, 'AUDIT_CHAIN_BROKEN', `审计日志哈希链在 ${verification.brokenAt} 处校验失败，不能归档`);
+    const firstHash = hashed.length ? hashed[0].prev_hash : null;
+    const lastHash = hashed.length ? hashed[hashed.length - 1].entry_hash : null;
+    const archiveNo = documentNo('AA');
+    const now = utcNow();
+    const result = await tx.query(
+      'INSERT INTO audit_archives (archive_no, from_id, to_id, entry_count, first_hash, last_hash, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [archiveNo, Number(logs[0].id), Number(logs[logs.length - 1].id), logs.length, firstHash, lastHash, createdBy ?? SYSTEM_USER.username, now],
+    );
+    return {
+      archiveId: Number(result.insertId), archiveNo, fromId: Number(logs[0].id), toId: Number(logs[logs.length - 1].id),
+      entryCount: logs.length, firstHash, lastHash, createdBy: createdBy ?? SYSTEM_USER.username, createdAt: now,
+      chainValid: true, verifiedCount: verification.checkedCount,
+    };
+  });
+}
+
+export async function listAuditArchives() {
+  return (await db.query('SELECT * FROM audit_archives ORDER BY id DESC LIMIT 200')).rows;
 }
 
 export async function listAuditLogs({ actor, method, pathPrefix, entityType, limit = 100 } = {}) {
@@ -137,10 +245,203 @@ export async function listAuditLogs({ actor, method, pathPrefix, entityType, lim
 
 // ---- Generic approval workflow with maker-checker -----------------------------------------------------------
 
+function tokenizeApprovalExpr(expression) {
+  const tokens = [];
+  const text = String(expression);
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (/\s/.test(ch)) { index += 1; continue; }
+    if (ch === '"' || ch === "'") {
+      let cursor = index + 1;
+      let value = '';
+      while (cursor < text.length && text[cursor] !== ch) { value += text[cursor]; cursor += 1; }
+      if (cursor >= text.length) throw new Error('字符串未闭合');
+      tokens.push({ type: 'literal', value });
+      index = cursor + 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let cursor = index;
+      while (cursor < text.length && /[0-9.]/.test(text[cursor])) cursor += 1;
+      const value = Number(text.slice(index, cursor));
+      if (!Number.isFinite(value)) throw new Error('数字无效');
+      tokens.push({ type: 'literal', value });
+      index = cursor;
+      continue;
+    }
+    const two = text.slice(index, index + 2);
+    if (['==', '!=', '>=', '<=', '&&', '||'].includes(two)) { tokens.push({ type: 'op', value: two }); index += 2; continue; }
+    if ('()!<>+-*/,.:'.includes(ch)) { tokens.push({ type: 'op', value: ch }); index += 1; continue; }
+    if (/[A-Za-z_]/.test(ch)) {
+      let cursor = index;
+      while (cursor < text.length && /[A-Za-z0-9_.]/.test(text[cursor])) cursor += 1;
+      tokens.push({ type: 'ident', value: text.slice(index, cursor) });
+      index = cursor;
+      continue;
+    }
+    throw new Error(`非法字符 ${ch}`);
+  }
+  return tokens;
+}
+
+/** Safe recursive-descent parser for approval policy formulas — no eval / Function is used. */
+function parseApprovalExpr(expression) {
+  const tokens = tokenizeApprovalExpr(expression);
+  if (!tokens.length) throw new Error('表达式为空');
+  let position = 0;
+  const peek = () => tokens[position];
+  const next = () => tokens[position + 1];
+  const consume = () => tokens[position++];
+  const isOp = (value) => peek()?.type === 'op' && peek().value === value;
+  const isWord = (value) => peek()?.type === 'ident' && peek().value.toLowerCase() === value;
+  function parseOr() {
+    let node = parseAnd();
+    while (isOp('||') || isWord('or')) { consume(); node = { type: 'binary', op: '||', left: node, right: parseAnd() }; }
+    return node;
+  }
+  function parseAnd() {
+    let node = parseComparison();
+    while (isOp('&&') || isWord('and')) { consume(); node = { type: 'binary', op: '&&', left: node, right: parseComparison() }; }
+    return node;
+  }
+  function parseComparison() {
+    let node = parseAdditive();
+    while (peek()?.type === 'op' && ['==', '!=', '>', '>=', '<', '<='].includes(peek().value)) {
+      const op = consume().value;
+      node = { type: 'binary', op, left: node, right: parseAdditive() };
+    }
+    return node;
+  }
+  function parseAdditive() {
+    let node = parseMultiplicative();
+    while (isOp('+') || isOp('-')) { const op = consume().value; node = { type: 'binary', op, left: node, right: parseMultiplicative() }; }
+    return node;
+  }
+  function parseMultiplicative() {
+    let node = parseUnary();
+    while (isOp('*') || isOp('/')) { const op = consume().value; node = { type: 'binary', op, left: node, right: parseUnary() }; }
+    return node;
+  }
+  function parseUnary() {
+    if (isOp('!')) { consume(); return { type: 'unary', op: '!', operand: parseUnary() }; }
+    if (isWord('not') && !(next()?.type === 'op' && next().value === '(')) { consume(); return { type: 'unary', op: '!', operand: parseUnary() }; }
+    return parsePrimary();
+  }
+  function parsePrimary() {
+    const token = peek();
+    if (!token) throw new Error('表达式不完整');
+    if (token.type === 'literal') { consume(); return { type: 'literal', value: token.value }; }
+    if (isOp('(')) {
+      consume();
+      const node = parseOr();
+      if (!isOp(')')) throw new Error('缺少右括号');
+      consume();
+      return node;
+    }
+    if (token.type === 'ident') {
+      consume();
+      if (isOp('(')) {
+        consume();
+        const args = [];
+        if (!isOp(')')) {
+          args.push(parseOr());
+          while (isOp(',')) { consume(); args.push(parseOr()); }
+        }
+        if (!isOp(')')) throw new Error('函数调用缺少右括号');
+        consume();
+        const functionName = token.value.toLowerCase();
+        if (!['and', 'or', 'not', 'contains', 'in', 'len'].includes(functionName)) {
+          throw new Error(`不支持的函数 ${token.value}`);
+        }
+        return { type: 'call', name: functionName, args };
+      }
+      return { type: 'identifier', name: token.value };
+    }
+    throw new Error('无法解析表达式');
+  }
+  const ast = parseOr();
+  if (position < tokens.length) throw new Error('表达式存在多余内容');
+  return ast;
+}
+
+function resolveContextValue(context, name) {
+  if (name === 'true') return true;
+  if (name === 'false') return false;
+  if (name === 'null') return null;
+  let current = context;
+  for (const part of name.split('.')) {
+    if (current === null || current === undefined) return undefined;
+    current = current[part];
+  }
+  return current;
+}
+
+function looseEqual(left, right) {
+  if (left === null || left === undefined) return right === null || right === undefined;
+  if (typeof left === 'number' || typeof right === 'number') {
+    if (Number.isFinite(Number(left)) && Number.isFinite(Number(right))) return Number(left) === Number(right);
+  }
+  return String(left) === String(right);
+}
+
+function evaluateApprovalAst(node, context) {
+  switch (node.type) {
+    case 'literal': return node.value;
+    case 'identifier': return resolveContextValue(context, node.name);
+    case 'unary': {
+      const value = evaluateApprovalAst(node.operand, context);
+      return node.op === '!' ? !value : -Number(value);
+    }
+    case 'binary': {
+      if (node.op === '&&') return Boolean(evaluateApprovalAst(node.left, context)) && Boolean(evaluateApprovalAst(node.right, context));
+      if (node.op === '||') return Boolean(evaluateApprovalAst(node.left, context)) || Boolean(evaluateApprovalAst(node.right, context));
+      const left = evaluateApprovalAst(node.left, context);
+      const right = evaluateApprovalAst(node.right, context);
+      switch (node.op) {
+        case '==': return looseEqual(left, right);
+        case '!=': return !looseEqual(left, right);
+        case '>': return Number(left) > Number(right);
+        case '>=': return Number(left) >= Number(right);
+        case '<': return Number(left) < Number(right);
+        case '<=': return Number(left) <= Number(right);
+        case '+': return Number(left) + Number(right);
+        case '-': return Number(left) - Number(right);
+        case '*': return Number(left) * Number(right);
+        case '/': return Number(left) / Number(right);
+        default: return false;
+      }
+    }
+    case 'call': {
+      const args = node.args.map((arg) => evaluateApprovalAst(arg, context));
+      switch (node.name) {
+        case 'and': return args.every(Boolean);
+        case 'or': return args.some(Boolean);
+        case 'not': return !args[0];
+        case 'contains': return String(args[0] ?? '').includes(String(args[1] ?? ''));
+        case 'in': return args.slice(1).map((value) => String(value)).includes(String(args[0] ?? ''));
+        case 'len': return String(args[0] ?? '').length;
+        default: throw new Error(`不支持的函数 ${node.name}`);
+      }
+    }
+    default: return false;
+  }
+}
+
 function evaluateCondition(condition, context) {
   if (condition === null || condition === undefined) return true;
+  if (typeof condition === 'string') {
+    try { return Boolean(evaluateApprovalAst(parseApprovalExpr(condition), context)); } catch { return false; }
+  }
   if (typeof condition !== 'object' || Array.isArray(condition)) return true;
+  // Formula-based condition (V010): { expr: 'amountCents > 100000 && creditStatus == "HOLD"' }.
+  if (typeof condition.expr === 'string' && condition.expr.trim()) {
+    try {
+      if (!evaluateApprovalAst(parseApprovalExpr(condition.expr), context)) return false;
+    } catch { return false; }
+  }
   for (const [field, expected] of Object.entries(condition)) {
+    if (field === 'expr') continue;
     if (field === 'all' && Array.isArray(expected)) {
       if (!expected.every((entry) => evaluateCondition(entry, context))) return false;
       continue;
@@ -337,9 +638,15 @@ export async function decideApprovalRequest(id, input, actor = null) {
     }
     if (request.reference_type === 'PURCHASE_ORDER') {
       await tx.query('UPDATE purchase_orders SET approval_status=?, updated_at=? WHERE id=?', [decision, now, request.reference_id]);
+      if (decision === 'REJECTED') await tx.query("UPDATE purchase_orders SET status='CANCELLED', updated_at=? WHERE id=? AND status='OPEN'", [now, request.reference_id]);
     }
     if (request.reference_type === 'SALES_ORDER') {
       await tx.query('UPDATE sales_orders SET approval_status=?, updated_at=? WHERE id=?', [decision, now, request.reference_id]);
+      if (decision === 'REJECTED') await tx.query("UPDATE sales_orders SET status='CANCELLED', updated_at=? WHERE id=? AND status='OPEN'", [now, request.reference_id]);
+    }
+    if (request.reference_type === 'PRODUCTION_ORDER') {
+      await tx.query('UPDATE production_orders SET approval_status=?, updated_at=? WHERE id=?', [decision, now, request.reference_id]);
+      if (decision === 'REJECTED') await tx.query("UPDATE production_orders SET status='CANCELLED', updated_at=? WHERE id=? AND status='OPEN'", [now, request.reference_id]);
     }
     return {
       id: Number(request.id), requestType: request.request_type, referenceType: request.reference_type, referenceId: Number(request.reference_id),
@@ -372,6 +679,10 @@ export async function createApprovalPolicy(input) {
         try { parsed = JSON.parse(rawCondition); } catch { fail(400, 'INVALID_APPROVAL_CONDITION', '审批条件必须是合法的 JSON 对象'); }
       }
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) fail(400, 'INVALID_APPROVAL_CONDITION', '审批条件必须是 JSON 对象');
+      if (parsed.expr !== undefined) {
+        if (typeof parsed.expr !== 'string' || !parsed.expr.trim()) fail(400, 'INVALID_APPROVAL_CONDITION', '审批条件公式必须是非空字符串');
+        try { parseApprovalExpr(parsed.expr); } catch (error) { fail(400, 'INVALID_APPROVAL_CONDITION', `审批条件公式无效：${error.message}`); }
+      }
       conditionJson = JSON.stringify(parsed);
     }
     const escalateAfterHours = input.escalateAfterHours === undefined || input.escalateAfterHours === null ? null : Math.round(Number(input.escalateAfterHours));
@@ -484,29 +795,81 @@ export async function escalateOverdueApprovals(input = {}) {
   });
 }
 
-// Field-level permissions: sensitive fields are masked unless the caller holds the matching field:<entity>.<field>
-// permission (or a wildcard such as field:* / *). System users and admin tokens bypass masking.
-const FIELD_PERMISSIONS = {
-  customers: { credit_limit_cents: 'field:customers.creditLimit' },
-  suppliers: { tax_code_id: 'field:suppliers.taxCode' },
-};
+// Field-level permissions (V010): policies are stored in field_permission_policies and drive both read
+// masking and write restrictions. Sensitive fields are masked unless the caller holds the matching
+// field:<entity>.<field> permission (or a wildcard such as field:* / *). System users bypass masking.
+export async function createFieldPermissionPolicy(input) {
+  return db.transaction(async (tx) => {
+    const entityType = String(input.entityType ?? '').trim().toLowerCase();
+    const fieldName = String(input.fieldName ?? '').trim();
+    const inputField = String(input.inputField ?? fieldName).trim();
+    if (!entityType || !fieldName) fail(400, 'INVALID_FIELD_POLICY', '实体类型与字段名不能为空');
+    const readPermission = String(input.readPermission ?? `field:${entityType}.${fieldName}`).trim();
+    const writePermission = String(input.writePermission ?? readPermission).trim();
+    if (!readPermission || !writePermission) fail(400, 'INVALID_FIELD_POLICY', '读写权限点不能为空');
+    const activeFlag = input.activeFlag === false ? 0 : 1;
+    const now = utcNow();
+    const existing = await rows(tx, 'SELECT id FROM field_permission_policies WHERE entity_type=? AND field_name=?', [entityType, fieldName]);
+    if (existing.length) {
+      await tx.query('UPDATE field_permission_policies SET input_field=?, read_permission=?, write_permission=?, active_flag=?, updated_at=? WHERE id=?',
+        [inputField, readPermission, writePermission, activeFlag, now, existing[0].id]);
+      return { id: Number(existing[0].id), entityType, fieldName, inputField, readPermission, writePermission, activeFlag, updated: true };
+    }
+    const inserted = await tx.query('INSERT INTO field_permission_policies (entity_type, field_name, input_field, read_permission, write_permission, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [entityType, fieldName, inputField, readPermission, writePermission, activeFlag, now, now]);
+    return { id: Number(inserted.insertId), entityType, fieldName, inputField, readPermission, writePermission, activeFlag, updated: false };
+  });
+}
 
-export function maskSensitiveFields(user, entity, records) {
-  const rules = FIELD_PERMISSIONS[entity];
-  if (!rules || !Array.isArray(records)) return records;
+export async function listFieldPermissionPolicies({ entityType } = {}) {
+  const where = entityType ? 'WHERE entity_type=?' : '';
+  const list = (await db.query(`SELECT * FROM field_permission_policies ${where} ORDER BY entity_type, field_name`, entityType ? [String(entityType).toLowerCase()] : [])).rows;
+  return list.map((policy) => ({
+    id: Number(policy.id), entityType: policy.entity_type, fieldName: policy.field_name, inputField: policy.input_field,
+    readPermission: policy.read_permission, writePermission: policy.write_permission, activeFlag: Number(policy.active_flag),
+  }));
+}
+
+export async function maskSensitiveFields(user, entity, records) {
+  if (!Array.isArray(records)) return records;
+  const policies = await rows(db, 'SELECT field_name, read_permission FROM field_permission_policies WHERE entity_type=? AND active_flag=1 ORDER BY field_name', [String(entity).toLowerCase()]);
+  if (!policies.length) return records;
+  const permissions = user?.permissions ?? [];
+  const bypass = Boolean(user?.system) || hasPermission(permissions, 'field:*');
   return records.map((record) => {
     const copy = { ...record };
     const masked = [];
-    for (const [field, permission] of Object.entries(rules)) {
-      if (field in copy && copy[field] !== null && copy[field] !== undefined
-        && !(user?.system || hasPermission(user?.permissions ?? [], permission) || hasPermission(user?.permissions ?? [], 'field:*'))) {
-        copy[field] = null;
-        masked.push(field);
-      }
+    for (const policy of policies) {
+      const field = policy.field_name;
+      if (!(field in copy) || copy[field] === null || copy[field] === undefined) continue;
+      if (bypass || hasPermission(permissions, policy.read_permission)) continue;
+      copy[field] = null;
+      masked.push(field);
     }
     if (masked.length) copy.maskedFields = masked;
     return copy;
   });
+}
+
+/**
+ * Enforce write restrictions for policy-governed fields: when the input carries a governed input field
+ * (or raw column name) with a non-empty value and the caller lacks write_permission, reject with 403.
+ */
+export async function assertFieldWritePermissions(user, entity, input) {
+  if (!input || typeof input !== 'object') return;
+  const policies = await rows(db, 'SELECT field_name, input_field, write_permission FROM field_permission_policies WHERE entity_type=? AND active_flag=1', [String(entity).toLowerCase()]);
+  if (!policies.length) return;
+  const permissions = user?.permissions ?? [];
+  if (user?.system || hasPermission(permissions, 'field:*')) return;
+  for (const policy of policies) {
+    const candidates = [policy.input_field, policy.field_name].filter(Boolean);
+    const provided = candidates.find((key) => Object.prototype.hasOwnProperty.call(input, key)
+      && input[key] !== null && input[key] !== undefined && input[key] !== '');
+    if (provided === undefined) continue;
+    if (!hasPermission(permissions, policy.write_permission)) {
+      fail(403, 'FIELD_PERMISSION_DENIED', `无权写入字段 ${policy.field_name}`);
+    }
+  }
 }
 
 /**
@@ -517,14 +880,108 @@ export function maskSensitiveFields(user, entity, records) {
 export function resolveDataScope(user, requestedCompanyId = null) {
   const requested = requestedCompanyId ? Number(requestedCompanyId) : null;
   if (!user || user.system || !user.dataScope || user.dataScope === 'ALL') {
-    return { companyId: requested, orgUnitId: null, scope: 'ALL' };
+    return { companyId: requested, orgUnitId: null, orgUnitIds: null, scope: 'ALL' };
   }
   if (user.dataScope === 'COMPANY' || user.dataScope === 'ORG') {
     const companyId = user.companyId ? Number(user.companyId) : null;
     if (requested && companyId && requested !== companyId) fail(403, 'DATA_SCOPE_VIOLATION', '无权访问其他公司的数据');
-    return { companyId: companyId ?? requested, orgUnitId: user.dataScope === 'ORG' && user.orgUnitId ? Number(user.orgUnitId) : null, scope: user.dataScope };
+    return { companyId: companyId ?? requested, orgUnitId: user.dataScope === 'ORG' && user.orgUnitId ? Number(user.orgUnitId) : null, orgUnitIds: null, scope: user.dataScope };
   }
-  return { companyId: requested, orgUnitId: null, scope: user.dataScope };
+  return { companyId: requested, orgUnitId: null, orgUnitIds: null, scope: user.dataScope };
+}
+
+async function collectOrgDescendants(rootOrgUnitId) {
+  const all = (await db.query('SELECT id, parent_id FROM org_units WHERE active_flag=1')).rows;
+  const childrenByParent = new Map();
+  for (const row of all) {
+    const parent = row.parent_id ? Number(row.parent_id) : null;
+    const list = childrenByParent.get(parent) ?? [];
+    list.push(Number(row.id));
+    childrenByParent.set(parent, list);
+  }
+  const result = new Set();
+  const stack = [Number(rootOrgUnitId)];
+  while (stack.length) {
+    const current = stack.pop();
+    if (result.has(current)) continue;
+    result.add(current);
+    for (const child of childrenByParent.get(current) ?? []) stack.push(child);
+  }
+  return [...result];
+}
+
+/** Async org scope: ORG-scoped users receive their org unit plus all descendants (层级汇总/单据级过滤). */
+export async function resolveOrgScope(user) {
+  const base = resolveDataScope(user, null);
+  if (base.scope !== 'ORG' || !base.orgUnitId) return { ...base, orgUnitIds: null };
+  const orgUnitIds = await collectOrgDescendants(base.orgUnitId);
+  return { ...base, orgUnitIds };
+}
+
+/** Org-level hierarchy summary: order counts and amounts per org unit with roll-up totals including descendants. */
+export async function getOrgHierarchySummary({ companyId = null } = {}) {
+  const orgUnits = (await db.query(`SELECT id, company_id, code, name, parent_id FROM org_units WHERE active_flag=1 ${companyId ? 'AND company_id=?' : ''} ORDER BY company_id, id`, companyId ? [Number(companyId)] : [])).rows;
+  const purchaseRows = (await db.query(`SELECT po.org_unit_id AS org_unit_id, COUNT(DISTINCT po.id) AS order_count, COALESCE(SUM(pol.ordered_quantity * pol.unit_price_cents), 0) AS amount_cents
+    FROM purchase_orders po LEFT JOIN purchase_order_lines pol ON pol.order_id=po.id WHERE po.org_unit_id IS NOT NULL GROUP BY po.org_unit_id`)).rows;
+  const salesRows = (await db.query(`SELECT so.org_unit_id AS org_unit_id, COUNT(DISTINCT so.id) AS order_count, COALESCE(SUM(sol.ordered_quantity * sol.unit_price_cents), 0) AS amount_cents
+    FROM sales_orders so LEFT JOIN sales_order_lines sol ON sol.order_id=so.id WHERE so.org_unit_id IS NOT NULL GROUP BY so.org_unit_id`)).rows;
+  const productionRows = (await db.query(`SELECT org_unit_id, COUNT(*) AS order_count, COALESCE(SUM(planned_quantity), 0) AS quantity FROM production_orders WHERE org_unit_id IS NOT NULL GROUP BY org_unit_id`)).rows;
+  const toMap = (list, mapper) => new Map(list.map((row) => [Number(row.org_unit_id), mapper(row)]));
+  const purchaseMap = toMap(purchaseRows, (row) => ({ orderCount: Number(row.order_count ?? 0), amountCents: Number(row.amount_cents ?? 0) }));
+  const salesMap = toMap(salesRows, (row) => ({ orderCount: Number(row.order_count ?? 0), amountCents: Number(row.amount_cents ?? 0) }));
+  const productionMap = toMap(productionRows, (row) => ({ orderCount: Number(row.order_count ?? 0), quantity: Number(row.quantity ?? 0) }));
+  const childrenByParent = new Map();
+  for (const unit of orgUnits) {
+    const parent = unit.parent_id ? Number(unit.parent_id) : null;
+    const list = childrenByParent.get(parent) ?? [];
+    list.push(Number(unit.id));
+    childrenByParent.set(parent, list);
+  }
+  const unitById = new Map(orgUnits.map((unit) => [Number(unit.id), unit]));
+  const rollupCache = new Map();
+  const rollup = (unitId) => {
+    if (rollupCache.has(unitId)) return rollupCache.get(unitId);
+    const direct = {
+      purchaseOrderCount: purchaseMap.get(unitId)?.orderCount ?? 0,
+      purchaseAmountCents: purchaseMap.get(unitId)?.amountCents ?? 0,
+      salesOrderCount: salesMap.get(unitId)?.orderCount ?? 0,
+      salesAmountCents: salesMap.get(unitId)?.amountCents ?? 0,
+      productionOrderCount: productionMap.get(unitId)?.orderCount ?? 0,
+      productionQuantity: productionMap.get(unitId)?.quantity ?? 0,
+    };
+    const total = { ...direct };
+    for (const childId of childrenByParent.get(unitId) ?? []) {
+      const child = rollup(childId).total;
+      total.purchaseOrderCount += child.purchaseOrderCount;
+      total.purchaseAmountCents += child.purchaseAmountCents;
+      total.salesOrderCount += child.salesOrderCount;
+      total.salesAmountCents += child.salesAmountCents;
+      total.productionOrderCount += child.productionOrderCount;
+      total.productionQuantity += child.productionQuantity;
+    }
+    const result = { direct, total };
+    rollupCache.set(unitId, result);
+    return result;
+  };
+  const nodes = orgUnits.map((unit) => {
+    const id = Number(unit.id);
+    const { direct, total } = rollup(id);
+    return {
+      orgUnitId: id, companyId: Number(unit.company_id), code: unit.code, name: unit.name,
+      parentId: unit.parent_id ? Number(unit.parent_id) : null,
+      direct, rollup: total,
+    };
+  });
+  const roots = nodes.filter((node) => node.parentId === null || !unitById.has(node.parentId));
+  const totals = roots.reduce((sum, node) => ({
+    purchaseOrderCount: sum.purchaseOrderCount + node.rollup.purchaseOrderCount,
+    purchaseAmountCents: sum.purchaseAmountCents + node.rollup.purchaseAmountCents,
+    salesOrderCount: sum.salesOrderCount + node.rollup.salesOrderCount,
+    salesAmountCents: sum.salesAmountCents + node.rollup.salesAmountCents,
+    productionOrderCount: sum.productionOrderCount + node.rollup.productionOrderCount,
+    productionQuantity: sum.productionQuantity + node.rollup.productionQuantity,
+  }), { purchaseOrderCount: 0, purchaseAmountCents: 0, salesOrderCount: 0, salesAmountCents: 0, productionOrderCount: 0, productionQuantity: 0 });
+  return { companyId: companyId ? Number(companyId) : null, orgUnits: nodes, totals };
 }
 
 // ---- Company / organisation / ledger master data ------------------------------------------------------------

@@ -1,8 +1,8 @@
 # ERP agent MVP
 
-**当前版本：v0.8.0（待验收）**
+**当前版本：v0.8.1（待验收）**
 
-ERP agent 是一个本地演示用业财一体化 ERP，覆盖主数据、采购与采购协同（发票三单匹配、行级进项税、部分红冲与红字发票号、询报价、合同、退供应商换货与供应商绩效）、销售履约与回款（ATP、逐单预留、信用、价格条件、退货与贷项、外币订单、包装发运与运输跟踪）、仓储执行（库位/任务/波次排序/调拨/盘点/批次序列号、自动上架拣货任务、包装工作站与运输单）、生产与现场控制（工序/领退料/反冲/工序检验/能力负荷、换型时间/并行机/锁定工序排程、外协发料/质检/退料/短关/结算）、质量管理（QM 计划版本/抽样/NCR/CAPA）、MRP 计划与深化（工厂日历/预测冲减与策略/多版本/时界/物料组时界/有限产能/多来源与调拨批量/多级调拨链/自动 firm/能力均衡/预测准确度/多情景 what-if）、库存管理、财务深化（币种汇率/外币单据与汇兑重估/折算差额/税务与纳税申报/附加税与所得税/付款建议/银行对账/固定资产重估减值/法定报表与直接法·间接法现金流量表/所有者权益变动表/平行账簿规则/合并报表/公司账簿路由）与平台治理（RBAC/审批矩阵并行会签·或签·条件·委托·超时升级/审计/公司·组织数据域/字段级权限/组织账簿/主数据版本）。
+ERP agent 是一个本地演示用业财一体化 ERP，覆盖主数据、采购与采购协同（发票三单匹配、行级进项税、部分红冲与红字发票号/作废、税额尾差调整、询报价、合同、退供应商换货逐行核销、索赔单与供应商绩效准入）、销售履约与回款（ATP、逐单预留、信用、价格条件、退货与贷项、外币订单、包装发运、多包裹合单、物流轨迹、装车计划与运费结算）、仓储执行（库位/分区/容量/任务/波次路径策略/调拨/盘点/批次序列号、自动上架拣货任务、上架容量均衡与固定库位策略、包装工作站与运输单）、生产与现场控制（工序/领退料/反冲/工序检验/能力负荷、换型矩阵/并行机任务级分配/锁定工序排程、委外发料/质检/退料/短关/结算/阶梯价/损耗定额）、质量管理（QM 计划版本/抽样/NCR/CAPA）、MRP 计划与深化（工厂日历/预测冲减与策略/多版本对比/时界/物料组时界/有限产能/多来源与调拨批量/在途与每日上限分桶/多级调拨链/自动 firm 队列重排/能力均衡优先级权重/预测准确度与分组织分析/多情景 what-if 差异与敏感性）、库存管理、财务深化（币种汇率/外币单据与汇兑重估/折算差额/货币性与非货币性项目/外币报表折算/税务与纳税申报/法定申报表与纳税调整/递延所得税/付款建议/银行对账/固定资产重估追溯与减值转回/法定报表与直接法·间接法现金流量表 EQC 细分/所有者权益变动表/平行账簿规则/合并报表跨账簿·权益·未实现损益·少数股东权益/公司账簿路由）与平台治理（RBAC/审批矩阵并行会签·或签·公式条件·委托·超时升级/审批回写订单/审计哈希链与归档/公司·组织数据域与组织层级汇总/可配置字段级权限/组织账簿/主数据版本）。
 
 ## 快速启动
 
@@ -32,7 +32,7 @@ npm run build
 npm start --prefix src/backend
 ```
 
-## 功能范围（v0.8.0）
+## 功能范围（v0.8.1）
 
 - **主数据**：物料（含采购类型、提前期、安全库存、批量策略与检验标识）、客户（信用额度、付款账期）、供应商（付款账期）、仓库、BOM（重复组件与循环校验）。
 - **采购与应付闭环**：
@@ -71,8 +71,16 @@ npm start --prefix src/backend
   - **平台**：主数据按公司归属过滤；`ORG` 数据范围（继承组织公司、越权 403）；字段级权限掩码（客户信用额度、供应商税码）；审批并行会签/或签、条件 JSON、委托代理、超时升级；采购/销售订单接入审批矩阵并拦截未审批收货/交付。
   - **MRP**：物料组时界（物料 > 组 > 运行）、按物料预测消耗窗口、调拨最小发运量/发运倍数与计划外来源仓可用量截断、多级调拨链、自动 firm、能力均衡、预测准确度（MAPE/准确率）、多情景 what-if 模拟。
   - **退供应商与采购**：采购发票行级进项税码（税种类型与有效期校验、行税率/税额落库）；按行部分红冲与红字发票号管理（按原发票行税率计算）；换货收货状态累计（`replacement_status`）；供应商绩效评分与评级。
+- **v0.8.1 新增能力**：
+  - **仓储**：波次排序策略 `LOCATION/ZONE/SERPENTINE` 与 `zoneCode` 限定（返回拣货路径 `route`）；库位 `zone_code/pick_order/capacity` 与容量校验；上架策略 `BALANCED/FIXED/EMPTY`（容量均衡/固定库位/空库位）；多包裹合单（`POST /api/warehouse/packages/consolidate`，`SHP-*` + `shipment_packages`）；物流轨迹（`GET/POST /api/warehouse/shipments/:id/tracking`，`PICKED_UP/IN_TRANSIT/OUT_FOR_DELIVERY/DELIVERED/EXCEPTION`）；装车计划 `LP-*`（`GET/POST /api/warehouse/load-plans`、`/:id/shipments|dispatch|settle`，运费结算 借 6601 / 贷 2202）。
+  - **生产**：换型矩阵 `setup_matrices`（`GET/POST /api/production/setup-matrices`，机台上一任务组→当前组，同组 0 换型）；并行机任务级分配写回 `production_operations.machine_no`；委外阶梯价 `subcontract_price_tiers`（`GET/POST /api/production/subcontract-price-tiers`，按数量匹配最高阶梯）；委外损耗定额 `loss_rate_percent` 与组件 `loss_quantity`。
+  - **财务**：法定申报表结构（`statutoryReturns.vatReturn/surtaxReturn/incomeTaxReturn`）与纳税调整（永久性差异/研发加计扣除/弥补亏损，`GET /api/finance/tax/return?taxAdjustments=<JSON>`）；递延所得税计提（DTL 2226 / DTA 1811，`deferredTaxCents`）；外币敞口货币性/非货币性区分（`GET /api/finance/fx-exposure`）；外币报表折算与折算差额（`POST /api/finance/translation-statements`，三率法 + 可过账 4001）；合并报表跨账簿 `ledgerIds`/权益抵消/未实现内部损益抵消/少数股东权益；固定资产重估追溯折旧与减值转回（`POST /api/finance/fixed-assets/:id/reverse-impairment`）；间接法现金流 EQC 细分（现金 vs 现金等价物）。
+  - **平台**：`ORG` 单据级组织过滤（采购/销售/生产订单、MRP 销售需求）与组织层级汇总（`GET /api/platform/org-summary`）；可配置字段权限策略（`GET/POST /api/platform/field-permission-policies`，读取掩码 + 写入 403 `FIELD_PERMISSION_DENIED`，种子 4 条）；审批无脚本公式引擎（`{expr}`，`&&/||/!/and/or/not`、比较/算术、`contains/in/len` 白名单）；审批结果回写订单 `approval_status`（驳回取消订单）并接入生产订单；审计哈希链（`GET /api/audit/verify`）与区间归档（`GET/POST /api/audit/archives`，`AA-*`）。
+  - **MRP**：调拨在途天数 `transfer_transit_days` 与每日上限 `max_transfer_per_day` 按日分桶；多来源优先级冲突回退；自动 firm 后队列按日期重排 `queue_seq`；能力均衡优先级权重（`capacityPriorityWeight` + `itemPriorities`）；预测版本对比 `byVersion` 与分组织 `byOrgUnit`；组织范围需求 `scopeOrgUnitIds`；what-if 差异明细 `differenceDetails` 与敏感性 `sensitivity`。
+  - **退供应商与采购**：红冲税额尾差手工调整（`taxAdjustmentCents`）；红字发票作废（`POST /api/quality/purchase-invoice-reversals/:id/void`，反向凭证并恢复退货行与子账）；换货逐行核销 `replaced_quantity` 与超换货拦截 409 `REPLACEMENT_OVER_RETURN`；供应商索赔单（`GET/POST /api/quality/supplier-claims`、`/:id/decision`，批准 借 2203 / 贷 6601）与绩效/准入联动（`admissionStatus`、`POST /api/quality/supplier-performance/evaluate` 自动停用）。
+  - **前端**：新增登录页（令牌登录写入 `localStorage['erp_api_token']`、演示令牌快速填入、顶栏退出登录）与「深化 IV（v0.8.1）」页面（仓储物流 / 生产深化 / 财务深化 IV / 平台治理 IV / 退供应商与索赔 / MRP 深化 IV）。
 
-本地演示不包含登录页，前端顶部可输入 API Token（`X-API-Key` 或 `Authorization: Bearer`）模拟用户身份，留空为系统管理员；默认演示账户 Token 仅用于本地测试，**不应暴露到公网**。v0.8.0 已实现上述 v0.8.0 新增能力；仍未实现波次路径最优、换型矩阵与任务级并行机分配、能力均衡优化求解、完整法定申报表与递延所得税、外币报表折算与合并折算差额、跨账簿/权益/未实现内部损益抵消、`ORG` 单据级组织过滤、可配置字段权限、调拨运输能力约束、what-if 差异明细与敏感性分析、红字发票作废流转与换货逐行核销等，详见 `doc/prd/v0.8.0/prd.md` 第 6 节。
+前端提供登录页：输入 API Token 登录（`Authorization: Bearer`），顶栏可退出登录切换身份；演示令牌（`adm-token-v060`、`acc-token-v060`、`wh-token-v060`、`pln-token-v060`、`aud-token-v060`）仅用于本地测试，**不应暴露到公网**。v0.8.1 已实现上述 v0.8.1 新增能力；仍未实现波次/上架全局优化、换型矩阵跨工作中心与并行机优化排程、税局标准申报报文/递延税自动计算/折算汇率细分/合并自动抵消、`ORG` 全量单据与报表过滤、字段权限全实体覆盖、审批脚本执行、调拨运力总量与拼载、what-if 多因素交互分析、索赔多级审批与授标自动拦截、备份/高可用/多租户等，详见 `doc/prd/v0.8.1/prd.md` 第 6 节。
 
 ## 数据库
 
@@ -89,7 +97,7 @@ npm test
 npm run build
 ```
 
-当前 SQLite 全量测试结果（v0.8.0，2026-12-31）：`npm test` **116 项：115 通过、1 跳过（MySQL 集成测试默认跳过）、0 失败**。
+当前 SQLite 全量测试结果（v0.8.1，2026-12-31）：`npm test` **136 项：135 通过、1 跳过（MySQL 集成测试默认跳过）、0 失败**。
 
 MySQL 8.0 集成测试（可选，需要事先准备名称包含 `test` 的空测试库，并配置 `DB_HOST/DB_NAME/DB_USER/DB_PASSWORD`）：
 
@@ -104,9 +112,9 @@ $env:DB_PASSWORD = "<本地测试口令>"
 npm run test:mysql
 ```
 
-**实机验证结果（v0.8.0，2026-12-31）**：已在本机 **MySQL 8.0.33** 上对专用测试库 `erp_agent_test`（重建为空库）执行，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 9.8s；覆盖 V001–V009 迁移、V009 的 5 张表/42 列/8 个索引/种子数据（科目 `1603/2224/2225/4001/6701/6801`、凭证类型 `CR/SV/IM/RV/ST/IT`、映射 3 条、物料组 2 个）、既有 v0.4.x–v0.7.x 回归，以及 v0.8.0 的波次排序与运输单、排程锁定与外协退料/短关/结算、采购发票行级多税率与部分红冲/红字发票号/换货状态、固资重估减值、公司账簿与合并报表、附加税/所得税申报与幂等计提、外币折算差额、间接法现金流勾稽、并行审批/委托/升级与订单审批、ORG 数据域与字段掩码、MRP 物料组时界/按物料预测窗口/调拨批量/多级调拨链/自动 firm/能力均衡/预测准确度/what-if。另在 `erp_agent_upgrade_test` 验证真实 MySQL 从 v0.7.0（V001–V008，114 张表、科目 32，含自定义物料）升级至 V009（表 114 → 119、新表 5、科目 32 → 38、凭证类型 6、映射 3、物料组 2、8 个索引到位，自定义数据与演示数据保留）。详细结果见 [`doc/prd/v0.8.0/prd.md`](doc/prd/v0.8.0/prd.md) 第 5 节与 [`doc/prd/erp-complete/review-response.md`](doc/prd/erp-complete/review-response.md) 第十节。默认 `npm test` 中该测试仍按设计自动跳过（1 skipped），不能作为已验证依据。
+**实机验证结果（v0.8.1，2026-12-31）**：已在本机 **MySQL 8.0.33** 上对专用测试库 `erp_agent_test`（重建为空库）执行，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 8.6s；覆盖 V001–V010 迁移、V010 的 8 张表/31 列/11 个索引/种子数据（科目 `6601/1811/2226`、凭证类型 `LF/DT`、字段权限策略 4 条）、既有 v0.4.x–v0.8.0 回归，以及 v0.8.1 的换型矩阵与委外阶梯价、装车计划/发车/轨迹/运费结算、外币敞口/报表折算/减值转回、税额尾差红冲与作废、索赔创建/审批、字段权限脱敏与写拦截、`ORG` 组织/汇总/`resolveOrgScope`、审批公式策略、审计链/归档、MRP 调拨分桶/自动 firm 队列/what-if 差异与敏感性（最终试算平衡）。另在 `erp_agent_upgrade_test` 验证真实 MySQL 从 v0.8.0（V001–V009，119 张表、科目 38，含自定义数据）升级至 V010（表 119 → 127、新表 8、科目 38 → 41、凭证类型 2、字段权限策略 4、11 个索引到位，自定义数据保留）；SQLite 临时库验证 V009（120 张表）→ V010（128 张表）同样通过。详细结果见 [`doc/prd/v0.8.1/prd.md`](doc/prd/v0.8.1/prd.md) 第 5 节与 [`doc/prd/erp-complete/review-response.md`](doc/prd/erp-complete/review-response.md) 第十一节。默认 `npm test` 中该测试仍按设计自动跳过（1 skipped），不能作为已验证依据。
 
-产品需求、验收标准和接口设计见 [`doc/prd/v0.8.0`](doc/prd/v0.8.0)、[`doc/prd/v0.7.0`](doc/prd/v0.7.0)、[`doc/prd/v0.6.0`](doc/prd/v0.6.0)、[`doc/prd/mvp`](doc/prd/mvp)、[`doc/prd/fi-co`](doc/prd/fi-co)、[`doc/prd/qm`](doc/prd/qm)、[`doc/prd/mrp`](doc/prd/mrp)、[`doc/prd/procurement`](doc/prd/procurement) 与 [`doc/prd/v0.5.0`](doc/prd/v0.5.0)。v0.4.0 评审 14 项问题的修复范围与后续版本归属见 [`doc/prd/erp-complete/review-response.md`](doc/prd/erp-complete/review-response.md)。
+产品需求、验收标准和接口设计见 [`doc/prd/v0.8.1`](doc/prd/v0.8.1)、[`doc/prd/v0.8.0`](doc/prd/v0.8.0)、[`doc/prd/v0.7.0`](doc/prd/v0.7.0)、[`doc/prd/v0.6.0`](doc/prd/v0.6.0)、[`doc/prd/mvp`](doc/prd/mvp)、[`doc/prd/fi-co`](doc/prd/fi-co)、[`doc/prd/qm`](doc/prd/qm)、[`doc/prd/mrp`](doc/prd/mrp)、[`doc/prd/procurement`](doc/prd/procurement) 与 [`doc/prd/v0.5.0`](doc/prd/v0.5.0)。v0.4.0 评审 14 项问题的修复范围与后续版本归属见 [`doc/prd/erp-complete/review-response.md`](doc/prd/erp-complete/review-response.md)。
 
 ## 业财一体化知识图谱
 

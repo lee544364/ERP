@@ -50,7 +50,7 @@ export async function createMaster(name, input) {
       const group = await db.query('SELECT id FROM item_groups WHERE id=? AND active_flag=1', [input.itemGroupId]);
       if (!group.rows.length) fail(400, 'ITEM_GROUP_NOT_FOUND', '物料组不存在或已停用');
     }
-    return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'serial_tracked', 'source_warehouse_id', 'item_group_id', 'forecast_consumption_days', 'company_id', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, input.serialTracked ? 1 : 0, input.sourceWarehouseId ?? null, input.itemGroupId ?? null, input.forecastConsumptionDays ?? 0, companyId, now, now]);
+    return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'serial_tracked', 'source_warehouse_id', 'item_group_id', 'forecast_consumption_days', 'setup_group', 'company_id', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, input.serialTracked ? 1 : 0, input.sourceWarehouseId ?? null, input.itemGroupId ?? null, input.forecastConsumptionDays ?? 0, input.setupGroup ? String(input.setupGroup).trim().toUpperCase() : null, companyId, now, now]);
   }
   if (name === 'customers') {
     if (input.taxCodeId) await assertTaxCode(input.taxCodeId);
@@ -117,7 +117,8 @@ export async function createPurchaseOrderInTx(tx, input) {
   const orderDate = input.orderDate ?? utcDate();
   const currency = await resolveCurrencyRate(tx, { currencyCode: input.currencyCode, exchangeRate: input.exchangeRate, date: orderDate });
   const companyId = input.companyId ? Number(input.companyId) : 1;
-  const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, expected_date, currency_code, exchange_rate, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', orderDate, input.expectedDate ?? null, currency.currencyCode, currency.exchangeRate, companyId, now, now]);
+  const orgUnitId = input.orgUnitId ? Number(input.orgUnitId) : null;
+  const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, expected_date, currency_code, exchange_rate, company_id, org_unit_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', orderDate, input.expectedDate ?? null, currency.currencyCode, currency.exchangeRate, companyId, orgUnitId, now, now]);
   for (const line of input.lines) await tx.query('INSERT INTO purchase_order_lines (order_id, item_id, ordered_quantity, received_quantity, unit_price_cents, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), now, now]);
   return order.insertId;
 }
@@ -125,9 +126,10 @@ export async function createPurchaseOrderInTx(tx, input) {
 async function applyOrderApproval(tx, { table, requestType, orderId, orderNo, amountCents, payload = {} }) {
   const policies = await findMatchingApprovalPolicies(tx, { requestType, amountCents, payload: { orderNo, ...payload } });
   if (!policies.length) return null;
+  const label = requestType === 'PURCHASE_ORDER' ? '采购订单' : requestType === 'SALES_ORDER' ? '销售订单' : '生产订单';
   const approval = await createApprovalInTx(tx, {
     requestType, referenceType: requestType, referenceId: orderId,
-    title: `${requestType === 'PURCHASE_ORDER' ? '采购订单' : '销售订单'} ${orderNo} 审批`,
+    title: `${label} ${orderNo} 审批`,
     amountCents, payload: { orderNo, ...payload },
   });
   await tx.query(`UPDATE ${table} SET approval_status='PENDING', updated_at=? WHERE id=?`, [utcNow(), orderId]);
@@ -194,8 +196,8 @@ export async function createSalesOrder(input) {
       creditReason = `订单金额 ${(orderTotalCents / 100).toFixed(2)} 加现有敞口 ${(credit.totalExposureCents / 100).toFixed(2)} 超出信用额度 ${(credit.creditLimitCents / 100).toFixed(2)}`;
     }
     const order = await tx.query(
-      'INSERT INTO sales_orders (order_no, customer_id, warehouse_id, status, order_date, credit_status, credit_reason, currency_code, exchange_rate, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [orderNo, input.customerId, input.warehouseId, 'OPEN', orderDate, creditStatus, creditReason, currency.currencyCode, currency.exchangeRate, companyId, now, now],
+      'INSERT INTO sales_orders (order_no, customer_id, warehouse_id, status, order_date, credit_status, credit_reason, currency_code, exchange_rate, company_id, org_unit_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [orderNo, input.customerId, input.warehouseId, 'OPEN', orderDate, creditStatus, creditReason, currency.currencyCode, currency.exchangeRate, companyId, input.orgUnitId ? Number(input.orgUnitId) : null, now, now],
     );
     for (const line of prepared) {
       const insertedLine = await tx.query(
@@ -244,14 +246,25 @@ export async function createProductionOrderInTx(tx, input) {
   const plannedOverhead = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.overhead_rate_cents_per_hour), 0));
   const now = utcNow();
   const orderNo = documentNo('MO');
-  const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, due_date, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), input.dueDate ?? null, input.companyId ? Number(input.companyId) : 1, now, now]);
+  const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, due_date, company_id, org_unit_id, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), input.dueDate ?? null, input.companyId ? Number(input.companyId) : 1, input.orgUnitId ? Number(input.orgUnitId) : null, now, now]);
   await tx.query('INSERT INTO production_order_costs (production_order_id, planned_material_cents, planned_labor_cents, planned_overhead_cents, updated_at) VALUES (?, ?, ?, ?, ?)', [order.insertId, plannedMaterial, plannedLabor, plannedOverhead, now]);
   await ensureProductionOperations(tx, { id: order.insertId, output_item_id: input.outputItemId, planned_quantity: input.quantity });
   return order.insertId;
 }
 
 export async function createProductionOrder(input) {
-  return db.transaction((tx) => createProductionOrderInTx(tx, input));
+  return db.transaction(async (tx) => {
+    const orderId = await createProductionOrderInTx(tx, input);
+    const order = (await rows(tx, 'SELECT order_no, company_id, warehouse_id, output_item_id FROM production_orders WHERE id=?', [orderId]))[0];
+    const costs = (await rows(tx, 'SELECT planned_material_cents, planned_labor_cents, planned_overhead_cents FROM production_order_costs WHERE production_order_id=?', [orderId]))[0];
+    const amountCents = Math.round(Number(costs?.planned_material_cents ?? 0) + Number(costs?.planned_labor_cents ?? 0) + Number(costs?.planned_overhead_cents ?? 0));
+    await applyOrderApproval(tx, {
+      table: 'production_orders', requestType: 'PRODUCTION_ORDER', orderId, orderNo: order?.order_no,
+      amountCents,
+      payload: { outputItemId: Number(order?.output_item_id ?? input.outputItemId), warehouseId: Number(order?.warehouse_id ?? input.warehouseId), companyId: Number(order?.company_id ?? 1) },
+    });
+    return orderId;
+  });
 }
 
 export async function receivePurchaseOrder(orderId, requestedLines = null, options = {}) {
@@ -259,9 +272,9 @@ export async function receivePurchaseOrder(orderId, requestedLines = null, optio
     const orders = await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
     const order = orders[0];
-    if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '采购订单已完成或取消');
     if (order.approval_status === 'PENDING') fail(409, 'ORDER_APPROVAL_PENDING', '采购订单尚未完成审批，不能收货');
     if (order.approval_status === 'REJECTED') fail(409, 'ORDER_APPROVAL_REJECTED', '采购订单审批被驳回，不能收货');
+    if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '采购订单已完成或取消');
     const receiptDate = options.date ?? utcDate();
     assertIsoDate(receiptDate, 'INVALID_RECEIPT_DATE', '收货日期');
     const lines = await rows(tx, 'SELECT * FROM purchase_order_lines WHERE order_id=? ORDER BY id', [orderId]);
@@ -302,19 +315,43 @@ export async function receivePurchaseOrder(orderId, requestedLines = null, optio
     const completed = updatedLines.every((line) => Number(line.received_quantity) >= Number(line.ordered_quantity) - 0.0001);
     await tx.query('UPDATE purchase_orders SET status=?, updated_at=? WHERE id=?', [completed ? 'COMPLETED' : 'PARTIAL', now, orderId]);
     // Replacement (换货) tracking: when this PO is a supplier-return replacement order, book the received
-    // quantity back onto the originating supplier return so the exchange can be closed and audited.
+    // quantity back onto the originating supplier return line by line (逐行核销) and block over-replacement.
     const replacementReturns = await rows(tx, 'SELECT id FROM supplier_returns WHERE replacement_order_id=?', [orderId]);
     let replacementStatus = null;
+    let replacementLines = [];
     if (replacementReturns.length) {
       const returnId = replacementReturns[0].id;
-      const returned = await rows(tx, 'SELECT COALESCE(SUM(quantity), 0) AS quantity FROM supplier_return_lines WHERE return_id=?', [returnId]);
-      const receivedRows = await rows(tx, 'SELECT COALESCE(SUM(received_quantity), 0) AS quantity FROM purchase_order_lines WHERE order_id=?', [orderId]);
-      const returnedQuantity = Number(returned[0]?.quantity ?? 0);
-      const receivedQuantity = roundQuantity3(Number(receivedRows[0]?.quantity ?? 0));
-      replacementStatus = receivedQuantity >= returnedQuantity - 0.0001 ? 'RECEIVED' : receivedQuantity > 0 ? 'PARTIAL' : 'PENDING';
+      const returnLines = await rows(tx, 'SELECT * FROM supplier_return_lines WHERE return_id=? ORDER BY id', [returnId]);
+      const poLines = await rows(tx, 'SELECT item_id, SUM(received_quantity) AS received_quantity FROM purchase_order_lines WHERE order_id=? GROUP BY item_id', [orderId]);
+      const receivedByItem = new Map(poLines.map((row) => [Number(row.item_id), roundQuantity3(Number(row.received_quantity ?? 0))]));
+      const requiredByItem = new Map();
+      for (const line of returnLines) requiredByItem.set(Number(line.item_id), roundQuantity3((requiredByItem.get(Number(line.item_id)) ?? 0) + Number(line.quantity)));
+      for (const [itemId, receivedQty] of receivedByItem) {
+        if (receivedQty > (requiredByItem.get(itemId) ?? 0) + 0.0001) {
+          fail(409, 'REPLACEMENT_OVER_RETURN', `换货物料 ${itemId} 收货数量 ${receivedQty} 超过退货数量 ${requiredByItem.get(itemId) ?? 0}`);
+        }
+      }
+      const remainingByItem = new Map(receivedByItem);
+      let allReplaced = true;
+      for (const line of returnLines) {
+        const itemId = Number(line.item_id);
+        const available = remainingByItem.get(itemId) ?? 0;
+        const alreadyReplaced = Number(line.replaced_quantity ?? 0);
+        const replacedNow = roundQuantity3(Math.min(available, Math.max(0, Number(line.quantity) - alreadyReplaced)));
+        const nextReplaced = roundQuantity3(Math.min(Number(line.quantity), alreadyReplaced + replacedNow));
+        if (replacedNow > 0) {
+          await tx.query('UPDATE supplier_return_lines SET replaced_quantity=? WHERE id=?', [nextReplaced, line.id]);
+          remainingByItem.set(itemId, roundQuantity3(available - replacedNow));
+        }
+        if (nextReplaced < Number(line.quantity) - 0.0001) allReplaced = false;
+        replacementLines.push({ lineId: Number(line.id), itemId, quantity: Number(line.quantity), replacedQuantity: nextReplaced });
+      }
+      const receivedQuantity = roundQuantity3([...receivedByItem.values()].reduce((sum, quantity) => sum + quantity, 0));
+      const returnedQuantity = roundQuantity3(returnLines.reduce((sum, line) => sum + Number(line.quantity), 0));
+      replacementStatus = allReplaced ? 'RECEIVED' : receivedQuantity > 0 ? 'PARTIAL' : 'PENDING';
       await tx.query('UPDATE supplier_returns SET replacement_status=?, replacement_received_quantity=?, updated_at=? WHERE id=?', [replacementStatus, receivedQuantity, now, returnId]);
     }
-    return { orderNo: order.order_no, receiptNo, amountCents: total, status: completed ? 'COMPLETED' : 'PARTIAL', inspectionLots, replacementStatus };
+    return { orderNo: order.order_no, receiptNo, amountCents: total, status: completed ? 'COMPLETED' : 'PARTIAL', inspectionLots, replacementStatus, replacementLines };
   });
 }
 
@@ -323,9 +360,9 @@ export async function deliverSalesOrder(orderId, requestedLines = null, options 
     const orders = await rows(tx, 'SELECT * FROM sales_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '销售订单不存在');
     const order = orders[0];
-    if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '销售订单已完成或取消');
     if (order.approval_status === 'PENDING') fail(409, 'ORDER_APPROVAL_PENDING', '销售订单尚未完成审批，不能发货');
     if (order.approval_status === 'REJECTED') fail(409, 'ORDER_APPROVAL_REJECTED', '销售订单审批被驳回，不能发货');
+    if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '销售订单已完成或取消');
     if (order.credit_status === 'HOLD') fail(409, 'CREDIT_HOLD', '销售订单处于信用冻结状态，需先由信用主管释放后才能交货');
     const lines = await rows(tx, 'SELECT * FROM sales_order_lines WHERE order_id=? ORDER BY id', [orderId]);
     const lineById = new Map(lines.map((line) => [Number(line.id), line]));
@@ -462,6 +499,8 @@ export async function issueProductionOrder(orderId) {
     const orders = await rows(tx, 'SELECT * FROM production_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '生产订单不存在');
     const order = orders[0];
+    if (order.approval_status === 'PENDING') fail(409, 'ORDER_APPROVAL_PENDING', '生产订单尚未完成审批，不能领料');
+    if (order.approval_status === 'REJECTED') fail(409, 'ORDER_APPROVAL_REJECTED', '生产订单审批被驳回，不能领料');
     if (order.status !== 'OPEN') fail(409, 'ORDER_NOT_EXECUTABLE', '生产订单只能领料一次且必须处于待投产状态');
     const boms = await rows(tx, 'SELECT b.id AS bom_id, bl.id AS line_id, bl.component_item_id, bl.quantity_per_unit FROM bills_of_material b JOIN bill_of_material_lines bl ON bl.bom_id=b.id WHERE b.output_item_id=? AND b.active_flag=1 ORDER BY bl.id', [order.output_item_id]);
     if (!boms.length) fail(409, 'BOM_NOT_FOUND', '生产订单没有有效 BOM');
@@ -485,6 +524,8 @@ export async function confirmProductionActivity(orderId, input) {
     const orders = await rows(tx, 'SELECT * FROM production_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '生产订单不存在');
     const order = orders[0];
+    if (order.approval_status === 'PENDING') fail(409, 'ORDER_APPROVAL_PENDING', '生产订单尚未完成审批，不能报工');
+    if (order.approval_status === 'REJECTED') fail(409, 'ORDER_APPROVAL_REJECTED', '生产订单审批被驳回，不能报工');
     if (order.status !== 'IN_PROGRESS') fail(409, 'ORDER_NOT_EXECUTABLE', '只有已领料的生产订单可以报工');
     const routes = await rows(tx, `SELECT pr.id, pr.output_item_id, pr.operation_code, pr.operation_name, pr.standard_minutes_per_unit,
       wc.cost_center_id, wc.labor_rate_cents_per_hour, wc.overhead_rate_cents_per_hour, cc.cost_center_code, cc.cost_center_name
@@ -520,6 +561,8 @@ export async function completeProductionOrder(orderId, options = {}) {
     const orders = await rows(tx, 'SELECT * FROM production_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '生产订单不存在');
     const order = orders[0];
+    if (order.approval_status === 'PENDING') fail(409, 'ORDER_APPROVAL_PENDING', '生产订单尚未完成审批，不能完工入库');
+    if (order.approval_status === 'REJECTED') fail(409, 'ORDER_APPROVAL_REJECTED', '生产订单审批被驳回，不能完工入库');
     if (order.status !== 'IN_PROGRESS') fail(409, 'ORDER_NOT_EXECUTABLE', '生产订单必须先完成领料');
     const completionDate = options.date ?? utcDate();
     assertIsoDate(completionDate, 'INVALID_COMPLETION_DATE', '完工日期');

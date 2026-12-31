@@ -476,6 +476,39 @@ export const tables = {
     since: 'V009', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, shipment_no VARCHAR(32) NOT NULL UNIQUE, package_id BIGINT NOT NULL, carrier VARCHAR(64), tracking_no VARCHAR(64), status VARCHAR(16) NOT NULL DEFAULT 'SHIPPED', shipped_at DATETIME NOT NULL, delivered_at DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, FOREIGN KEY(package_id) REFERENCES packages(id)`,
     sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, shipment_no TEXT NOT NULL UNIQUE, package_id INTEGER NOT NULL, carrier TEXT, tracking_no TEXT, status TEXT NOT NULL DEFAULT 'SHIPPED', shipped_at TEXT NOT NULL, delivered_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(package_id) REFERENCES packages(id)`,
   },
+  // ---- V010: v0.8.1 boundary closure ----
+  setup_matrices: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, work_center_id BIGINT NOT NULL, from_group VARCHAR(32) NOT NULL, to_group VARCHAR(32) NOT NULL, setup_minutes INT NOT NULL DEFAULT 0, active_flag TINYINT NOT NULL DEFAULT 1, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE(work_center_id, from_group, to_group), FOREIGN KEY(work_center_id) REFERENCES work_centers(id)`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, work_center_id INTEGER NOT NULL, from_group TEXT NOT NULL, to_group TEXT NOT NULL, setup_minutes INTEGER NOT NULL DEFAULT 0, active_flag INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(work_center_id, from_group, to_group), FOREIGN KEY(work_center_id) REFERENCES work_centers(id)`,
+  },
+  subcontract_price_tiers: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, supplier_id BIGINT NOT NULL, item_id BIGINT NOT NULL, min_quantity DECIMAL(18,3) NOT NULL, unit_price_cents BIGINT NOT NULL, active_flag TINYINT NOT NULL DEFAULT 1, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE(supplier_id, item_id, min_quantity), FOREIGN KEY(supplier_id) REFERENCES suppliers(id), FOREIGN KEY(item_id) REFERENCES items(id)`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER NOT NULL, item_id INTEGER NOT NULL, min_quantity NUMERIC NOT NULL, unit_price_cents INTEGER NOT NULL, active_flag INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(supplier_id, item_id, min_quantity), FOREIGN KEY(supplier_id) REFERENCES suppliers(id), FOREIGN KEY(item_id) REFERENCES items(id)`,
+  },
+  load_plans: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, plan_no VARCHAR(32) NOT NULL UNIQUE, carrier VARCHAR(64), vehicle_no VARCHAR(32), departure_date DATE, status VARCHAR(16) NOT NULL DEFAULT 'OPEN', freight_cost_cents BIGINT NOT NULL DEFAULT 0, settled_flag TINYINT NOT NULL DEFAULT 0, settled_at DATETIME, voucher_id BIGINT, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, plan_no TEXT NOT NULL UNIQUE, carrier TEXT, vehicle_no TEXT, departure_date TEXT, status TEXT NOT NULL DEFAULT 'OPEN', freight_cost_cents INTEGER NOT NULL DEFAULT 0, settled_flag INTEGER NOT NULL DEFAULT 0, settled_at TEXT, voucher_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL`,
+  },
+  shipment_packages: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, shipment_id BIGINT NOT NULL, package_id BIGINT NOT NULL, created_at DATETIME NOT NULL, UNIQUE(shipment_id, package_id), FOREIGN KEY(shipment_id) REFERENCES shipments(id), FOREIGN KEY(package_id) REFERENCES packages(id)`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, shipment_id INTEGER NOT NULL, package_id INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(shipment_id, package_id), FOREIGN KEY(shipment_id) REFERENCES shipments(id), FOREIGN KEY(package_id) REFERENCES packages(id)`,
+  },
+  shipment_tracking_events: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, shipment_id BIGINT NOT NULL, event_time DATETIME NOT NULL, status VARCHAR(24) NOT NULL, location VARCHAR(128), description VARCHAR(255), created_by VARCHAR(64), created_at DATETIME NOT NULL, FOREIGN KEY(shipment_id) REFERENCES shipments(id)`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, shipment_id INTEGER NOT NULL, event_time TEXT NOT NULL, status TEXT NOT NULL, location TEXT, description TEXT, created_by TEXT, created_at TEXT NOT NULL, FOREIGN KEY(shipment_id) REFERENCES shipments(id)`,
+  },
+  field_permission_policies: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, entity_type VARCHAR(32) NOT NULL, field_name VARCHAR(64) NOT NULL, input_field VARCHAR(64) NOT NULL, read_permission VARCHAR(64) NOT NULL, write_permission VARCHAR(64) NOT NULL, active_flag TINYINT NOT NULL DEFAULT 1, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE(entity_type, field_name)`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL, field_name TEXT NOT NULL, input_field TEXT NOT NULL, read_permission TEXT NOT NULL, write_permission TEXT NOT NULL, active_flag INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(entity_type, field_name)`,
+  },
+  audit_archives: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, archive_no VARCHAR(32) NOT NULL UNIQUE, from_id BIGINT NOT NULL, to_id BIGINT NOT NULL, entry_count INT NOT NULL, first_hash VARCHAR(64), last_hash VARCHAR(64), created_by VARCHAR(64), created_at DATETIME NOT NULL`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, archive_no TEXT NOT NULL UNIQUE, from_id INTEGER NOT NULL, to_id INTEGER NOT NULL, entry_count INTEGER NOT NULL, first_hash TEXT, last_hash TEXT, created_by TEXT, created_at TEXT NOT NULL`,
+  },
+  supplier_claims: {
+    since: 'V010', sql: `id BIGINT PRIMARY KEY AUTO_INCREMENT, claim_no VARCHAR(32) NOT NULL UNIQUE, supplier_id BIGINT NOT NULL, return_id BIGINT, inspection_lot_id BIGINT, claim_type VARCHAR(32) NOT NULL DEFAULT 'QUALITY', amount_cents BIGINT NOT NULL DEFAULT 0, reason VARCHAR(255) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'OPEN', approved_by VARCHAR(64), approved_at DATETIME, created_by VARCHAR(64), voucher_id BIGINT, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, FOREIGN KEY(supplier_id) REFERENCES suppliers(id)`,
+    sqlite: `id INTEGER PRIMARY KEY AUTOINCREMENT, claim_no TEXT NOT NULL UNIQUE, supplier_id INTEGER NOT NULL, return_id INTEGER, inspection_lot_id INTEGER, claim_type TEXT NOT NULL DEFAULT 'QUALITY', amount_cents INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'OPEN', approved_by TEXT, approved_at TEXT, created_by TEXT, voucher_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(supplier_id) REFERENCES suppliers(id)`,
+  },
 };
 
 // Columns added to existing tables after V001/V002 was published. Kept here as the single schema source
@@ -658,5 +691,38 @@ export const columnAdditions = {
     { table: 'fixed_assets', column: 'impairment_cents', sql: 'BIGINT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
     { table: 'fixed_assets', column: 'revaluation_reserve_cents', sql: 'BIGINT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
     { table: 'fixed_assets', column: 'revalued_cost_cents', sql: 'BIGINT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+  ],
+  V010: [
+    { table: 'warehouse_locations', column: 'zone_code', sql: 'VARCHAR(16)', sqlite: 'TEXT' },
+    { table: 'warehouse_locations', column: 'pick_order', sql: 'INT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'warehouse_locations', column: 'capacity', sql: 'DECIMAL(18,3) NOT NULL DEFAULT 0', sqlite: 'NUMERIC NOT NULL DEFAULT 0' },
+    { table: 'warehouse_waves', column: 'strategy', sql: `VARCHAR(16) NOT NULL DEFAULT 'LOCATION'`, sqlite: `TEXT NOT NULL DEFAULT 'LOCATION'` },
+    { table: 'items', column: 'setup_group', sql: 'VARCHAR(32)', sqlite: 'TEXT' },
+    { table: 'subcontract_orders', column: 'loss_rate_percent', sql: 'DECIMAL(6,2) NOT NULL DEFAULT 0', sqlite: 'NUMERIC NOT NULL DEFAULT 0' },
+    { table: 'subcontract_order_components', column: 'loss_quantity', sql: 'DECIMAL(18,3) NOT NULL DEFAULT 0', sqlite: 'NUMERIC NOT NULL DEFAULT 0' },
+    { table: 'companies', column: 'ownership_percent', sql: 'DECIMAL(6,2) NOT NULL DEFAULT 100', sqlite: 'NUMERIC NOT NULL DEFAULT 100' },
+    { table: 'purchase_orders', column: 'org_unit_id', sql: 'BIGINT', sqlite: 'INTEGER' },
+    { table: 'sales_orders', column: 'org_unit_id', sql: 'BIGINT', sqlite: 'INTEGER' },
+    { table: 'production_orders', column: 'org_unit_id', sql: 'BIGINT', sqlite: 'INTEGER' },
+    { table: 'production_orders', column: 'approval_status', sql: `VARCHAR(16) NOT NULL DEFAULT 'NONE'`, sqlite: `TEXT NOT NULL DEFAULT 'NONE'` },
+    { table: 'production_operations', column: 'machine_no', sql: 'INT', sqlite: 'INTEGER' },
+    { table: 'item_sources', column: 'transfer_transit_days', sql: 'INT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'item_sources', column: 'max_transfer_per_day', sql: 'DECIMAL(18,3) NOT NULL DEFAULT 0', sqlite: 'NUMERIC NOT NULL DEFAULT 0' },
+    { table: 'purchase_invoice_reversals', column: 'status', sql: `VARCHAR(16) NOT NULL DEFAULT 'POSTED'`, sqlite: `TEXT NOT NULL DEFAULT 'POSTED'` },
+    { table: 'purchase_invoice_reversals', column: 'tax_adjustment_cents', sql: 'BIGINT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'purchase_invoice_reversals', column: 'voided_at', sql: 'DATETIME', sqlite: 'TEXT' },
+    { table: 'purchase_invoice_reversals', column: 'void_voucher_id', sql: 'BIGINT', sqlite: 'INTEGER' },
+    { table: 'purchase_invoice_reversals', column: 'void_reason', sql: 'VARCHAR(255)', sqlite: 'TEXT' },
+    { table: 'purchase_invoice_reversals', column: 'updated_at', sql: 'DATETIME', sqlite: 'TEXT' },
+    { table: 'supplier_return_lines', column: 'replaced_quantity', sql: 'DECIMAL(18,3) NOT NULL DEFAULT 0', sqlite: 'NUMERIC NOT NULL DEFAULT 0' },
+    { table: 'shipments', column: 'load_plan_id', sql: 'BIGINT', sqlite: 'INTEGER' },
+    { table: 'shipments', column: 'freight_cost_cents', sql: 'BIGINT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'shipments', column: 'freight_settled_flag', sql: 'TINYINT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'audit_logs', column: 'prev_hash', sql: 'VARCHAR(64)', sqlite: 'TEXT' },
+    { table: 'audit_logs', column: 'entry_hash', sql: 'VARCHAR(64)', sqlite: 'TEXT' },
+    { table: 'fixed_assets', column: 'revaluation_date', sql: 'DATE', sqlite: 'TEXT' },
+    { table: 'fixed_assets', column: 'accumulated_at_revaluation_cents', sql: 'BIGINT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'mrp_proposals', column: 'priority', sql: 'INT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'mrp_proposals', column: 'queue_seq', sql: 'INT NOT NULL DEFAULT 0', sqlite: 'INTEGER NOT NULL DEFAULT 0' },
   ],
 };

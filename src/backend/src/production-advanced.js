@@ -15,6 +15,47 @@ const addDays = (date, days) => {
   return value.toISOString().slice(0, 10);
 };
 
+// ---- Changeover matrix (换型矩阵) ------------------------------------------------------------------------------
+
+/**
+ * Maintain work-centre changeover minutes between material setup groups (物料/颜色组顺序相关换型).
+ * `fromGroup` -> `toGroup` minutes are used by finite-capacity scheduling when consecutive tasks on the
+ * same work centre belong to different setup groups.
+ */
+export async function createSetupMatrix(input) {
+  return db.transaction(async (tx) => {
+    const center = await rows(tx, 'SELECT id FROM work_centers WHERE id=?', [input.workCenterId]);
+    if (!center.length) fail(400, 'WORK_CENTER_NOT_FOUND', '工作中心不存在');
+    const fromGroup = String(input.fromGroup ?? '').trim().toUpperCase();
+    const toGroup = String(input.toGroup ?? '').trim().toUpperCase();
+    if (!fromGroup || !toGroup) fail(400, 'INVALID_SETUP_GROUP', '换型前后物料组不能为空');
+    if (fromGroup.length > 32 || toGroup.length > 32) fail(400, 'INVALID_SETUP_GROUP', '物料组长度不能超过 32');
+    const minutes = Math.round(Number(input.setupMinutes ?? 0));
+    if (!Number.isFinite(minutes) || minutes < 0) fail(400, 'INVALID_SETUP_MINUTES', '换型分钟数不能为负');
+    const now = utcNow();
+    const existing = await rows(tx, 'SELECT id FROM setup_matrices WHERE work_center_id=? AND from_group=? AND to_group=?', [input.workCenterId, fromGroup, toGroup]);
+    if (existing.length) {
+      await tx.query('UPDATE setup_matrices SET setup_minutes=?, active_flag=?, updated_at=? WHERE id=?', [minutes, input.activeFlag === false ? 0 : 1, now, existing[0].id]);
+      return { id: Number(existing[0].id), workCenterId: Number(input.workCenterId), fromGroup, toGroup, setupMinutes: minutes, activeFlag: input.activeFlag === false ? 0 : 1, updated: true };
+    }
+    const inserted = await tx.query('INSERT INTO setup_matrices (work_center_id, from_group, to_group, setup_minutes, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [input.workCenterId, fromGroup, toGroup, minutes, input.activeFlag === false ? 0 : 1, now, now]);
+    return { id: Number(inserted.insertId), workCenterId: Number(input.workCenterId), fromGroup, toGroup, setupMinutes: minutes, activeFlag: input.activeFlag === false ? 0 : 1, updated: false };
+  });
+}
+
+export async function listSetupMatrices({ workCenterId } = {}) {
+  const filters = [];
+  const parameters = [];
+  if (workCenterId) { filters.push('m.work_center_id=?'); parameters.push(Number(workCenterId)); }
+  const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+  const list = (await db.query(`SELECT m.*, wc.work_center_code AS work_center_code, wc.work_center_name AS work_center_name FROM setup_matrices m JOIN work_centers wc ON wc.id=m.work_center_id ${where} ORDER BY m.work_center_id, m.from_group, m.to_group`, parameters)).rows;
+  return list.map((entry) => ({
+    id: Number(entry.id), workCenterId: Number(entry.work_center_id), workCenterCode: entry.work_center_code, workCenterName: entry.work_center_name,
+    fromGroup: entry.from_group, toGroup: entry.to_group, setupMinutes: Number(entry.setup_minutes ?? 0), activeFlag: Number(entry.active_flag ?? 1),
+  }));
+}
+
 // ---- Finite-capacity scheduling of shop-floor operations ------------------------------------------------------
 
 /**
@@ -22,6 +63,9 @@ const addDays = (date, days) => {
  * Operations are allocated sequentially per production order (ordered by due date) onto work-centre daily
  * capacity, skipping non-working days from the factory calendar. Results are written back to
  * production_operations.scheduled_start_date / scheduled_end_date / scheduled_minutes.
+ * v0.8.1: sequence-dependent changeover minutes come from setup_matrices by item setup_group; when
+ * parallel_machines > 1 each task is allocated onto an individual machine (task-level assignment) and the
+ * chosen machine is written to production_operations.machine_no.
  */
 export async function scheduleProductionOperations({ startDate = utcDate(), horizonDays = 30 } = {}) {
   const start = String(startDate).slice(0, 10);
@@ -41,36 +85,62 @@ export async function scheduleProductionOperations({ startDate = utcDate(), hori
       return value;
     };
     const centers = new Map((await rows(tx, 'SELECT id, daily_capacity_minutes FROM work_centers')).map((center) => [Number(center.id), Number(center.daily_capacity_minutes ?? 480)]));
-    const dayCapacity = (workCenterId, date, parallelMachines = 1) => {
+    const dayCapacity = (workCenterId, date) => {
       const entry = calendarMap.get(date);
-      const base = entry && Number(entry.capacity_minutes) > 0 ? Number(entry.capacity_minutes) : (centers.get(workCenterId) ?? 480);
-      return base * Math.max(1, Math.round(Number(parallelMachines) || 1));
+      return entry && Number(entry.capacity_minutes) > 0 ? Number(entry.capacity_minutes) : (centers.get(workCenterId) ?? 480);
     };
+    const matrixMap = new Map((await rows(tx, 'SELECT work_center_id, from_group, to_group, setup_minutes FROM setup_matrices WHERE active_flag=1'))
+      .map((entry) => [`${Number(entry.work_center_id)}:${entry.from_group}:${entry.to_group}`, Number(entry.setup_minutes ?? 0)]));
     const usage = new Map();
-    const allocate = (workCenterId, minutes, fromDate, parallelMachines = 1) => {
+    const machineLastGroup = new Map();
+    const machineKey = (workCenterId, machineNo) => `${workCenterId}:${machineNo}`;
+    const tryAllocate = (workCenterId, machineNo, minutes, fromDate) => {
       let date = nextWorkday(fromDate);
       let left = Math.round(minutes);
       let guard = 0;
       let firstDate = null;
       let lastDate = date;
       while (left > 0 && guard < 4000) {
-        const key = `${workCenterId}:${date}`;
-        const available = dayCapacity(workCenterId, date, parallelMachines) - (usage.get(key) ?? 0);
+        const key = `${workCenterId}:${machineNo}:${date}`;
+        const available = dayCapacity(workCenterId, date) - (usage.get(key) ?? 0);
         if (available > 0) {
           const take = Math.min(available, left);
-          usage.set(key, (usage.get(key) ?? 0) + take);
           left -= take;
           if (firstDate === null) firstDate = date;
           lastDate = date;
         }
         if (left > 0) { date = nextWorkday(addDays(date, 1)); guard += 1; }
       }
-      return { startDate: firstDate ?? nextWorkday(fromDate), endDate: lastDate, minutes: Math.round(minutes) };
+      return { startDate: firstDate ?? nextWorkday(fromDate), endDate: lastDate, machineNo };
+    };
+    const commitAllocation = (workCenterId, slot, minutes) => {
+      let date = slot.startDate;
+      let left = Math.round(minutes);
+      let guard = 0;
+      while (left > 0 && guard < 4000) {
+        const key = `${workCenterId}:${slot.machineNo}:${date}`;
+        const available = dayCapacity(workCenterId, date) - (usage.get(key) ?? 0);
+        if (available > 0) {
+          const take = Math.min(available, left);
+          usage.set(key, (usage.get(key) ?? 0) + take);
+          left -= take;
+        }
+        if (left > 0) { date = nextWorkday(addDays(date, 1)); guard += 1; }
+      }
+    };
+    const setupFor = (workCenterId, machineNo, toGroup, fallbackMinutes) => {
+      const previousGroup = machineLastGroup.get(machineKey(workCenterId, machineNo));
+      if (!previousGroup || !toGroup) return Math.max(0, Math.round(Number(fallbackMinutes ?? 0)));
+      if (previousGroup === toGroup) return 0;
+      const key = `${workCenterId}:${previousGroup}:${toGroup}`;
+      if (matrixMap.has(key)) return matrixMap.get(key);
+      return Math.max(0, Math.round(Number(fallbackMinutes ?? 0)));
     };
     const operations = await rows(tx, `SELECT o.id, o.production_order_id, o.sequence_no, o.operation_code, o.operation_name, o.work_center_id,
-      o.planned_quantity, o.completed_quantity, o.schedule_locked, o.scheduled_start_date, o.scheduled_end_date, o.scheduled_minutes,
-      po.order_no, po.due_date, po.order_date, pr.standard_minutes_per_unit, pr.setup_minutes, pr.parallel_machines
+      o.planned_quantity, o.completed_quantity, o.schedule_locked, o.scheduled_start_date, o.scheduled_end_date, o.scheduled_minutes, o.machine_no,
+      po.order_no, po.due_date, po.order_date, pr.standard_minutes_per_unit, pr.setup_minutes, pr.parallel_machines, i.setup_group
       FROM production_operations o JOIN production_orders po ON po.id=o.production_order_id JOIN product_routings pr ON pr.id=o.routing_id
+      JOIN items i ON i.id=po.output_item_id
       WHERE po.status IN ('OPEN','IN_PROGRESS') AND o.status<>'COMPLETED' ORDER BY o.production_order_id, o.sequence_no, o.id`);
     const orderMap = new Map();
     for (const operation of operations) {
@@ -93,27 +163,48 @@ export async function scheduleProductionOperations({ startDate = utcDate(), hori
       const scheduledOperations = [];
       for (const operation of order.operations) {
         const remaining = Math.max(0, Number(operation.planned_quantity) - Number(operation.completed_quantity));
-        const parallelMachines = Math.max(1, Math.round(Number(operation.parallel_machines) || 1));
         if (Number(operation.schedule_locked) === 1) {
           // Locked operations keep their frozen schedule and do not consume rescheduling capacity.
           const lockedStart = operation.scheduled_start_date ? String(operation.scheduled_start_date).slice(0, 10) : null;
           const lockedEnd = operation.scheduled_end_date ? String(operation.scheduled_end_date).slice(0, 10) : lockedStart;
-          scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: Number(operation.scheduled_minutes ?? 0), scheduledStartDate: lockedStart, scheduledEndDate: lockedEnd, locked: true });
+          const lockedMachine = operation.machine_no ? Number(operation.machine_no) : 1;
+          if (operation.setup_group) machineLastGroup.set(machineKey(Number(operation.work_center_id), lockedMachine), operation.setup_group);
+          scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), machineNo: lockedMachine, minutes: Number(operation.scheduled_minutes ?? 0), setupMinutes: 0, scheduledStartDate: lockedStart, scheduledEndDate: lockedEnd, locked: true });
           if (lockedStart && (!orderStart || lockedStart < orderStart)) orderStart = lockedStart;
           if (lockedEnd && (!orderEnd || lockedEnd > orderEnd)) orderEnd = lockedEnd;
           if (lockedEnd) cursor = lockedEnd;
           continue;
         }
-        const setupMinutes = Math.max(0, Math.round(Number(operation.setup_minutes ?? 0)));
-        const minutes = Math.round(remaining * Number(operation.standard_minutes_per_unit ?? 0)) + setupMinutes;
+        const parallelMachines = Math.max(1, Math.round(Number(operation.parallel_machines) || 1));
+        const workMinutes = Math.round(remaining * Number(operation.standard_minutes_per_unit ?? 0));
+        const fallbackSetup = Math.max(0, Math.round(Number(operation.setup_minutes ?? 0)));
+        const toGroup = operation.setup_group ? String(operation.setup_group) : null;
+        const candidateSlots = [];
+        for (let machineNo = 1; machineNo <= parallelMachines; machineNo += 1) {
+          const setupMinutes = setupFor(Number(operation.work_center_id), machineNo, toGroup, fallbackSetup);
+          const minutes = workMinutes + setupMinutes;
+          if (!(minutes > 0)) { candidateSlots.push({ machineNo, setupMinutes, minutes: 0, slot: null }); continue; }
+          candidateSlots.push({ machineNo, setupMinutes, minutes, slot: tryAllocate(Number(operation.work_center_id), machineNo, minutes, cursor) });
+        }
+        const positive = candidateSlots.filter((candidate) => candidate.minutes > 0);
+        const chosen = (positive.length ? positive : candidateSlots).reduce((best, candidate) => {
+          if (!best) return candidate;
+          const bestEnd = best.slot?.endDate ?? '';
+          const candidateEnd = candidate.slot?.endDate ?? '';
+          return candidateEnd < bestEnd || (candidateEnd === bestEnd && candidate.machineNo < best.machineNo) ? candidate : best;
+        }, null);
+        const setupMinutes = chosen?.setupMinutes ?? 0;
+        const minutes = chosen?.minutes ?? 0;
         if (!(minutes > 0)) {
-          scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: 0, scheduledStartDate: null, scheduledEndDate: null, locked: false });
+          scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), machineNo: chosen?.machineNo ?? 1, minutes: 0, setupMinutes: 0, scheduledStartDate: null, scheduledEndDate: null, locked: false });
           continue;
         }
-        const slot = allocate(Number(operation.work_center_id), minutes, cursor, parallelMachines);
-        await tx.query('UPDATE production_operations SET scheduled_start_date=?, scheduled_end_date=?, scheduled_minutes=?, updated_at=? WHERE id=?',
-          [slot.startDate, slot.endDate, slot.minutes, now, operation.id]);
-        scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: slot.minutes, setupMinutes, parallelMachines, scheduledStartDate: slot.startDate, scheduledEndDate: slot.endDate, locked: false });
+        const slot = chosen.slot;
+        commitAllocation(Number(operation.work_center_id), slot, minutes);
+        if (toGroup) machineLastGroup.set(machineKey(Number(operation.work_center_id), chosen.machineNo), toGroup);
+        await tx.query('UPDATE production_operations SET scheduled_start_date=?, scheduled_end_date=?, scheduled_minutes=?, machine_no=?, updated_at=? WHERE id=?',
+          [slot.startDate, slot.endDate, minutes, chosen.machineNo, now, operation.id]);
+        scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), machineNo: chosen.machineNo, minutes, setupMinutes, parallelMachines, scheduledStartDate: slot.startDate, scheduledEndDate: slot.endDate, locked: false });
         if (!orderStart || slot.startDate < orderStart) orderStart = slot.startDate;
         if (!orderEnd || slot.endDate > orderEnd) orderEnd = slot.endDate;
         cursor = slot.endDate;
@@ -143,6 +234,56 @@ export async function lockProductionOperation(operationId, locked = true) {
 
 // ---- Subcontracting (外协) -------------------------------------------------------------------------------------
 
+/**
+ * Subcontract price tiers (委外阶梯价): quantity-based unit fee for a supplier + item combination.
+ * The tier with the highest min_quantity not exceeding the order quantity applies.
+ */
+export async function createSubcontractPriceTier(input) {
+  return db.transaction(async (tx) => {
+    const supplier = await rows(tx, 'SELECT id FROM suppliers WHERE id=?', [input.supplierId]);
+    if (!supplier.length) fail(400, 'SUPPLIER_NOT_FOUND', '供应商不存在');
+    const item = await rows(tx, 'SELECT id FROM items WHERE id=?', [input.itemId]);
+    if (!item.length) fail(400, 'ITEM_NOT_FOUND', '物料不存在');
+    const minQuantity = roundQuantity(input.minQuantity);
+    if (!(minQuantity > 0)) fail(400, 'INVALID_MIN_QUANTITY', '阶梯起始数量必须大于零');
+    const unitPriceCents = input.unitPriceCents !== undefined && input.unitPriceCents !== null
+      ? Math.round(Number(input.unitPriceCents))
+      : moneyCents(input.unitPrice ?? 0);
+    if (!Number.isFinite(unitPriceCents) || !(unitPriceCents >= 0)) fail(400, 'INVALID_UNIT_PRICE', '阶梯单价不能为负');
+    const activeFlag = input.activeFlag === false ? 0 : 1;
+    const now = utcNow();
+    const existing = await rows(tx, 'SELECT id FROM subcontract_price_tiers WHERE supplier_id=? AND item_id=? AND min_quantity=?', [input.supplierId, input.itemId, minQuantity]);
+    if (existing.length) {
+      await tx.query('UPDATE subcontract_price_tiers SET unit_price_cents=?, active_flag=?, updated_at=? WHERE id=?', [unitPriceCents, activeFlag, now, existing[0].id]);
+      return { id: Number(existing[0].id), supplierId: Number(input.supplierId), itemId: Number(input.itemId), minQuantity, unitPriceCents, activeFlag, updated: true };
+    }
+    const inserted = await tx.query('INSERT INTO subcontract_price_tiers (supplier_id, item_id, min_quantity, unit_price_cents, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [input.supplierId, input.itemId, minQuantity, unitPriceCents, activeFlag, now, now]);
+    return { id: Number(inserted.insertId), supplierId: Number(input.supplierId), itemId: Number(input.itemId), minQuantity, unitPriceCents, activeFlag, updated: false };
+  });
+}
+
+export async function listSubcontractPriceTiers({ supplierId, itemId } = {}) {
+  const filters = [];
+  const parameters = [];
+  if (supplierId) { filters.push('t.supplier_id=?'); parameters.push(Number(supplierId)); }
+  if (itemId) { filters.push('t.item_id=?'); parameters.push(Number(itemId)); }
+  const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+  const list = (await db.query(`SELECT t.*, s.code AS supplier_code, s.name AS supplier_name, i.code AS item_code, i.name AS item_name
+    FROM subcontract_price_tiers t JOIN suppliers s ON s.id=t.supplier_id JOIN items i ON i.id=t.item_id ${where}
+    ORDER BY t.supplier_id, t.item_id, t.min_quantity`, parameters)).rows;
+  return list.map((entry) => ({
+    id: Number(entry.id), supplierId: Number(entry.supplier_id), supplierCode: entry.supplier_code, supplierName: entry.supplier_name,
+    itemId: Number(entry.item_id), itemCode: entry.item_code, itemName: entry.item_name,
+    minQuantity: Number(entry.min_quantity), unitPriceCents: Number(entry.unit_price_cents), activeFlag: Number(entry.active_flag ?? 1),
+  }));
+}
+
+const findPriceTier = async (tx, supplierId, itemId, quantity) => {
+  const tiers = await rows(tx, 'SELECT min_quantity, unit_price_cents FROM subcontract_price_tiers WHERE supplier_id=? AND item_id=? AND active_flag=1 AND min_quantity<=? ORDER BY min_quantity DESC LIMIT 1', [supplierId, itemId, quantity]);
+  return tiers.length ? tiers[0] : null;
+};
+
 export async function createSubcontractOrder(input) {
   return db.transaction(async (tx) => {
     const supplier = await rows(tx, 'SELECT id FROM suppliers WHERE id=? AND active_flag=1', [input.supplierId]);
@@ -159,22 +300,32 @@ export async function createSubcontractOrder(input) {
     if (input.dueDate) assertIsoDate(input.dueDate, 'INVALID_DUE_DATE', '外协交期');
     const quantity = roundQuantity(input.quantity);
     if (!(quantity > 0)) fail(400, 'INVALID_QUANTITY', '外协数量必须大于零');
-    const feeUnitCents = moneyCents(input.feeUnitPrice ?? 0);
+    const lossRatePercent = Number(input.lossRatePercent ?? 0);
+    if (!Number.isFinite(lossRatePercent) || lossRatePercent < 0 || lossRatePercent > 100) fail(400, 'INVALID_LOSS_RATE', '委外损耗率须在 0-100 之间');
+    const tier = input.feeUnitPrice === undefined || input.feeUnitPrice === null ? await findPriceTier(tx, input.supplierId, input.itemId, quantity) : null;
+    const feeUnitCents = input.feeUnitPrice === undefined || input.feeUnitPrice === null
+      ? Number(tier?.unit_price_cents ?? 0)
+      : moneyCents(input.feeUnitPrice);
     const orderNo = documentNo('SCO');
     const now = utcNow();
     const inserted = await tx.query(
-      `INSERT INTO subcontract_orders (order_no, supplier_id, item_id, warehouse_id, quantity, received_quantity, fee_unit_cents, status, order_date, due_date, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 0, ?, 'OPEN', ?, ?, ?, ?)`,
-      [orderNo, input.supplierId, input.itemId, input.warehouseId, quantity, feeUnitCents, orderDate, input.dueDate ?? null, now, now],
+      `INSERT INTO subcontract_orders (order_no, supplier_id, item_id, warehouse_id, quantity, received_quantity, fee_unit_cents, loss_rate_percent, status, order_date, due_date, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'OPEN', ?, ?, ?, ?)`,
+      [orderNo, input.supplierId, input.itemId, input.warehouseId, quantity, feeUnitCents, lossRatePercent, orderDate, input.dueDate ?? null, now, now],
     );
     const components = [];
     for (const line of bom) {
       const requiredQuantity = roundQuantity(quantity * Number(line.quantity_per_unit));
-      await tx.query('INSERT INTO subcontract_order_components (order_id, item_id, required_quantity, issued_quantity, issued_cost_cents, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)',
-        [inserted.insertId, line.component_item_id, requiredQuantity, now, now]);
-      components.push({ itemId: Number(line.component_item_id), requiredQuantity, issuedQuantity: 0 });
+      const lossQuantity = roundQuantity(requiredQuantity * lossRatePercent / 100);
+      await tx.query('INSERT INTO subcontract_order_components (order_id, item_id, required_quantity, loss_quantity, issued_quantity, issued_cost_cents, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)',
+        [inserted.insertId, line.component_item_id, requiredQuantity, lossQuantity, now, now]);
+      components.push({ itemId: Number(line.component_item_id), requiredQuantity, lossQuantity, issuedQuantity: 0 });
     }
-    return { id: Number(inserted.insertId), orderNo, supplierId: Number(input.supplierId), itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), quantity, feeUnitCents, status: 'OPEN', orderDate, dueDate: input.dueDate ?? null, components };
+    return {
+      id: Number(inserted.insertId), orderNo, supplierId: Number(input.supplierId), itemId: Number(input.itemId), warehouseId: Number(input.warehouseId),
+      quantity, feeUnitCents, lossRatePercent, priceTierApplied: Boolean(tier), priceTierMinQuantity: tier ? Number(tier.min_quantity) : null,
+      status: 'OPEN', orderDate, dueDate: input.dueDate ?? null, components,
+    };
   });
 }
 
@@ -193,7 +344,8 @@ export async function issueSubcontractMaterials(orderId) {
     let issuedCents = 0;
     const now = utcNow();
     for (const component of components) {
-      const remaining = roundQuantity(Number(component.required_quantity) - Number(component.issued_quantity));
+      const effectiveRequired = roundQuantity(Number(component.required_quantity) + Number(component.loss_quantity ?? 0));
+      const remaining = roundQuantity(effectiveRequired - Number(component.issued_quantity));
       if (!(remaining > EPSILON)) continue;
       const balance = await getStockBalance(tx, component.item_id, order.warehouse_id);
       if (balance.quantity + EPSILON < remaining) fail(409, 'INSUFFICIENT_STOCK', `外协组件物料 ${component.item_id} 库存不足（可用 ${balance.quantity}，需发 ${remaining}）`);

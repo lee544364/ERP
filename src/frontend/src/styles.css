@@ -7,3 +7,20 @@
 .form-panel input,.form-panel select,.table-panel select{min-height:34px;border:1px solid #dfe4ee;border-radius:8px;padding:0 10px;background:#fff;color:#19243a}
 
 .token-input{height:34px;width:220px;border:1px solid var(--line);border-radius:9px;padding:0 10px;font-size:12px;color:var(--ink);background:var(--surface)}
+.login-shell{min-height:100vh;display:grid;place-items:center;background:linear-gradient(135deg,#10172b 0%,#1c2a52 55%,#334ac7 100%);padding:32px}
+.login-card{width:460px;max-width:92vw;background:#fff;border-radius:16px;padding:34px 34px 28px;box-shadow:0 24px 60px rgba(9,16,38,.35)}
+.login-brand{padding:0 0 22px;color:#19243a}
+.login-brand small{color:#8b95a8}
+.login-card h2{margin:0 0 8px;font-size:22px;letter-spacing:-.4px}
+.login-card>p{margin:0 0 18px;color:#7e899a;font-size:12px;line-height:1.6}
+.login-form{display:grid;gap:12px}
+.login-form .alert{margin-bottom:0}
+.login-form .button.primary{margin-top:2px}
+.login-demo{margin-top:22px;border-top:1px solid #eef0f5;padding-top:16px}
+.login-demo>span{display:block;font-size:10px;color:#9aa3b1;margin-bottom:10px}
+.login-demo-list{display:grid;gap:7px}
+.login-demo-item{display:grid;grid-template-columns:1fr auto;gap:2px 10px;align-items:center;text-align:left;border:1px solid #e8ecf4;background:#fafbff;border-radius:9px;padding:9px 11px}
+.login-demo-item:hover{border-color:#b9c4f5;background:#f3f6ff}
+.login-demo-item b{font-size:11px;color:#334056}
+.login-demo-item code{font-size:10px;color:#5268e8;background:#eef1ff;border-radius:5px;padding:2px 6px;justify-self:end}
+.login-demo-item small{grid-column:1 / -1;font-size:9px;color:#9aa3b1}

@@ -45,12 +45,18 @@ export async function createLocation(input) {
     assertStatus(locationType, LOCATION_TYPES, 'INVALID_LOCATION_TYPE', '库位类型');
     const duplicate = await rows(tx, 'SELECT id FROM warehouse_locations WHERE warehouse_id=? AND code=?', [input.warehouseId, input.code]);
     if (duplicate.length) fail(409, 'LOCATION_EXISTS', `库位编码 ${input.code} 在该仓库已存在`);
+    const zoneCode = input.zoneCode ? String(input.zoneCode).trim().toUpperCase() : null;
+    if (zoneCode && zoneCode.length > 16) fail(400, 'INVALID_ZONE_CODE', '库区编码长度不能超过 16');
+    const pickOrder = input.pickOrder === undefined || input.pickOrder === null ? 0 : Math.round(Number(input.pickOrder));
+    if (!Number.isFinite(pickOrder) || pickOrder < 0) fail(400, 'INVALID_PICK_ORDER', '拣货顺序必须是非负整数');
+    const capacity = input.capacity === undefined || input.capacity === null ? 0 : Number(input.capacity);
+    if (!Number.isFinite(capacity) || capacity < 0) fail(400, 'INVALID_LOCATION_CAPACITY', '库位容量不能为负数');
     const now = utcNow();
     const result = await tx.query(
-      'INSERT INTO warehouse_locations (warehouse_id, code, name, location_type, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
-      [input.warehouseId, input.code, input.name, locationType, now, now],
+      'INSERT INTO warehouse_locations (warehouse_id, code, name, location_type, zone_code, pick_order, capacity, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      [input.warehouseId, input.code, input.name, locationType, zoneCode, pickOrder, capacity, now, now],
     );
-    return { id: result.insertId, warehouseId: Number(input.warehouseId), code: input.code, name: input.name, locationType };
+    return { id: result.insertId, warehouseId: Number(input.warehouseId), code: input.code, name: input.name, locationType, zoneCode, pickOrder, capacity };
   });
 }
 
@@ -167,6 +173,53 @@ async function assertPutawayCapacity(tx, { itemId, warehouseId, quantity, stockS
   }
 }
 
+/**
+ * Putaway location strategy (V010): choose a target STORAGE location when the task has none.
+ *  - BALANCED (default): location with the largest remaining capacity (finite capacities first), then code.
+ *  - FIXED: prefer a location already holding the same item (fixed slotting), then BALANCED.
+ *  - EMPTY: prefer an empty location, then code.
+ * Locations with capacity 0 are treated as unlimited and only used when no finite-capacity location fits.
+ */
+async function choosePutawayLocation(tx, { itemId, warehouseId, quantity, strategy = 'BALANCED' }) {
+  const mode = String(strategy ?? 'BALANCED').trim().toUpperCase();
+  if (!['BALANCED', 'FIXED', 'EMPTY'].includes(mode)) fail(400, 'INVALID_PUTAWAY_STRATEGY', '上架策略仅支持 BALANCED、FIXED 或 EMPTY');
+  const locations = await rows(tx, "SELECT id, code, capacity FROM warehouse_locations WHERE warehouse_id=? AND location_type='STORAGE' AND active_flag=1 ORDER BY code, id", [warehouseId]);
+  if (!locations.length) return null;
+  const loadRows = await rows(tx, `SELECT location_id,
+      COALESCE(SUM(quantity + quality_quantity + blocked_quantity), 0) AS total_quantity,
+      COALESCE(SUM(CASE WHEN item_id=? THEN quantity + quality_quantity + blocked_quantity ELSE 0 END), 0) AS item_quantity
+      FROM inventory_batches WHERE warehouse_id=? AND location_id IS NOT NULL GROUP BY location_id`, [itemId, warehouseId]);
+  const loadByLocation = new Map(loadRows.map((row) => [Number(row.location_id), { total: Number(row.total_quantity), item: Number(row.item_quantity) }]));
+  const candidates = locations.map((location) => {
+    const capacity = Number(location.capacity ?? 0);
+    const load = loadByLocation.get(Number(location.id)) ?? { total: 0, item: 0 };
+    const remaining = capacity > 0 ? roundQuantity(capacity - load.total) : Infinity;
+    return { id: Number(location.id), code: location.code, capacity, load, remaining, fits: remaining + EPSILON >= quantity };
+  });
+  const fitting = candidates.filter((entry) => entry.fits);
+  if (!fitting.length) fail(409, 'LOCATION_CAPACITY_EXCEEDED', '没有足够容量的存储库位可上架');
+  if (mode === 'FIXED') {
+    const fixed = fitting.filter((entry) => entry.load.item > 0).sort((left, right) => right.load.item - left.load.item || left.code.localeCompare(right.code));
+    if (fixed.length) return fixed[0];
+  }
+  if (mode === 'EMPTY') {
+    const empty = fitting.filter((entry) => entry.load.total <= EPSILON).sort((left, right) => left.code.localeCompare(right.code));
+    if (empty.length) return empty[0];
+  }
+  const finite = fitting.filter((entry) => entry.capacity > 0).sort((left, right) => right.remaining - left.remaining || left.code.localeCompare(right.code));
+  if (finite.length) return finite[0];
+  return fitting.sort((left, right) => left.code.localeCompare(right.code))[0];
+}
+
+async function assertLocationCapacity(tx, { warehouseId, location, quantity }) {
+  const capacity = Number(location.capacity ?? 0);
+  if (!(capacity > 0)) return;
+  const used = await rows(tx, `SELECT COALESCE(SUM(quantity + quality_quantity + blocked_quantity), 0) AS total
+    FROM inventory_batches WHERE warehouse_id=? AND COALESCE(location_id,0)=?`, [warehouseId, location.id]);
+  const total = roundQuantity(Number(used[0]?.total ?? 0) + quantity);
+  if (total > capacity + EPSILON) fail(409, 'LOCATION_CAPACITY_EXCEEDED', `库位 ${location.code} 容量不足（容量 ${capacity}，已占用 ${roundQuantity(Number(used[0]?.total ?? 0))}，需上架 ${quantity}）`);
+}
+
 export async function createPickTask(input) {
   return db.transaction(async (tx) => {
     await assertWarehouse(tx, input.warehouseId);
@@ -206,6 +259,9 @@ export async function createPickTask(input) {
 
 export async function createWave(input) {
   return db.transaction(async (tx) => {
+    const strategy = String(input.strategy ?? 'LOCATION').trim().toUpperCase();
+    if (!['LOCATION', 'ZONE', 'SERPENTINE'].includes(strategy)) fail(400, 'INVALID_WAVE_STRATEGY', '波次排序策略仅支持 LOCATION、ZONE 或 SERPENTINE');
+    const zoneFilter = input.zoneCode ? String(input.zoneCode).trim().toUpperCase() : null;
     const taskIds = [...new Set((input.taskIds ?? []).map(Number))];
     if (!taskIds.length) fail(400, 'INVALID_WAVE_TASKS', '波次至少需要包含一个拣货任务');
     if (taskIds.length !== (input.taskIds ?? []).length) fail(400, 'DUPLICATE_WAVE_TASK', '同一拣货任务不能在波次中重复选择');
@@ -218,28 +274,55 @@ export async function createWave(input) {
     }
     const now = utcNow();
     const waveNo = documentNo('WAVE');
-    const wave = await tx.query('INSERT INTO warehouse_waves (wave_no, status, remark, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', [waveNo, 'OPEN', input.remark ?? null, now, now]);
-    // Wave pick-sequence optimisation: tasks are ordered by the pick-path key (location code, then batch/expiry)
-    // so pickers walk the warehouse in location order instead of task creation order.
+    const wave = await tx.query('INSERT INTO warehouse_waves (wave_no, status, strategy, remark, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', [waveNo, 'OPEN', strategy, input.remark ?? null, now, now]);
+    // Wave pick-path optimisation: tasks are ordered by the pick-path key. LOCATION orders by location code,
+    // ZONE groups by zone_code first (then pick_order / location code) and SERPENTINE alternates the pick_order
+    // direction between adjacent zones so pickers follow an S-shaped route.
     const locationRows = await rows(tx, `SELECT t.id,
       COALESCE(l.code, 'ZZZ') AS location_code,
+      COALESCE(l.zone_code, 'ZZ') AS zone_code,
+      COALESCE(l.pick_order, 0) AS pick_order,
       CASE WHEN t.expiry_date IS NULL THEN '9999-12-31' ELSE t.expiry_date END AS expiry_key,
       COALESCE(t.batch_no, 'ZZZ') AS batch_key
       FROM warehouse_tasks t LEFT JOIN warehouse_locations l ON l.id=COALESCE(t.from_location_id, t.to_location_id)
       WHERE t.id IN (${taskIds.map(() => '?').join(',')})`, taskIds);
     const keyById = new Map(locationRows.map((row) => [Number(row.id), row]));
+    if (zoneFilter) {
+      const mismatched = tasks.filter((task) => String(keyById.get(Number(task.id))?.zone_code ?? 'ZZ') !== zoneFilter);
+      if (mismatched.length) fail(400, 'WAVE_ZONE_MISMATCH', `波次包含不属于库区 ${zoneFilter} 的拣货任务`);
+    }
+    const zoneOrder = new Map();
+    for (const zone of [...new Set(locationRows.map((row) => String(row.zone_code)))].sort()) {
+      zoneOrder.set(zone, zoneOrder.size);
+    }
+    const pickOrderOf = (row) => (Number(row?.pick_order) > 0 ? Number(row.pick_order) : 1_000_000);
     const orderedTaskIds = [...taskIds].sort((left, right) => {
       const a = keyById.get(left);
       const b = keyById.get(right);
-      return String(a?.location_code).localeCompare(String(b?.location_code))
-        || String(a?.expiry_key).localeCompare(String(b?.expiry_key))
+      if (strategy === 'ZONE' || strategy === 'SERPENTINE') {
+        const zoneCompare = String(a?.zone_code).localeCompare(String(b?.zone_code));
+        if (zoneCompare !== 0) return zoneCompare;
+        const zoneIndex = zoneOrder.get(String(a?.zone_code)) ?? 0;
+        const direction = strategy === 'SERPENTINE' && zoneIndex % 2 === 1 ? -1 : 1;
+        const pickCompare = (pickOrderOf(a) - pickOrderOf(b)) * direction;
+        if (pickCompare !== 0) return pickCompare;
+        const codeCompare = String(a?.location_code).localeCompare(String(b?.location_code)) * direction;
+        if (codeCompare !== 0) return codeCompare;
+      } else {
+        const codeCompare = String(a?.location_code).localeCompare(String(b?.location_code));
+        if (codeCompare !== 0) return codeCompare;
+      }
+      return String(a?.expiry_key).localeCompare(String(b?.expiry_key))
         || String(a?.batch_key).localeCompare(String(b?.batch_key))
         || left - right;
     });
     for (const [index, taskId] of orderedTaskIds.entries()) {
       await tx.query('UPDATE warehouse_tasks SET wave_id=?, pick_sequence=?, updated_at=? WHERE id=?', [wave.insertId, index + 1, now, taskId]);
     }
-    return { id: wave.insertId, waveNo, status: 'OPEN', taskCount: taskIds.length, pickSequence: orderedTaskIds };
+    return {
+      id: wave.insertId, waveNo, status: 'OPEN', strategy, taskCount: taskIds.length, pickSequence: orderedTaskIds,
+      route: orderedTaskIds.map((taskId) => ({ taskId, locationCode: keyById.get(taskId)?.location_code ?? null, zoneCode: keyById.get(taskId)?.zone_code ?? null, pickOrder: pickOrderOf(keyById.get(taskId)) })),
+    };
   });
 }
 
@@ -275,14 +358,17 @@ export async function completeWarehouseTask(taskId, input = {}) {
     let batchResult = null;
     if (task.task_type === 'PUTAWAY') {
       let locationId = input.locationId ?? task.to_location_id;
+      let selectedLocation = null;
       if (!locationId) {
-        // Putaway strategy fallback: when no explicit target location is given pick the first active STORAGE
-        // location of the warehouse (ordered by location code) so the task stays executable.
-        const fallback = await rows(tx, "SELECT id FROM warehouse_locations WHERE warehouse_id=? AND location_type='STORAGE' AND active_flag=1 ORDER BY code, id LIMIT 1", [task.warehouse_id]);
-        locationId = fallback[0]?.id ?? null;
+        // Putaway strategy: FIXED (same item slot first) / BALANCED (most remaining capacity, default) / EMPTY.
+        selectedLocation = await choosePutawayLocation(tx, {
+          itemId: task.item_id, warehouseId: task.warehouse_id, quantity: Number(task.quantity), strategy: input.putawayStrategy ?? 'BALANCED',
+        });
+        locationId = selectedLocation?.id ?? null;
       }
       if (!locationId) fail(400, 'LOCATION_REQUIRED', '上架任务必须指定目标库位');
-      await assertLocation(tx, task.warehouse_id, locationId);
+      const location = selectedLocation ?? await assertLocation(tx, task.warehouse_id, locationId);
+      await assertLocationCapacity(tx, { warehouseId: task.warehouse_id, location, quantity: Number(task.quantity) });
       const batchNo = input.batchNo ?? task.batch_no ?? documentNo('BATCH');
       const expiryDate = input.expiryDate ?? task.expiry_date ?? null;
       if (expiryDate) assertIsoDate(expiryDate, 'INVALID_EXPIRY_DATE', '批次有效期');

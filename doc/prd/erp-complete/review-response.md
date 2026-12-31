@@ -212,3 +212,35 @@ DB_NAME=erp_agent_test DB_USER=root DB_PASSWORD=<本地测试口令> npm run tes
 - **MRP**：调拨批量仅最小量与倍数取整，无运输能力约束与在途分桶；多级调拨无优先级冲突消解与跨链合并；自动 firm 为阈值批量置位，无计划队列自动重排；能力均衡无优先级权重与工序级联动；准确度无版本对比与组织维度；what-if 无情景差异明细与敏感性分析。
 - **退供应商**：部分红冲无税额尾差手工调整与红字发票作废流转；换货以补货订单收货累计状态表示，无逐行核销与超换货拦截；供应商绩效无索赔单与授标/准入联动。
 - **其他**：前端无登录页（Token 输入模拟）；审计同步写入、无归档/防篡改；无备份/高可用/多租户。
+
+## 十一、v0.8.1 逐项落地 v0.8.0 §6 边界（2026-12-31）
+
+### 11.1 逐项落地结论
+
+| 边界项（v0.8.0 §6） | 已实现范围 | 代码位置 | 自动化测试 |
+| --- | --- | --- | --- |
+| 仓储：波次路径/分区策略、上架容量均衡/物料-库位策略、合单/轨迹/装车计划/运费结算 | 波次 `LOCATION/ZONE/SERPENTINE` 策略、`zoneCode` 校验与 `route`；库位 `zone_code/pick_order/capacity` 与容量校验；上架 `BALANCED/FIXED/EMPTY` 策略；多包裹合单 `SHP-*` 与 `shipment_packages`；轨迹事件 `PICKED_UP/IN_TRANSIT/OUT_FOR_DELIVERY/DELIVERED/EXCEPTION`；装车计划 `LP-*` 创建/分配/发车/运费结算（借 6601 / 贷 2202） | `src/backend/src/warehouse.js`、`packing.js`；路由 `/api/warehouse/packages/consolidate`、`/api/warehouse/shipments/:id/tracking`、`/api/warehouse/load-plans*` | `v081-workflow.test.js`（2 项）、`v081-server.test.js`；MySQL 集成测试覆盖 |
+| 生产：换型矩阵、并行机任务级分配、委外阶梯价与损耗定额 | `setup_matrices` 按机台上一任务组→当前组查表（同组 0 换型、缺省回退路线 `setup_minutes`）；并行机逐机台试排取最早完工并写回 `production_operations.machine_no`；`subcontract_price_tiers` 按数量匹配最高阶梯价；`loss_rate_percent` 计算组件 `loss_quantity` | `src/backend/src/production-advanced.js`、`validation.js`；路由 `/api/production/setup-matrices`、`/api/production/subcontract-price-tiers` | `v081-production.test.js`（2 项）、`v081-server.test.js`；MySQL 集成测试覆盖 |
+| 财务：法定申报表/纳税调整/递延所得税、外币货币性/非货币性/报表折算、合并跨账簿/权益/未实现损益/NCI、重估追溯折旧/减值转回、EQC 细分 | `getTaxReturn` 输出 `statutoryReturns`（增值税/附加税/所得税）与 `taxAdjustments`（永久性差异/研发加计扣除/弥补亏损），`accruePeriodTaxes` 按 `deferredTaxCents` 计提 2226/1811；`getFxExposure` 区分货币性/非货币性；`translateStatements` 三率折算与差额过账；`getConsolidationReport` 支持 `ledgerIds`、`unrealizedProfitCents/equityInvestmentCents`、`ownership_percent` 少数股东权益；`revalueFixedAsset` 追溯折旧；`reverseFixedAssetImpairment` 借 1603 / 贷 6701；`getCashFlowIndirect` `cashEquivalents` 细分 | `src/backend/src/finance-advanced.js`、`finance-deep.js`；路由 `/api/finance/fx-exposure`、`/api/finance/translation-statements`、`/api/finance/fixed-assets/:id/reverse-impairment`、`/api/finance/tax/return`、`/api/finance/reports/consolidation` | `v081-finance.test.js`（4 项）、`v081-server.test.js`；MySQL 集成测试覆盖 |
+| 平台：`ORG` 单据级过滤与层级汇总、可配置字段权限策略/写限制、审批公式引擎、审批回写与生产订单接入、审计链/归档 | 订单 `org_unit_id` 与 `resolveOrgScope`（组织+下级）过滤、`getOrgHierarchySummary` `direct/rollup/totals`；`field_permission_policies` 驱动读取掩码与写入拦截 403；审批公式 `expr`（`&&/||/!/and/or/not`、比较/算术、`contains/in/len` 白名单）；`decideApprovalRequest` 回写采购/销售/生产订单 `approval_status`，驳回置 `CANCELLED`；`writeAuditLog` SHA-256 链、`verifyAuditChain`、`archiveAuditLogs` 区间归档 | `src/backend/src/platform.js`、`operations.js`、`server.js`；路由 `/api/platform/field-permission-policies`、`/api/platform/org-summary`、`/api/audit/verify`、`/api/audit/archives` | `v081-platform.test.js`（4 项）、`v081-server.test.js`；MySQL 集成测试覆盖 |
+| MRP：调拨在途/每日上限分桶、优先级冲突消解、自动 firm 队列重排、能力均衡优先级权重、预测版本对比与分组织、what-if 差异明细与敏感性 | `item_sources.transfer_transit_days/max_transfer_per_day` 与按日拆桶（`transferSplitCount`/`inTransitTransferCount`）；多来源顺序扣减与回退（`transferPriorityConflictCount`）；自动 firm 后按收料日/下达日重排 `queue_seq`（`refirmedCount`）；`capacityPriorityWeight` + `itemPriorities` 加权分配；`getForecastAccuracy` `byVersion/byOrgUnit`；`runMrp({scopeOrgUnitIds})`；what-if `deltas/differenceDetails/sensitivity` | `src/backend/src/mrp.js`、`server.js`；路由 `/api/mrp/runs`、`/api/mrp/forecast-accuracy`、`/api/mrp/what-if` | `v081-mrp.test.js`（3 项）、`v081-server.test.js`；MySQL 集成测试覆盖 |
+| 退供应商：税额尾差手工调整、红字发票作废流转、换货逐行核销与超换货拦截、索赔单与绩效/准入联动 | `reverseSupplierReturnInvoice` 支持 `taxAdjustmentCents` 并落库；`voidPurchaseInvoiceReversal` 反向凭证 借 1405+2223 / 贷 2203、`status='VOIDED'`、恢复 `reversed_quantity` 与子账；`receivePurchaseOrder` 按退货行累计 `replaced_quantity`、超换货 409 `REPLACEMENT_OVER_RETURN`；`supplier_claims` 创建/审批（借 2203 / 贷 6601）/驳回，`getSupplierPerformance` 计入索赔扣分与 `admissionStatus`/`autoSuspend` | `src/backend/src/purchasing.js`、`operations.js`；路由 `/api/quality/purchase-invoice-reversals/:id/void`、`/api/quality/supplier-claims*`、`/api/quality/supplier-performance/evaluate` | `v081-purchasing.test.js`（3 项）、`v081-server.test.js`；MySQL 集成测试覆盖 |
+| 其他：前端登录页、审计归档/防篡改链 | 前端 `LoginPage`（令牌登录/演示令牌/退出登录）与「深化 IV（v0.8.1）」页面；审计哈希链与 `audit_archives` 归档 | `src/frontend/src/main.jsx`、`styles.css`；`platform.js` | `v081-server.test.js`、`v081-platform.test.js`；`npm run build` 通过 |
+
+### 11.2 数据与测试结果
+
+- **数据库**：V010 追加 8 张新表（`setup_matrices/subcontract_price_tiers/load_plans/shipment_packages/shipment_tracking_events/field_permission_policies/audit_archives/supplier_claims`）+ 31 个既有表新增列 + 11 个索引（含 `uniq_setup_matrices/uniq_subcontract_price_tiers/uniq_shipment_packages`）+ 科目 `6601/1811/2226` + 凭证类型 `LF/DT` + 字段权限策略 4 条；`init.sql`/`seed-config.sql` 同步；V001–V009 未改写；`db.js` 迁移白名单加入 `V010`。
+- **SQLite 全量**：`npm test` 共 **136 项：135 通过、1 跳过（MySQL 集成测试按设计跳过）、0 失败**；新增测试文件：`v081-workflow.test.js`（2）、`v081-production.test.js`（2）、`v081-finance.test.js`（4）、`v081-platform.test.js`（4）、`v081-mrp.test.js`（3）、`v081-purchasing.test.js`（3）、`v081-server.test.js`（2）；`migration.test.js` 扩展 V001–V010 断言；`v080-platform.test.js` 掩码调用补 `await`。
+- **MySQL 8.0 实机**：本机 MySQL 8.0.33，重建 `erp_agent_test` 后执行 `npm run test:mysql`，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 8.6s；覆盖 V001–V010 迁移、V010 8 表/31 列/11 索引/种子、v0.4.x–v0.8.0 回归及 v0.8.1 全部主要流程，最终试算平衡。
+- **升级验证**：`erp_agent_upgrade_test` 导入 v0.8.0 发布版 `init.sql`（V001–V009、119 表、科目 38，含自定义数据），执行 `initializeDatabase()` 后升级为 V001–V010、**表 119 → 127**（+8 新表）、科目 38 → **41**（+3）、凭证类型 2、字段权限策略 4、11 个索引到位，自定义数据保留；SQLite 临时库 V009（120 表）→ V010（128 表）同样通过。
+- **构建**：`npm run build` 通过（`dist/assets/index-*.js` 约 529 kB，gzip 约 134 kB）。
+
+### 11.3 仍未完整实现（保留声明）
+
+- **仓储**：波次为 `LOCATION/ZONE/SERPENTINE` 确定性排序（非路径最优求解，无行走距离矩阵）；上架为 `BALANCED/FIXED/EMPTY` 启发式（容量 0 视为不限）；装车计划无车辆体积/重量校验、多段运输与运费分摊。
+- **生产**：换型矩阵仅按机台上一任务组顺序相关（无颜色/清洗二级属性与跨工作中心换型）；并行机为逐工序最早完工贪心（非全局优化）；委外阶梯价按数量匹配单阶梯（无协议价/有效期/币种），损耗为统一损耗率。
+- **财务**：法定申报表为结构化 JSON（非税局标准报文）；递延所得税按传入 `deferredTaxCents` 计提（未按暂时性差异明细自动计算）；外币报表折算为简化三率法（未按科目/币种细分，未分摊折算差额至少数股东权益）；合并报表为 `ledgerIds` 汇总 + 参数化抵消（未自动识别内部交易/逐笔对账/递延税抵消）；重估追溯按已使用月数比例（未重述以前年度折旧费用）；减值转回上限为已计提减值与可折旧成本；间接法营运资本按科目类型近似。
+- **平台**：`ORG` 过滤覆盖采购/销售/生产订单与 MRP 销售需求（库存/凭证/报表未按组织过滤）；字段权限覆盖主数据读取掩码与写入拦截（未覆盖全部实体与导出/报表字段）；审批公式为受限表达式语言（无脚本执行/扩展函数）；审批回写不自动触发下达/释放等业务动作；审计链为应用层 SHA-256 链（非外部 WORM/签名），归档保留源日志。
+- **MRP**：调拨仅每日上限分桶（无车辆/运力总量与拼载）；多级调拨冲突为顺序扣减回退（非全局优化/跨链合并）；自动 firm 队列重排仅按日期排序；能力均衡权重为贪心排序；预测版本对比为同口径 MAPE 汇总；分组织分析仅按销售订单 `org_unit_id`；what-if 差异按聚合键比较（各 100 条上限）、敏感性为覆盖参数简单平均。
+- **退供应商**：税额尾差为单次手工调整（±1000 元内）；红字作废为反向凭证 + 恢复数量/子账（无跨期作废与重新开具）；换货按物料累计核销（无批次级）；索赔为单级审批，准入联动为状态标记与自动停用（未与授标/询报价自动拦截）。
+- **其他**：前端登录为本地令牌（`localStorage`，无会话过期/刷新令牌）；无备份/高可用/多租户。

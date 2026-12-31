@@ -21,7 +21,7 @@ test('V001 database upgrades to latest schema without losing transactions and se
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009', 'V010']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -172,6 +172,45 @@ test('V001 database upgrades to latest schema without losing transactions and se
     assert.equal(Number(v9Mappings.rows[0].count), 3);
     const v9Groups = await db.query('SELECT COUNT(*) AS count FROM item_groups');
     assert.ok(Number(v9Groups.rows[0].count) >= 2);
+
+    // ---- V010 (v0.8.1): 8 new tables, boundary columns, 11 indexes, accounts, voucher types and field policies ----
+    const v10TableNames = ['setup_matrices','subcontract_price_tiers','load_plans','shipment_packages','shipment_tracking_events','field_permission_policies','audit_archives','supplier_claims'];
+    const v10Tables = await db.query(`SELECT name FROM sqlite_master WHERE type='table' AND name IN (${v10TableNames.map((n) => `'${n}'`).join(',')}) ORDER BY name`);
+    assert.equal(v10Tables.rows.length, 8);
+    const v10Columns = [
+      ['warehouse_locations', ['zone_code', 'pick_order', 'capacity']],
+      ['warehouse_waves', ['strategy']],
+      ['items', ['setup_group']],
+      ['subcontract_orders', ['loss_rate_percent']],
+      ['subcontract_order_components', ['loss_quantity']],
+      ['companies', ['ownership_percent']],
+      ['purchase_orders', ['org_unit_id']],
+      ['sales_orders', ['org_unit_id']],
+      ['production_orders', ['org_unit_id', 'approval_status']],
+      ['production_operations', ['machine_no']],
+      ['item_sources', ['transfer_transit_days', 'max_transfer_per_day']],
+      ['purchase_invoice_reversals', ['status', 'tax_adjustment_cents', 'voided_at', 'void_voucher_id', 'void_reason', 'updated_at']],
+      ['supplier_return_lines', ['replaced_quantity']],
+      ['shipments', ['load_plan_id', 'freight_cost_cents', 'freight_settled_flag']],
+      ['audit_logs', ['prev_hash', 'entry_hash']],
+      ['fixed_assets', ['revaluation_date', 'accumulated_at_revaluation_cents']],
+      ['mrp_proposals', ['priority', 'queue_seq']],
+    ];
+    for (const [table, columns] of v10Columns) {
+      const actual = (await db.query(`PRAGMA table_info(${table})`)).rows.map((row) => row.name);
+      for (const column of columns) assert.ok(actual.includes(column), `缺少 V010 列 ${table}.${column}`);
+    }
+    const v10Indexes = (await db.query("SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN ('uniq_setup_matrices','uniq_subcontract_price_tiers','idx_load_plans_status','uniq_shipment_packages','idx_shipment_tracking_events_shipment','idx_field_permission_policies_entity','idx_audit_archives_range','idx_supplier_claims_supplier','idx_purchase_orders_org','idx_sales_orders_org','idx_production_orders_org') ORDER BY name")).rows;
+    assert.equal(v10Indexes.length, 11);
+    assert.match(v10Indexes.find((row) => row.name === 'uniq_setup_matrices').sql, /UNIQUE/i);
+    assert.match(v10Indexes.find((row) => row.name === 'uniq_subcontract_price_tiers').sql, /UNIQUE/i);
+    assert.match(v10Indexes.find((row) => row.name === 'uniq_shipment_packages').sql, /UNIQUE/i);
+    const v10Accounts = await db.query("SELECT COUNT(*) AS count FROM gl_accounts WHERE account_code IN ('6601','1811','2226')");
+    assert.equal(Number(v10Accounts.rows[0].count), 3);
+    const v10DocTypes = await db.query("SELECT COUNT(*) AS count FROM finance_document_types WHERE document_type_code IN ('LF','DT')");
+    assert.equal(Number(v10DocTypes.rows[0].count), 2);
+    const v10Policies = await db.query('SELECT COUNT(*) AS count FROM field_permission_policies');
+    assert.equal(Number(v10Policies.rows[0].count), 4);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });

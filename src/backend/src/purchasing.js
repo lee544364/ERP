@@ -585,7 +585,13 @@ export async function reverseSupplierReturnInvoice(returnId, input = {}) {
     });
     const subtotalCents = computed.reduce((sum, entry) => sum + entry.subtotalCents, 0);
     if (!(subtotalCents > 0)) fail(409, 'RETURN_AMOUNT_ZERO', '退供应商金额为零，无需红冲');
-    const taxCents = computed.reduce((sum, entry) => sum + entry.taxCents, 0);
+    const computedTaxCents = computed.reduce((sum, entry) => sum + entry.taxCents, 0);
+    // Manual tax tail-difference adjustment (V010): allow the operator to align the red-letter VAT with the
+    // actual red invoice when rounding leaves a 1-2 cent difference. The adjustment must keep tax non-negative.
+    const taxAdjustmentCents = Math.round(Number(input.taxAdjustmentCents ?? 0) || 0);
+    if (taxAdjustmentCents !== 0 && Math.abs(taxAdjustmentCents) > 100000) fail(400, 'INVALID_TAX_ADJUSTMENT', '税额尾差调整金额超出允许范围');
+    const taxCents = computedTaxCents + taxAdjustmentCents;
+    if (taxCents < 0) fail(409, 'INVALID_TAX_ADJUSTMENT', '税额尾差调整后红冲税额不能为负数');
     const amountCents = subtotalCents + taxCents;
     if (Number(prior[0].amount) + amountCents > Number(invoice.amount_cents) + 0.0001) {
       fail(409, 'REVERSAL_OVER_INVOICE', '红冲金额超过采购发票金额');
@@ -602,12 +608,12 @@ export async function reverseSupplierReturnInvoice(returnId, input = {}) {
     if (taxCents > 0) journalLines.push({ line_no: 3, account_code: '2223', account_name: '应交税费-进项税额转出', side: 'CREDIT', amountCents: taxCents });
     const voucher = await postJournal(tx, {
       eventType: 'PURCHASE_RETURN_TAX', sourceType: 'PURCHASE_INVOICE_REVERSAL', sourceId: numericSourceId(), amountCents,
-      summary: `退供应商红冲 ${reversalNo} / 发票 ${invoice.invoice_no}${redInvoiceNo ? ` / 红字发票 ${redInvoiceNo}` : ''}`, date: reversalDate, journalLines,
+      summary: `退供应商红冲 ${reversalNo} / 发票 ${invoice.invoice_no}${redInvoiceNo ? ` / 红字发票 ${redInvoiceNo}` : ''}${taxAdjustmentCents !== 0 ? ` / 税额尾差调整 ${taxAdjustmentCents}` : ''}`, date: reversalDate, journalLines,
     });
     const now = utcNow();
     const insertion = await tx.query(
-      'INSERT INTO purchase_invoice_reversals (reversal_no, invoice_id, return_id, subtotal_cents, tax_cents, amount_cents, voucher_id, reversal_date, red_invoice_no, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [reversalNo, invoice.id, record.id, subtotalCents, taxCents, amountCents, voucher.id, reversalDate, redInvoiceNo, now],
+      'INSERT INTO purchase_invoice_reversals (reversal_no, invoice_id, return_id, subtotal_cents, tax_cents, amount_cents, tax_adjustment_cents, voucher_id, reversal_date, red_invoice_no, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [reversalNo, invoice.id, record.id, subtotalCents, taxCents, amountCents, taxAdjustmentCents, voucher.id, reversalDate, redInvoiceNo, now],
     );
     for (const entry of computed) {
       await tx.query(
@@ -628,11 +634,150 @@ export async function reverseSupplierReturnInvoice(returnId, input = {}) {
     const reversedQuantity = computed.reduce((sum, entry) => sum + entry.quantity, 0);
     return {
       reversalId: Number(insertion.insertId), reversalNo, invoiceId: Number(invoice.id), invoiceNo: invoice.invoice_no,
-      returnId: Number(record.id), returnNo: record.return_no, subtotalCents, taxCents, amountCents,
+      returnId: Number(record.id), returnNo: record.return_no, subtotalCents, taxCents, computedTaxCents, taxAdjustmentCents, amountCents,
       voucherNo: voucher.voucher_no, subledgerOpenCents, reversalDate, redInvoiceNo,
       lines: computed.map((entry) => ({ returnLineId: Number(entry.line.id), itemId: Number(entry.line.item_id), quantity: entry.quantity, subtotalCents: entry.subtotalCents, taxCents: entry.taxCents, amountCents: entry.amountCents })),
       fullyReversed: roundQuantity(remainingTotal - reversedQuantity) <= EPSILON,
       remainingQuantity: roundQuantity(remainingTotal - reversedQuantity),
+    };
+  });
+}
+
+/**
+ * Void a posted red-letter invoice reversal (红字发票作废): posts the opposite voucher, restores the return
+ * lines' reversed quantity and re-opens the supplier subledger item.
+ */
+export async function voidPurchaseInvoiceReversal(reversalId, input = {}) {
+  return db.transaction(async (tx) => {
+    const reversals = await rows(tx, `SELECT * FROM purchase_invoice_reversals WHERE id=?${lockClause()}`, [reversalId]);
+    if (!reversals.length) fail(404, 'REVERSAL_NOT_FOUND', '红字发票记录不存在');
+    const reversal = reversals[0];
+    if (reversal.status === 'VOIDED') fail(409, 'REVERSAL_ALREADY_VOIDED', '红字发票已作废，不能重复作废');
+    if (reversal.status !== 'POSTED') fail(409, 'REVERSAL_NOT_POSTED', '只有已过账的红字发票可以作废');
+    const voidDate = input.voidDate ?? utcDate();
+    assertIsoDate(voidDate, 'INVALID_VOID_DATE', '作废日期');
+    const reason = input.reason === undefined || input.reason === null ? null : String(input.reason).trim();
+    const subtotalCents = Number(reversal.subtotal_cents ?? 0);
+    const taxCents = Number(reversal.tax_cents ?? 0);
+    const amountCents = Number(reversal.amount_cents ?? 0);
+    const journalLines = [
+      { line_no: 1, account_code: '1405', account_name: '库存商品', side: 'DEBIT', amountCents: subtotalCents },
+    ];
+    let lineNo = 2;
+    if (taxCents > 0) journalLines.push({ line_no: lineNo++, account_code: '2223', account_name: '应交税费-进项税额转出', side: 'DEBIT', amountCents: taxCents });
+    journalLines.push({ line_no: lineNo++, account_code: '2203', account_name: '应付账款', side: 'CREDIT', amountCents });
+    const voucher = await postJournal(tx, {
+      eventType: 'PURCHASE_RETURN_TAX_VOID', sourceType: 'PURCHASE_INVOICE_REVERSAL_VOID', sourceId: numericSourceId(), amountCents,
+      summary: `红字发票作废 ${reversal.reversal_no}${reason ? `：${reason}` : ''}`, date: voidDate, journalLines,
+    });
+    const now = utcNow();
+    await tx.query("UPDATE purchase_invoice_reversals SET status='VOIDED', voided_at=?, void_voucher_id=?, void_reason=?, updated_at=? WHERE id=?",
+      [now, voucher.id, reason, now, reversalId]);
+    const lines = await rows(tx, 'SELECT * FROM purchase_invoice_reversal_lines WHERE reversal_id=?', [reversalId]);
+    let restoredQuantity = 0;
+    for (const line of lines) {
+      const quantity = Number(line.quantity ?? 0);
+      await tx.query('UPDATE supplier_return_lines SET reversed_quantity=CASE WHEN reversed_quantity > ? THEN reversed_quantity - ? ELSE 0 END WHERE id=?', [quantity, quantity, line.supplier_return_line_id]);
+      restoredQuantity = roundQuantity(restoredQuantity + quantity);
+    }
+    const subledgers = await rows(tx, `SELECT * FROM subledger_items WHERE party_type='SUPPLIER' AND document_type_code='KR' AND document_id=?${lockClause()}`, [reversal.invoice_id]);
+    let subledgerOpenCents = null;
+    if (subledgers.length) {
+      const item = subledgers[0];
+      const nextOpen = Number(item.open_amount_cents) + amountCents;
+      await tx.query('UPDATE subledger_items SET open_amount_cents=?, status=?, updated_at=? WHERE id=?', [nextOpen, 'OPEN', now, item.id]);
+      subledgerOpenCents = nextOpen;
+    }
+    return {
+      reversalId: Number(reversalId), reversalNo: reversal.reversal_no, status: 'VOIDED', voidDate, reason,
+      voidVoucherId: voucher.id, voidVoucherNo: voucher.voucher_no, restoredQuantity, subledgerOpenCents,
+    };
+  });
+}
+
+// ---- Supplier claims (索赔单) and admission linkage (V010) -----------------------------------------------------
+
+export async function createSupplierClaim(input, actor = null) {
+  return db.transaction(async (tx) => {
+    const suppliers = await rows(tx, 'SELECT id, code FROM suppliers WHERE id=? AND active_flag=1', [input.supplierId]);
+    if (!suppliers.length) fail(400, 'SUPPLIER_NOT_FOUND', '供应商不存在或已停用');
+    const amountCents = input.amountCents !== undefined && input.amountCents !== null
+      ? Math.round(Number(input.amountCents))
+      : Math.round(Number(input.amount ?? 0) * 100);
+    if (!(amountCents > 0)) fail(400, 'INVALID_CLAIM_AMOUNT', '索赔金额必须大于零');
+    const reason = String(input.reason ?? '').trim();
+    if (reason.length < 2) fail(400, 'CLAIM_REASON_REQUIRED', '索赔原因不能为空');
+    const claimType = String(input.claimType ?? 'QUALITY').trim().toUpperCase();
+    if (!['QUALITY', 'DELAY', 'PRICE', 'OTHER'].includes(claimType)) fail(400, 'INVALID_CLAIM_TYPE', '索赔类型只能是 QUALITY、DELAY、PRICE 或 OTHER');
+    if (input.returnId) {
+      const returns = await rows(tx, 'SELECT id, supplier_id FROM supplier_returns WHERE id=?', [input.returnId]);
+      if (!returns.length) fail(404, 'SUPPLIER_RETURN_NOT_FOUND', '退供应商单不存在');
+      if (Number(returns[0].supplier_id) !== Number(input.supplierId)) fail(400, 'CLAIM_RETURN_SUPPLIER_MISMATCH', '索赔供应商与退货单供应商不一致');
+    }
+    if (input.inspectionLotId) {
+      const lots = await rows(tx, 'SELECT id FROM inspection_lots WHERE id=?', [input.inspectionLotId]);
+      if (!lots.length) fail(404, 'INSPECTION_LOT_NOT_FOUND', '检验批不存在');
+    }
+    const now = utcNow();
+    const claimNo = documentNo('SCL');
+    const result = await tx.query(
+      `INSERT INTO supplier_claims (claim_no, supplier_id, return_id, inspection_lot_id, claim_type, amount_cents, reason, status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)`,
+      [claimNo, input.supplierId, input.returnId ?? null, input.inspectionLotId ?? null, claimType, amountCents, reason, actor?.username ?? input.createdBy ?? 'system', now, now],
+    );
+    return {
+      id: Number(result.insertId), claimNo, supplierId: Number(input.supplierId), supplierCode: suppliers[0].code,
+      returnId: input.returnId ? Number(input.returnId) : null, inspectionLotId: input.inspectionLotId ? Number(input.inspectionLotId) : null,
+      claimType, amountCents, reason, status: 'OPEN',
+    };
+  });
+}
+
+export async function listSupplierClaims({ supplierId, status } = {}) {
+  const conditions = [];
+  const parameters = [];
+  if (supplierId) { conditions.push('c.supplier_id=?'); parameters.push(Number(supplierId)); }
+  if (status) { conditions.push('c.status=?'); parameters.push(String(status).toUpperCase()); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  return (await db.query(`SELECT c.*, s.code AS supplier_code, s.name AS supplier_name, v.voucher_no
+    FROM supplier_claims c JOIN suppliers s ON s.id=c.supplier_id LEFT JOIN vouchers v ON v.id=c.voucher_id
+    ${where} ORDER BY c.id DESC LIMIT 300`, parameters)).rows;
+}
+
+export async function decideSupplierClaim(claimId, input = {}, actor = null) {
+  return db.transaction(async (tx) => {
+    const claims = await rows(tx, `SELECT * FROM supplier_claims WHERE id=?${lockClause()}`, [claimId]);
+    if (!claims.length) fail(404, 'SUPPLIER_CLAIM_NOT_FOUND', '索赔单不存在');
+    const claim = claims[0];
+    if (claim.status !== 'OPEN') fail(409, 'CLAIM_NOT_OPEN', '索赔单已处理，不能重复审批');
+    const decision = String(input.decision ?? 'APPROVE').toUpperCase();
+    if (!['APPROVE', 'REJECT'].includes(decision)) fail(400, 'INVALID_CLAIM_DECISION', '索赔审批决定只能是 APPROVE 或 REJECT');
+    const now = utcNow();
+    const decidedBy = input.approvedBy ?? actor?.username ?? 'system';
+    if (decision === 'REJECT') {
+      await tx.query("UPDATE supplier_claims SET status='REJECTED', approved_by=?, approved_at=?, updated_at=? WHERE id=?", [decidedBy, now, now, claimId]);
+      return { id: Number(claimId), claimNo: claim.claim_no, status: 'REJECTED', approvedBy: decidedBy, approvedAt: now, voucherId: null, voucherNo: null };
+    }
+    const amountCents = Number(claim.amount_cents ?? 0);
+    let voucherId = null;
+    let voucherNo = null;
+    if (amountCents > 0) {
+      const voucher = await postJournal(tx, {
+        eventType: 'SUPPLIER_CLAIM', sourceType: 'SUPPLIER_CLAIM', sourceId: claim.id, amountCents,
+        summary: `供应商索赔 ${claim.claim_no}`, date: input.approvedDate ?? utcDate(),
+        journalLines: [
+          { line_no: 1, account_code: '2203', account_name: '应付账款', side: 'DEBIT', amountCents },
+          { line_no: 2, account_code: '6601', account_name: '销售费用', side: 'CREDIT', amountCents },
+        ],
+      });
+      voucherId = voucher.id;
+      voucherNo = voucher.voucher_no;
+    }
+    await tx.query("UPDATE supplier_claims SET status='APPROVED', approved_by=?, approved_at=?, voucher_id=?, updated_at=? WHERE id=?",
+      [decidedBy, now, voucherId, now, claimId]);
+    return {
+      id: Number(claimId), claimNo: claim.claim_no, status: 'APPROVED', approvedBy: decidedBy, approvedAt: now,
+      voucherId, voucherNo, amountCents,
     };
   });
 }
@@ -655,7 +800,7 @@ export async function listSupplierReturns() {
  * Supplier performance scorecard (V009): aggregates receipts, returns, invoice price holds, inspection rejections
  * and invoice reversals within a date range and derives a 0-100 score plus a letter grade per supplier.
  */
-export async function getSupplierPerformance({ from = null, to = null } = {}) {
+export async function getSupplierPerformance({ from = null, to = null, autoSuspend = false } = {}) {
   const toDate = to ?? utcDate();
   const fromDate = from ?? `${toDate.slice(0, 4)}-01-01`;
   assertIsoDate(fromDate, 'INVALID_PERFORMANCE_RANGE', '绩效统计起始日期');
@@ -675,6 +820,11 @@ export async function getSupplierPerformance({ from = null, to = null } = {}) {
     FROM purchase_invoices WHERE status='POSTED' AND invoice_date>=? AND invoice_date<=? GROUP BY supplier_id`, [fromDate, toDate])).rows;
   const reversals = (await db.query(`SELECT s.supplier_id, COUNT(*) AS reversal_count, COALESCE(SUM(r.amount_cents), 0) AS reversal_amount_cents
     FROM purchase_invoice_reversals r JOIN supplier_returns s ON s.id=r.return_id WHERE r.created_at>=? AND r.created_at<=? GROUP BY s.supplier_id`, [fromDate, `${toDate} 23:59:59`])).rows;
+  const claims = (await db.query(`SELECT supplier_id, COUNT(*) AS claim_count,
+    COALESCE(SUM(CASE WHEN status='OPEN' THEN 1 ELSE 0 END), 0) AS open_claim_count,
+    COALESCE(SUM(CASE WHEN status='APPROVED' THEN 1 ELSE 0 END), 0) AS approved_claim_count,
+    COALESCE(SUM(CASE WHEN status='APPROVED' THEN amount_cents ELSE 0 END), 0) AS claim_amount_cents
+    FROM supplier_claims WHERE substr(created_at, 1, 10)>=? AND substr(created_at, 1, 10)<=? GROUP BY supplier_id`, [fromDate, toDate])).rows;
   const bySupplier = (list) => new Map(list.map((row) => [Number(row.supplier_id), row]));
   const receiptMap = bySupplier(receipts);
   const returnMap = bySupplier(returns);
@@ -682,6 +832,7 @@ export async function getSupplierPerformance({ from = null, to = null } = {}) {
   const rejectionMap = bySupplier(rejections);
   const invoiceMap = bySupplier(invoices);
   const reversalMap = bySupplier(reversals);
+  const claimMap = bySupplier(claims);
   const result = suppliers.map((supplier) => {
     const receiptValueCents = Number(receiptMap.get(Number(supplier.id))?.receipt_value_cents ?? 0);
     const returnValueCents = Number(returnMap.get(Number(supplier.id))?.return_value_cents ?? 0);
@@ -691,13 +842,21 @@ export async function getSupplierPerformance({ from = null, to = null } = {}) {
     const invoiceCount = Number(invoiceMap.get(Number(supplier.id))?.invoice_count ?? 0);
     const varianceCount = Number(invoiceMap.get(Number(supplier.id))?.variance_invoice_count ?? 0);
     const reversalCount = Number(reversalMap.get(Number(supplier.id))?.reversal_count ?? 0);
+    const claimCount = Number(claimMap.get(Number(supplier.id))?.claim_count ?? 0);
+    const openClaimCount = Number(claimMap.get(Number(supplier.id))?.open_claim_count ?? 0);
+    const approvedClaimCount = Number(claimMap.get(Number(supplier.id))?.approved_claim_count ?? 0);
+    const claimAmountCents = Number(claimMap.get(Number(supplier.id))?.claim_amount_cents ?? 0);
     const returnRate = receiptValueCents > 0 ? returnValueCents / receiptValueCents : 0;
     const qualityPenalty = Math.min(40, returnRate * 100 * 4);
     const rejectionPenalty = Math.min(20, rejectionCount * 5);
     const holdPenalty = Math.min(15, holdCount * 3);
     const variancePenalty = Math.min(10, varianceCount * 2);
-    const score = Math.max(0, Math.round((100 - qualityPenalty - rejectionPenalty - holdPenalty - variancePenalty) * 10) / 10);
+    const claimPenalty = Math.min(10, approvedClaimCount * 3 + openClaimCount * 2);
+    const score = Math.max(0, Math.round((100 - qualityPenalty - rejectionPenalty - holdPenalty - variancePenalty - claimPenalty) * 10) / 10);
     const grade = score >= 90 ? 'A' : score >= 75 ? 'B' : score >= 60 ? 'C' : 'D';
+    // Admission linkage (V010): grade D or unresolved open claims suspend the supplier; approved claims put it on review.
+    const admissionStatus = grade === 'D' || openClaimCount > 0 ? 'SUSPENDED' : approvedClaimCount > 0 ? 'REVIEW' : 'QUALIFIED';
+    const recommendation = admissionStatus === 'QUALIFIED' ? (grade === 'A' ? 'PREFERRED' : grade === 'B' ? 'APPROVED' : 'CONDITIONAL') : admissionStatus === 'REVIEW' ? 'CONDITIONAL' : 'SUSPENDED';
     return {
       supplierId: Number(supplier.id), supplierCode: supplier.code, supplierName: supplier.name, activeFlag: Number(supplier.active_flag),
       receiptCount: Number(receiptMap.get(Number(supplier.id))?.receipt_count ?? 0), receiptValueCents,
@@ -705,8 +864,25 @@ export async function getSupplierPerformance({ from = null, to = null } = {}) {
       holdCount, rejectionCount, invoiceCount,
       invoiceAmountCents: Number(invoiceMap.get(Number(supplier.id))?.invoice_amount_cents ?? 0),
       varianceInvoiceCount: varianceCount, reversalCount,
+      claimCount, openClaimCount, approvedClaimCount, claimAmountCents,
+      admissionStatus, recommendation,
       score, grade,
     };
   }).sort((left, right) => right.score - left.score || left.supplierCode.localeCompare(right.supplierCode));
-  return { from: fromDate, to: toDate, supplierCount: result.length, suppliers: result };
+  let suspendedSuppliers = [];
+  if (autoSuspend) {
+    const targets = result.filter((entry) => entry.admissionStatus === 'SUSPENDED' && entry.activeFlag === 1);
+    if (targets.length) {
+      const now = utcNow();
+      await db.transaction(async (tx) => {
+        for (const target of targets) await tx.query('UPDATE suppliers SET active_flag=0, updated_at=? WHERE id=? AND active_flag=1', [now, target.supplierId]);
+      });
+      suspendedSuppliers = targets.map((entry) => ({ supplierId: entry.supplierId, supplierCode: entry.supplierCode, supplierName: entry.supplierName }));
+      for (const target of targets) target.activeFlag = 0;
+    }
+  }
+  return {
+    from: fromDate, to: toDate, supplierCount: result.length, suppliers: result,
+    suspendedSuppliers, autoSuspendApplied: Boolean(autoSuspend && suspendedSuppliers.length > 0), suspendedCount: suspendedSuppliers.length,
+  };
 }

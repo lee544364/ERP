@@ -37,7 +37,7 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   await database.initializeDatabase();
   const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
   const versions = migrations.rows.map((row) => row.version);
-  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
+  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009', 'V010']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
   assert.equal(database.dbClient, 'mysql');
 
   // V006 schema additions (review fixes) must be present after migration.
@@ -201,6 +201,51 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.equal(Number(v9SeedRow.doc_types), 6, '缺少 V009 凭证类型 CR/SV/IM/RV/ST/IT');
   assert.equal(Number(v9SeedRow.mappings), 3, '缺少 V009 科目映射 SUBCONTRACT_RETURN/SUBCONTRACT_SETTLEMENT/ASSET_IMPAIRMENT');
   assert.ok(Number(v9SeedRow.item_groups) >= 2, '缺少 V009 物料组种子 GRP-STD/GRP-FAST');
+
+  // V010 schema additions (v0.8.1): 8 new tables, boundary columns, 11 indexes, accounts, voucher types and field policies.
+  const v10Tables = ['setup_matrices', 'subcontract_price_tiers', 'load_plans', 'shipment_packages', 'shipment_tracking_events', 'field_permission_policies', 'audit_archives', 'supplier_claims'];
+  const v10TableRows = await db.query(
+    `SELECT TABLE_NAME AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (${v10Tables.map(() => '?').join(',')})`,
+    v10Tables,
+  );
+  const foundV10Tables = new Set(v10TableRows.rows.map((row) => row.table_name));
+  for (const table of v10Tables) assert.ok(foundV10Tables.has(table), `缺少 V010 表 ${table}`);
+  const v10ColumnPairs = [
+    ['warehouse_locations', 'zone_code'], ['warehouse_locations', 'pick_order'], ['warehouse_locations', 'capacity'],
+    ['warehouse_waves', 'strategy'], ['items', 'setup_group'], ['subcontract_orders', 'loss_rate_percent'],
+    ['subcontract_order_components', 'loss_quantity'], ['companies', 'ownership_percent'],
+    ['purchase_orders', 'org_unit_id'], ['sales_orders', 'org_unit_id'], ['production_orders', 'org_unit_id'], ['production_orders', 'approval_status'],
+    ['production_operations', 'machine_no'], ['item_sources', 'transfer_transit_days'], ['item_sources', 'max_transfer_per_day'],
+    ['purchase_invoice_reversals', 'status'], ['purchase_invoice_reversals', 'tax_adjustment_cents'], ['purchase_invoice_reversals', 'voided_at'],
+    ['purchase_invoice_reversals', 'void_voucher_id'], ['purchase_invoice_reversals', 'void_reason'], ['purchase_invoice_reversals', 'updated_at'],
+    ['supplier_return_lines', 'replaced_quantity'],
+    ['shipments', 'load_plan_id'], ['shipments', 'freight_cost_cents'], ['shipments', 'freight_settled_flag'],
+    ['audit_logs', 'prev_hash'], ['audit_logs', 'entry_hash'],
+    ['fixed_assets', 'revaluation_date'], ['fixed_assets', 'accumulated_at_revaluation_cents'],
+    ['mrp_proposals', 'priority'], ['mrp_proposals', 'queue_seq'],
+  ];
+  const v10ColumnRows = await db.query(
+    `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA=DATABASE() AND (TABLE_NAME, COLUMN_NAME) IN (${v10ColumnPairs.map(() => '(?,?)').join(',')})`,
+    v10ColumnPairs.flat(),
+  );
+  const foundV10Columns = v10ColumnRows.rows.map((row) => `${row.table_name}.${row.column_name}`).sort();
+  assert.deepEqual(foundV10Columns, v10ColumnPairs.map(([table, column]) => `${table}.${column}`).sort());
+  const v10IndexNames = ['uniq_setup_matrices', 'uniq_subcontract_price_tiers', 'idx_load_plans_status', 'uniq_shipment_packages',
+    'idx_shipment_tracking_events_shipment', 'idx_field_permission_policies_entity', 'idx_audit_archives_range', 'idx_supplier_claims_supplier',
+    'idx_purchase_orders_org', 'idx_sales_orders_org', 'idx_production_orders_org'];
+  const v10IndexRows = await db.query(
+    `SELECT DISTINCT INDEX_NAME AS index_name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND INDEX_NAME IN (${v10IndexNames.map(() => '?').join(',')})`,
+    v10IndexNames,
+  );
+  assert.equal(v10IndexRows.rows.length, v10IndexNames.length, 'V010 索引应全部存在');
+  const v10SeedRow = (await db.query(`SELECT
+      (SELECT COUNT(*) FROM gl_accounts WHERE account_code IN ('6601','1811','2226')) AS accounts,
+      (SELECT COUNT(*) FROM finance_document_types WHERE document_type_code IN ('LF','DT')) AS doc_types,
+      (SELECT COUNT(*) FROM field_permission_policies WHERE active_flag=1) AS field_policies`)).rows[0];
+  assert.equal(Number(v10SeedRow.accounts), 3, '缺少 V010 科目 6601/1811/2226');
+  assert.equal(Number(v10SeedRow.doc_types), 2, '缺少 V010 凭证类型 LF/DT');
+  assert.ok(Number(v10SeedRow.field_policies) >= 4, '缺少 V010 字段权限策略种子');
 
   const suffix = Date.now().toString().slice(-7);
   const warehouseId = await operations.createMaster('warehouses', { code: `W-MY-${suffix}`, name: 'MySQL 测试仓' });
@@ -1020,12 +1065,12 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   const v9OrgCrossCompany = (() => { try { platform.resolveDataScope(v9OrgAuth, 1); return null; } catch (error) { return error; } })();
   assert.equal(v9OrgCrossCompany?.code, 'DATA_SCOPE_VIOLATION');
   assert.equal(v9OrgCrossCompany?.status, 403);
-  const v9Masked = platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'customers', [{ id: 1, credit_limit_cents: 500000 }]);
+  const v9Masked = await platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'customers', [{ id: 1, credit_limit_cents: 500000 }]);
   assert.equal(v9Masked[0].credit_limit_cents, null);
   assert.deepEqual(v9Masked[0].maskedFields, ['credit_limit_cents']);
-  const v9SupplierMasked = platform.maskSensitiveFields({ username: 'plain', permissions: ['finance:read'] }, 'suppliers', [{ id: 1, tax_code_id: 3 }]);
+  const v9SupplierMasked = await platform.maskSensitiveFields({ username: 'plain', permissions: ['finance:read'] }, 'suppliers', [{ id: 1, tax_code_id: 3 }]);
   assert.equal(v9SupplierMasked[0].tax_code_id, null);
-  const v9Visible = platform.maskSensitiveFields({ username: 'fin', permissions: ['field:customers.creditLimit'] }, 'customers', [{ id: 1, credit_limit_cents: 500000 }]);
+  const v9Visible = await platform.maskSensitiveFields({ username: 'fin', permissions: ['field:customers.creditLimit'] }, 'customers', [{ id: 1, credit_limit_cents: 500000 }]);
   assert.equal(v9Visible[0].credit_limit_cents, 500000);
 
   await platform.createApprovalPolicy({ requestType: 'V9_AND', stepNo: 1, requiredRoleCode: 'ACCOUNTANT', approvalMode: 'AND', parallelGroup: 1 });
@@ -1139,6 +1184,143 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.equal(v9WhatIf.scenarioCount, 2);
   assert.deepEqual(v9WhatIf.scenarios.map((entry) => entry.name), ['基线', '有限产能']);
   assert.equal(Number((await db.query('SELECT COUNT(*) AS count FROM mrp_runs')).rows[0].count), v9RunCountBefore, 'what-if 不落库');
+
+  // ---- V010 (v0.8.1) flows on MySQL: setup matrix, subcontract tiers, load plans/tracking, finance, platform, claims ----
+  const v10SetupMatrix = await productionAdvanced.createSetupMatrix({ workCenterId: v9WorkCenter, fromGroup: 'COLOR-A', toGroup: 'COLOR-B', setupMinutes: 45 });
+  assert.equal(v10SetupMatrix.setupMinutes, 45);
+  const v10Matrices = await productionAdvanced.listSetupMatrices({ workCenterId: v9WorkCenter });
+  assert.ok(v10Matrices.some((entry) => entry.fromGroup === 'COLOR-A' && entry.toGroup === 'COLOR-B'));
+  const v10Tier = await productionAdvanced.createSubcontractPriceTier({ supplierId: 1, itemId: 1, minQuantity: 10, unitPriceCents: 500 });
+  assert.equal(v10Tier.unitPriceCents, 500);
+  const v10Tiers = await productionAdvanced.listSubcontractPriceTiers({ supplierId: 1, itemId: 1 });
+  assert.ok(v10Tiers.some((entry) => Number(entry.minQuantity) === 10 && Number(entry.unitPriceCents) === 500));
+
+  const v10ShipOrder = await operations.createSalesOrder({ customerId: v9ShipCustomer, warehouseId, lines: [{ itemId: v9ShipItem, quantity: 2, unitPrice: 20 }] });
+  const v10ShipLine = Number((await db.query('SELECT id FROM sales_order_lines WHERE order_id=? ORDER BY id', [v10ShipOrder])).rows[0].id);
+  const v10Package = await packing.packSalesOrder(v10ShipOrder, [{ lineId: v10ShipLine, quantity: 2 }]);
+  const v10Shipped = await packing.shipPackage(v10Package.packageId, { carrier: 'YTO', trackingNo: 'YTO-MY10' });
+  const v10LoadPlan = await packing.createLoadPlan({ carrier: '圆通', vehicleNo: '浙A88888', departureDate: todayText, shipmentIds: [v10Shipped.shipmentId] });
+  assert.equal(v10LoadPlan.shipments.length, 1);
+  const v10Dispatched = await packing.dispatchLoadPlan(v10LoadPlan.id);
+  assert.equal(v10Dispatched.status, 'DISPATCHED');
+  const v10Tracking = await packing.addShipmentTrackingEvent(v10Shipped.shipmentId, { status: 'DELIVERED', location: '客户仓库', description: 'MySQL 签收' });
+  assert.equal(v10Tracking.shipmentStatus, 'DELIVERED');
+  const v10Tracked = await packing.listShipmentTracking(v10Shipped.shipmentId);
+  assert.ok(v10Tracked.events.some((event) => event.status === 'DELIVERED'));
+  const v10Freight = await packing.settleLoadPlanFreight(v10LoadPlan.id, { freightCost: 50, date: todayText });
+  assert.equal(v10Freight.freightCostCents, 5000);
+  assert.match(v10Freight.voucherNo, /^JV-/);
+  const v10FreightLines = (await db.query('SELECT account_code, debit_cents, credit_cents FROM voucher_lines WHERE voucher_id=? ORDER BY line_no', [v10Freight.voucherId])).rows;
+  assert.deepEqual(v10FreightLines.map((line) => [line.account_code, Number(line.debit_cents), Number(line.credit_cents)]), [['6601', 5000, 0], ['2202', 0, 5000]]);
+
+  const v10Exposure = await financeAdvanced.getFxExposure({ periodCode: v7PeriodCode });
+  assert.equal(v10Exposure.nonMonetary.restatedAtClosingRate, false);
+  const v10Translated = await financeAdvanced.translateStatements({ periodCode: v7PeriodCode, closingRate: 7.2, averageRate: 7, historicalRate: 7.1 });
+  assert.equal(v10Translated.rates.closing, 7.2);
+  assert.equal(v10Translated.translationDifferenceCents, v10Translated.assetsTranslatedCents - v10Translated.liabilitiesTranslatedCents - v10Translated.equityTranslatedCents - v10Translated.netIncomeTranslatedCents);
+  const v10ImpairReversal = await financeDeep.reverseFixedAssetImpairment(v9Asset.id, { reversalAmount: 100, reversalDate: todayText });
+  assert.equal(v10ImpairReversal.reversalCents, 10000);
+  assert.equal(v10ImpairReversal.impairmentCents, 50000);
+  await assert.rejects(financeDeep.reverseFixedAssetImpairment(v9Asset.id, { reversalAmount: 999999 }), (error) => error.code === 'IMPAIRMENT_REVERSAL_EXCEEDS_IMPAIRMENT' && error.status === 409);
+
+  const v10Return = await purchasing.createSupplierReturn({
+    supplierId: 1, warehouseId, returnDate: todayText, reason: 'MySQL 税额尾差红冲', stockStatus: 'UNRESTRICTED',
+    purchaseInvoiceId: v9TaxInvoice.invoiceId, lines: [{ itemId: v9TaxItemA, quantity: 1 }],
+  });
+  const v10TailReversal = await purchasing.reverseSupplierReturnInvoice(v10Return.id, { taxAdjustmentCents: 2, redInvoiceNo: 'RED-MY10-1', reversalDate: todayText });
+  assert.equal(v10TailReversal.subtotalCents, 10000);
+  assert.equal(v10TailReversal.computedTaxCents, 1300);
+  assert.equal(v10TailReversal.taxCents, 1302);
+  assert.equal(v10TailReversal.taxAdjustmentCents, 2);
+  assert.equal(v10TailReversal.amountCents, 11302);
+  const v10Voided = await purchasing.voidPurchaseInvoiceReversal(v10TailReversal.reversalId, { voidDate: todayText, reason: 'MySQL 作废红字' });
+  assert.equal(v10Voided.status, 'VOIDED');
+  assert.equal(v10Voided.restoredQuantity, 1);
+  await assert.rejects(purchasing.voidPurchaseInvoiceReversal(v10TailReversal.reversalId), (error) => error.code === 'REVERSAL_ALREADY_VOIDED' && error.status === 409);
+
+  const v10Claim = await purchasing.createSupplierClaim({ supplierId: 1, claimType: 'QUALITY', amountCents: 2500, reason: 'MySQL 质量索赔' }, { username: 'my-buyer' });
+  assert.equal(v10Claim.status, 'OPEN');
+  const v10ClaimDecision = await purchasing.decideSupplierClaim(v10Claim.id, { decision: 'APPROVE', approvedDate: todayText }, { username: 'my-manager' });
+  assert.equal(v10ClaimDecision.status, 'APPROVED');
+  const v10ClaimLines = (await db.query('SELECT account_code, debit_cents, credit_cents FROM voucher_lines WHERE voucher_id=? ORDER BY line_no', [v10ClaimDecision.voucherId])).rows;
+  assert.deepEqual(v10ClaimLines.map((line) => [line.account_code, Number(line.debit_cents), Number(line.credit_cents)]), [['2203', 2500, 0], ['6601', 0, 2500]]);
+
+  const v10Masked = await platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'customers', [{ id: 1, credit_limit_cents: 500000 }]);
+  assert.equal(v10Masked[0].credit_limit_cents, null);
+  let v10WriteDenied = null;
+  try { await platform.assertFieldWritePermissions({ username: 'plain', permissions: ['master:write'] }, 'customers', { creditLimit: 100 }); } catch (error) { v10WriteDenied = error; }
+  assert.equal(v10WriteDenied?.code, 'FIELD_PERMISSION_DENIED');
+  assert.equal(v10WriteDenied?.status, 403);
+  await platform.assertFieldWritePermissions({ username: 'wild', permissions: ['field:*'] }, 'customers', { creditLimit: 100 });
+  await platform.createFieldPermissionPolicy({ entityType: 'items', fieldName: 'standard_cost_cents', inputField: 'standardCost', readPermission: 'field:items.cost', writePermission: 'field:items.cost' });
+  assert.ok((await platform.listFieldPermissionPolicies({ entityType: 'items' })).some((policy) => policy.fieldName === 'standard_cost_cents'));
+
+  const v10OrgParent = await platform.createOrgUnit({ companyId: v8Company.id, code: `ORG-MY10P-${suffix}`, name: 'MySQL 制造总部' });
+  const v10OrgChild = await platform.createOrgUnit({ companyId: v8Company.id, code: `ORG-MY10C-${suffix}`, name: 'MySQL 装配车间', parentId: v10OrgParent.id });
+  const v10OrgOrder = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, companyId: v8Company.id, orgUnitId: v10OrgChild.id, lines: [{ itemId: v8TaxItemA ?? v9TaxItemA, quantity: 2, unitPrice: 10 }] });
+  assert.equal(Number((await db.query('SELECT org_unit_id FROM purchase_orders WHERE id=?', [v10OrgOrder])).rows[0].org_unit_id), Number(v10OrgChild.id));
+  const v10OrgSummary = await platform.getOrgHierarchySummary({ companyId: v8Company.id });
+  const v10ParentNode = v10OrgSummary.orgUnits.find((node) => node.orgUnitId === Number(v10OrgParent.id));
+  assert.ok(v10ParentNode);
+  assert.ok(v10ParentNode.rollup.purchaseOrderCount >= 1, '父组织汇总包含下级组织单据');
+  const v10OrgUser = await platform.createUser({ username: `my-org10-${suffix}`, roleCode: 'PLANNER', dataScope: 'ORG', orgUnitId: v10OrgParent.id, apiToken: `my-org10-token-${suffix}` });
+  const v10OrgAuth = await platform.authenticateToken(`my-org10-token-${suffix}`);
+  const v10OrgScope = await platform.resolveOrgScope(v10OrgAuth);
+  assert.ok(v10OrgScope.orgUnitIds.includes(Number(v10OrgParent.id)));
+  assert.ok(v10OrgScope.orgUnitIds.includes(Number(v10OrgChild.id)));
+  assert.ok(v10OrgUser.id);
+
+  await platform.createApprovalPolicy({ requestType: 'V10_FORMULA', stepNo: 1, requiredRoleCode: 'ADMIN', condition: { expr: 'amountCents > 1000 && contains(remark, "urgent")' } });
+  await assert.rejects(platform.createApprovalPolicy({ requestType: 'V10_FORMULA_BAD', stepNo: 1, requiredRoleCode: 'ADMIN', condition: { expr: 'amountCents >' } }), (error) => error.code === 'INVALID_APPROVAL_CONDITION' && error.status === 400);
+  const v10FormulaHit = await platform.submitApprovalRequest({ requestType: 'V10_FORMULA', referenceType: 'TEST', referenceId: 1001, title: 'MySQL 公式审批', amountCents: 5000, payload: { remark: 'urgent order' }, maker: 'maker-v10' });
+  assert.equal(v10FormulaHit.totalSteps, 1);
+  const v10FormulaMiss = await platform.submitApprovalRequest({ requestType: 'V10_FORMULA', referenceType: 'TEST', referenceId: 1002, title: 'MySQL 公式不命中', amountCents: 5000, payload: { remark: 'normal order' }, maker: 'maker-v10' });
+  assert.equal(v10FormulaMiss.totalSteps, 0);
+
+  await platform.writeAuditLog({ actor: 'my-auditor', actorRole: 'AUDITOR', method: 'POST', path: '/api/test/v10', action: 'V10_CHAIN', entityType: 'TEST', entityId: 1, statusCode: 200, detail: { ok: true } });
+  await platform.writeAuditLog({ actor: 'my-auditor', actorRole: 'AUDITOR', method: 'POST', path: '/api/test/v10', action: 'V10_CHAIN', entityType: 'TEST', entityId: 2, statusCode: 200, detail: { ok: true } });
+  const v10AuditMax = Number((await db.query('SELECT COALESCE(MAX(id), 0) AS max_id FROM audit_logs')).rows[0].max_id);
+  const v10Chain = await platform.verifyAuditChain({ fromId: v10AuditMax - 1, toId: v10AuditMax });
+  assert.equal(v10Chain.valid, true);
+  assert.equal(v10Chain.checkedCount, 2);
+  const v10Archive = await platform.archiveAuditLogs({ beforeId: v10AuditMax + 1, createdBy: 'my-auditor' });
+  assert.equal(v10Archive.chainValid, true);
+  assert.ok(v10Archive.entryCount >= 2);
+  assert.ok((await platform.listAuditArchives()).some((entry) => entry.archive_no === v10Archive.archiveNo));
+
+  const v10MrpItem = await operations.createMaster('items', { code: `RM-MY10TR-${suffix}`, name: 'MySQL 调拨分桶物料', itemType: 'RAW', unit: '件', standardCost: 5 });
+  const v10MrpSource = await operations.createMaster('warehouses', { code: `W-MY10S-${suffix}`, name: 'MySQL 调拨来源仓' });
+  const v10MrpTarget = await operations.createMaster('warehouses', { code: `W-MY10T-${suffix}`, name: 'MySQL 调拨目标仓' });
+  const v10StockPo = await operations.createPurchaseOrder({ supplierId: 1, warehouseId: v10MrpSource, lines: [{ itemId: v10MrpItem, quantity: 10, unitPrice: 5 }] });
+  await operations.receivePurchaseOrder(v10StockPo);
+  await mrp.createItemSource({ itemId: v10MrpItem, warehouseId: v10MrpTarget, sourceWarehouseId: v10MrpSource, priority: 1, transferTransitDays: 2, maxTransferPerDay: 4 });
+  await mrp.createPlannedIndependentRequirement({ itemId: v10MrpItem, warehouseId: v10MrpTarget, quantity: 10, requirementDate: mrp.addDays(todayText, 5) });
+  const v10TransferRun = await mrp.runMrp({ horizonDays: 12, warehouseId: v10MrpTarget, startDate: todayText, scopeItems: [v10MrpItem] });
+  assert.equal(v10TransferRun.summary.transferSplitCount, 3);
+  assert.equal(v10TransferRun.summary.inTransitTransferCount, 1);
+  const v10TransferProposals = (await mrp.getMrpRun(v10TransferRun.id)).proposals.filter((proposal) => proposal.proposal_type === 'STOCK_TRANSFER').sort((a, b) => String(a.receipt_date).localeCompare(String(b.receipt_date)));
+  assert.deepEqual(v10TransferProposals.map((proposal) => Number(proposal.quantity)), [4, 4, 2]);
+  assert.equal(String(v10TransferProposals[0].release_date).slice(0, 10), mrp.addDays(todayText, 3));
+
+  const v10FirmItem = await operations.createMaster('items', { code: `RM-MY10FM-${suffix}`, name: 'MySQL 队列重排物料', itemType: 'RAW', unit: '件', standardCost: 5 });
+  await mrp.createPlannedIndependentRequirement({ itemId: v10FirmItem, warehouseId, quantity: 3, requirementDate: mrp.addDays(todayText, 2) });
+  await mrp.createPlannedIndependentRequirement({ itemId: v10FirmItem, warehouseId, quantity: 4, requirementDate: mrp.addDays(todayText, 1) });
+  const v10FirmRun = await mrp.runMrp({ horizonDays: 12, warehouseId, startDate: todayText, scopeItems: [v10FirmItem], autoFirmDays: 3 });
+  assert.equal(v10FirmRun.summary.autoFirmedCount, 2);
+  assert.ok(v10FirmRun.summary.refirmedCount >= 2, '队列包含本次与历史已冻结建议');
+  const v10Queued = (await db.query("SELECT quantity, queue_seq FROM mrp_proposals WHERE item_id=? AND status='FIRMED' ORDER BY queue_seq", [v10FirmItem])).rows;
+  assert.deepEqual(v10Queued.map((row) => Number(row.quantity)), [4, 3], '队列按预计到货日排序：D+1 在前');
+  assert.ok(v10Queued.every((row, index) => Number(row.queue_seq) >= 1 && (index === 0 || Number(row.queue_seq) > Number(v10Queued[index - 1].queue_seq))));
+
+  const v10WhatIf = await mrp.runWhatIfScenarios({
+    base: { horizonDays: 10, startDate: todayText, scopeItems: [v10MrpItem], warehouseId: v10MrpTarget },
+    scenarios: [{ name: '基线', overrides: {} }, { name: '短周期', overrides: { horizonDays: 4 } }],
+  });
+  const v10Short = v10WhatIf.scenarios.find((entry) => entry.name === '短周期');
+  assert.ok(v10Short.deltas.proposalCount < 0);
+  assert.ok(v10Short.differenceDetails.removed.length >= 1);
+  assert.ok(v10WhatIf.sensitivity.some((entry) => entry.parameter === 'horizonDays'));
+  assert.ok(v10WhatIf.baseline.summary);
 
   const period = acceptedDate().slice(0, 7);
   const trial = await finance.getTrialBalance(period);

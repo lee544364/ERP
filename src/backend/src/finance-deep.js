@@ -13,6 +13,11 @@ const addDays = (date, days) => {
   return value.toISOString().slice(0, 10);
 };
 const parseJson = (value, fallback = null) => { try { return value ? JSON.parse(value) : fallback; } catch { return fallback; } };
+const monthsBetween = (fromPeriod, toPeriod) => {
+  const [fromYear, fromMonth] = String(fromPeriod).slice(0, 7).split('-').map(Number);
+  const [toYear, toMonth] = String(toPeriod).slice(0, 7).split('-').map(Number);
+  return (toYear - fromYear) * 12 + (toMonth - fromMonth);
+};
 
 // ---- Currency master data and exchange rates ----------------------------------------------------------------
 
@@ -572,8 +577,23 @@ export async function runDepreciation({ periodCode = utcDate().slice(0, 7) } = {
       const accumulated = Number(asset.accumulated_depreciation_cents);
       const remaining = depreciable - accumulated;
       if (!(remaining > 0)) continue;
-      const monthly = Math.round(depreciable / Number(asset.useful_life_months));
-      const amount = Math.min(monthly, remaining);
+      const usefulLife = Math.max(1, Number(asset.useful_life_months));
+      const acquisitionPeriod = String(asset.acquisition_date).slice(0, 7);
+      const revalued = Number(asset.revalued_cost_cents ?? 0) > 0 && Boolean(asset.revaluation_date);
+      let baseMonthly = Math.round(depreciable / usefulLife);
+      let catchUpCents = 0;
+      if (revalued) {
+        const revaluationPeriod = String(asset.revaluation_date).slice(0, 7);
+        const preMonths = Math.max(0, Math.min(usefulLife, monthsBetween(acquisitionPeriod, revaluationPeriod)));
+        const monthsSinceRevaluation = Math.max(0, monthsBetween(revaluationPeriod, periodCode));
+        const remainingMonths = Math.max(1, usefulLife - preMonths - monthsSinceRevaluation);
+        // 重估增值折旧追溯调整：按重估后原值重算重估前应计折旧，差额在重估期间一次性补提。
+        const restatedAccumulated = Math.min(depreciable, Math.round((depreciable * preMonths) / usefulLife));
+        const accumulatedAtRevaluation = Number(asset.accumulated_at_revaluation_cents ?? 0);
+        if (accumulated === accumulatedAtRevaluation && restatedAccumulated > accumulated) catchUpCents = restatedAccumulated - accumulated;
+        baseMonthly = Math.round((depreciable - accumulated - catchUpCents) / remainingMonths);
+      }
+      const amount = Math.min(baseMonthly + catchUpCents, remaining);
       if (!(amount > 0)) continue;
       const yearMonth = Number(periodCode.replace('-', ''));
       const sourceId = Number(asset.id) * 1_000_000 + yearMonth;
@@ -588,7 +608,7 @@ export async function runDepreciation({ periodCode = utcDate().slice(0, 7) } = {
       const nextAccumulated = accumulated + amount;
       await tx.query('UPDATE fixed_assets SET accumulated_depreciation_cents=?, last_depreciation_period=?, status=?, updated_at=? WHERE id=?',
         [nextAccumulated, periodCode, nextAccumulated >= depreciable ? 'FULLY_DEPRECIATED' : 'ACTIVE', utcNow(), asset.id]);
-      entries.push({ assetId: Number(asset.id), assetNo: asset.asset_no, amountCents: amount, accumulatedCents: nextAccumulated, voucherNo: voucher.voucher_no });
+      entries.push({ assetId: Number(asset.id), assetNo: asset.asset_no, amountCents: amount, baseMonthlyCents: baseMonthly, catchUpCents, accumulatedCents: nextAccumulated, voucherNo: voucher.voucher_no });
       totalDepreciationCents += amount;
     }
     return { periodCode, assetCount: entries.length, totalDepreciationCents, entries };
@@ -649,11 +669,19 @@ export async function revalueFixedAsset(id, input) {
       summary: `固定资产重估 ${asset.asset_no}`, date: revaluationDate, journalLines, companyId: asset.company_id ?? 1,
     });
     const nextReserve = Math.max(0, existingReserve + diff);
-    await tx.query('UPDATE fixed_assets SET revalued_cost_cents=?, revaluation_reserve_cents=?, updated_at=? WHERE id=?',
-      [newCostCents, nextReserve, utcNow(), asset.id]);
+    const accumulated = Number(asset.accumulated_depreciation_cents ?? 0);
+    const usefulLife = Math.max(1, Number(asset.useful_life_months));
+    const preMonths = Math.max(0, Math.min(usefulLife, monthsBetween(String(asset.acquisition_date).slice(0, 7), revaluationDate.slice(0, 7))));
+    const restatedAccumulatedCents = Math.min(Math.max(0, newCostCents - Number(asset.residual_value_cents) - Number(asset.impairment_cents ?? 0)), Math.round(((newCostCents - Number(asset.residual_value_cents) - Number(asset.impairment_cents ?? 0)) * preMonths) / usefulLife));
+    const retrospectiveAdjustmentCents = restatedAccumulatedCents - accumulated;
+    const remainingMonthsAfterRevaluation = Math.max(1, usefulLife - preMonths);
+    const monthlyDepreciationAfterCents = Math.round((newCostCents - Number(asset.residual_value_cents) - Number(asset.impairment_cents ?? 0) - restatedAccumulatedCents) / remainingMonthsAfterRevaluation);
+    await tx.query('UPDATE fixed_assets SET revalued_cost_cents=?, revaluation_reserve_cents=?, revaluation_date=?, accumulated_at_revaluation_cents=?, updated_at=? WHERE id=?',
+      [newCostCents, nextReserve, revaluationDate, accumulated, utcNow(), asset.id]);
     return {
       assetId: Number(asset.id), assetNo: asset.asset_no, previousCostCents, revaluedCostCents: newCostCents,
       revaluationReserveCents: nextReserve, gainCents, lossCents, voucherId: voucher.id, voucherNo: voucher.voucher_no, revaluationDate,
+      accumulatedDepreciationCents: accumulated, retrospectiveAdjustmentCents, monthlyDepreciationAfterCents,
     };
   });
 }
@@ -688,6 +716,48 @@ export async function impairFixedAsset(id, input) {
     return {
       assetId: Number(asset.id), assetNo: asset.asset_no, impairmentCents: nextImpairment, impairmentChargeCents: amount,
       carryingCents: carryingCents - amount, voucherId: voucher.id, voucherNo: voucher.voucher_no, impairmentDate,
+    };
+  });
+}
+
+/**
+ * Fixed asset impairment reversal (V010): writes back previously recognised impairment within the
+ * recoverable amount ceiling (1603 固定资产减值准备 / 6701 资产减值损失). Reversal cannot exceed the
+ * remaining impairment provision or restore carrying value above the depreciable cost.
+ */
+export async function reverseFixedAssetImpairment(id, input = {}) {
+  return db.transaction(async (tx) => {
+    const assets = await rows(tx, `SELECT * FROM fixed_assets WHERE id=?${lockClause()}`, [id]);
+    if (!assets.length) fail(404, 'ASSET_NOT_FOUND', '固定资产不存在');
+    const asset = assets[0];
+    if (asset.status === 'DISPOSED') fail(409, 'ASSET_DISPOSED', '固定资产已处置，不能转回减值');
+    const reversalDate = input.reversalDate ?? utcDate();
+    assertIsoDate(reversalDate, 'INVALID_REVERSAL_DATE', '减值转回日期');
+    const existingImpairment = Number(asset.impairment_cents ?? 0);
+    if (!(existingImpairment > 0)) fail(409, 'NO_IMPAIRMENT_TO_REVERSE', '该资产没有可转回的减值准备');
+    const assetCost = Number(asset.revalued_cost_cents ?? 0) > 0 ? Number(asset.revalued_cost_cents) : Number(asset.acquisition_cost_cents);
+    const depreciable = Math.max(0, assetCost - Number(asset.residual_value_cents));
+    const maxReversal = Math.min(existingImpairment, Math.max(0, depreciable - Number(asset.accumulated_depreciation_cents) - (existingImpairment - 0)));
+    const requested = input.reversalAmount === undefined || input.reversalAmount === null ? existingImpairment : amountCents(input.reversalAmount);
+    if (!(requested > 0)) fail(400, 'INVALID_REVERSAL_AMOUNT', '减值转回金额必须大于零');
+    if (requested > existingImpairment) fail(409, 'IMPAIRMENT_REVERSAL_EXCEEDS_IMPAIRMENT', `减值转回金额不能超过已计提减值准备（${(existingImpairment / 100).toFixed(2)}）`);
+    if (requested > maxReversal) fail(409, 'IMPAIRMENT_REVERSAL_EXCEEDS_CARRYING', `减值转回后账面价值不能超过可折旧成本（最多可转回 ${(maxReversal / 100).toFixed(2)}）`);
+    const amount = requested;
+    const voucher = await postJournal(tx, {
+      eventType: 'ASSET_IMPAIRMENT_REVERSAL', sourceType: 'FIXED_ASSET_IMPAIRMENT', sourceId: numericSourceId(), amountCents: amount,
+      summary: `固定资产减值转回 ${asset.asset_no}`, date: reversalDate,
+      journalLines: [
+        { line_no: 1, account_code: '1603', account_name: '固定资产减值准备', side: 'DEBIT', amountCents: amount },
+        { line_no: 2, account_code: '6701', account_name: '资产减值损失', side: 'CREDIT', amountCents: amount },
+      ],
+      companyId: asset.company_id ?? 1,
+    });
+    const nextImpairment = existingImpairment - amount;
+    await tx.query('UPDATE fixed_assets SET impairment_cents=?, updated_at=? WHERE id=?', [nextImpairment, utcNow(), asset.id]);
+    const carryingCents = assetCost - Number(asset.accumulated_depreciation_cents) - nextImpairment;
+    return {
+      assetId: Number(asset.id), assetNo: asset.asset_no, impairmentCents: nextImpairment, reversalCents: amount,
+      carryingCents, voucherId: voucher.id, voucherNo: voucher.voucher_no, reversalDate,
     };
   });
 }

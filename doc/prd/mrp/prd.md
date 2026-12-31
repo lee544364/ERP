@@ -59,3 +59,14 @@
 - **自动 firm 与能力均衡**：`runMrp({autoFirmDays, levelCapacity})` 阈值内可行提案自动 `FIRMED`（`autoFirmedCount`）、按 horizon 剩余产能最大工作日分配工时（`leveledProposalCount`）。
 - **预测准确度与 what-if**：`getForecastAccuracy` 按物料月度 MAPE/偏差/准确率；`runWhatIfScenarios`（≤10 情景 simulate 对比，`POST /api/mrp/what-if`）。
 - 测试：`v080-mrp.test.js`（3 项）、`v080-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：调拨运输能力约束与在途分桶、多级调拨优先级冲突消解、计划队列自动重排、能力均衡优先级权重与工序级联动、预测版本对比、what-if 差异明细与敏感性分析。详见 `doc/prd/v0.8.0/prd.md` §6。
+
+## v0.8.1 扩展（2026-12-31）
+
+- **调拨在途与运输能力**：`item_sources` 增加 `transfer_transit_days`（在途天数）与 `max_transfer_per_day`（每日最大调拨量），非法 400 `INVALID_TRANSIT_DAYS`/`INVALID_MAX_TRANSFER_PER_DAY`；`runMrp` 下达日按 `transport_lead_time_days + transfer_transit_days` 回推；超过每日上限的调拨按日拆分多桶（后续批次计入对应日期供给桶），统计 `transferSplitCount/inTransitTransferCount`。
+- **多来源优先级冲突消解**：按优先级顺序扣减各来源仓未预留库存，不足回退下一来源或本仓采购/生产，统计 `transferPriorityConflictCount`；建议记录 `priority`（`itemPriorities`）。
+- **自动 firm 队列重排**：`autoFirmDays` 自动置 `FIRMED` 后，按 `receipt_date, release_date, id` 重排 `queue_seq=1..n`，统计 `autoFirmedCount/refirmedCount`。
+- **能力均衡优先级权重**：`runMrp({levelCapacity, capacityPriorityWeight, itemPriorities})` 按 `priority × capacityPriorityWeight` 降序分配工时，统计 `priorityWeightedCount`。
+- **预测版本对比与分组织分析**：`getForecastAccuracy` 增加 `byVersion`（各预测版本对同一实际销量的 MAPE/偏差/准确率，按 MAPE 升序）与 `byOrgUnit`（按销售订单 `org_unit_id` 的订单数与实际需求）。
+- **组织范围需求**：`runMrp({scopeOrgUnitIds})` 仅纳入指定组织单元的销售订单需求。
+- **what-if 差异明细与敏感性**：`runWhatIfScenarios` 返回 `baseline`、每个情景 `deltas` 与 `differenceDetails{added, removed, changed}`（按物料/仓库/类型/收料日/来源仓聚合，各最多 100 条），顶层 `sensitivity[]` 按覆盖参数聚合 `scenarioCount/values/totalProposalDelta/totalQuantityDelta/maxAbsQuantityDelta/averageProposalDelta/averageQuantityDelta`。
+- 测试：`v081-mrp.test.js`（3 项）、`v081-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：车辆/运力总量与拼载约束、多级调拨全局优化与跨链合并、自动 firm 队列产能/齐套约束优化、能力均衡与工序级排程联动、预测版本切换审计与发布流程、what-if 多因素交互/回归敏感性。详见 `doc/prd/v0.8.1/prd.md` §6。

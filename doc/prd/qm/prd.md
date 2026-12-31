@@ -63,3 +63,12 @@
 - **换货核销与供应商绩效**：`supplier_returns.replacement_status/replacement_received_quantity` 随补货订单收货累计更新；`getSupplierPerformance` 汇总收货/退货/冻结/不合格/红冲计算评分与评级，路由 `GET /api/quality/supplier-performance`（需 `quality:read`）。
 - **外协质检**：外协收货对需检物料生成 `SUBCONTRACT_RECEIPT` 检验批并入质检库存。
 - 测试：`v080-purchasing.test.js`（2 项）、`v080-workflow.test.js`（外协检验批）、`v080-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：红字发票作废流转与税额尾差手工调整、换货逐行核销与超换货拦截、索赔单与授标联动。详见 `doc/prd/v0.8.0/prd.md` §6。
+
+## v0.8.1 扩展（2026-12-31）
+
+- **税额尾差手工调整**：`reverseSupplierReturnInvoice` 支持 `taxAdjustmentCents`（|调整| > 100000 400 `INVALID_TAX_ADJUSTMENT`，调整后税额为负 409 `INVALID_TAX_ADJUSTMENT`），返回 `computedTaxCents/taxAdjustmentCents/taxCents`，落库 `purchase_invoice_reversals.tax_adjustment_cents`，凭证 2223 按调整后税额入账。
+- **红字发票作废流转**：`voidPurchaseInvoiceReversal(reversalId, {voidDate?, reason?})`（`POST /api/quality/purchase-invoice-reversals/:id/void`）过账反向凭证 借 1405 + 借 2223 / 贷 2203（`PURCHASE_RETURN_TAX_VOID`），置 `status='VOIDED'` 并记录 `voided_at/void_voucher_id/void_reason`，恢复 `supplier_return_lines.reversed_quantity` 与供应商子账未清金额；错误 `REVERSAL_NOT_FOUND`/`REVERSAL_ALREADY_VOIDED`/`REVERSAL_NOT_POSTED`/`INVALID_VOID_DATE`。
+- **换货逐行核销与超换货拦截**：`receivePurchaseOrder` 对换货补货订单按退货明细行累计 `supplier_return_lines.replaced_quantity`，超退数量 409 `REPLACEMENT_OVER_RETURN`，返回 `replacementStatus`（`RECEIVED/PARTIAL/PENDING`）与 `replacementLines[]`。
+- **供应商索赔单**：`supplier_claims` 与 `createSupplierClaim/listSupplierClaims/decideSupplierClaim`（`GET/POST /api/quality/supplier-claims`、`POST /api/quality/supplier-claims/:id/decision`）；类型 `QUALITY/DELAY/PRICE/OTHER`，批准过账 借 2203 / 贷 6601（`SUPPLIER_CLAIM`，幂等），驳回无凭证；错误 `SUPPLIER_NOT_FOUND`/`INVALID_CLAIM_AMOUNT`/`CLAIM_REASON_REQUIRED`/`INVALID_CLAIM_TYPE`/`CLAIM_RETURN_SUPPLIER_MISMATCH`/`INSPECTION_LOT_NOT_FOUND`/`CLAIM_NOT_OPEN`/`INVALID_CLAIM_DECISION`。
+- **绩效与准入联动**：`getSupplierPerformance` 增加 `claimCount/openClaimCount/approvedClaimCount/claimAmountCents` 与 `claimPenalty = min(10, 批准×3 + 未决×2)`；`admissionStatus`（D 级或存在未决索赔 `SUSPENDED`；有已批准索赔 `REVIEW`；否则 `QUALIFIED`）与 `recommendation`；`autoSuspend`（`GET /api/quality/supplier-performance?autoSuspend=true`、`POST /api/quality/supplier-performance/evaluate` 默认 `true`）自动停用 `SUSPENDED` 供应商并返回 `suspendedSuppliers/autoSuspendApplied/suspendedCount`。
+- 测试：`v081-purchasing.test.js`（3 项）、`v081-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：税额尾差多轮调整与审批、跨期红字作废与重新开具、批次级换货核销、索赔多级审批与授标自动拦截。详见 `doc/prd/v0.8.1/prd.md` §6。

@@ -255,6 +255,14 @@ export async function getCashFlowIndirect({ periodCode = utcDate().slice(0, 7), 
   const workingCapitalCents = workingCapital.reduce((sum, row) => sum + row.cashFlowCents, 0);
   const adjustmentTotalCents = adjustments.reduce((sum, row) => sum + row.amountCents, 0);
   const operatingCashFlowCents = income.netIncomeCents + adjustmentTotalCents + workingCapitalCents;
+  // EQC breakdown (V010): separate cash on hand / bank balances (1001, 1002) from cash equivalents (1012 etc.)
+  const cashBalances = await rows(db, `SELECT vl.account_code, ga.account_name, SUM(vl.debit_cents - vl.credit_cents) AS closing_cents
+    FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id JOIN gl_accounts ga ON ga.account_code=vl.account_code
+    WHERE v.status='POSTED' AND v.voucher_date<=? AND vl.account_code IN (${cashPlaceholders}) ${filter}
+    GROUP BY vl.account_code, ga.account_name ORDER BY vl.account_code`, [period.endDate, ...filterParameters, ...CASH_ACCOUNT_CODES]);
+  const cashAccounts = cashBalances.map((row) => ({ accountCode: row.account_code, accountName: row.account_name, closingCents: Number(row.closing_cents ?? 0) }));
+  const cashOnHandCents = cashAccounts.filter((row) => ['1001', '1002'].includes(row.accountCode)).reduce((sum, row) => sum + row.closingCents, 0);
+  const cashEquivalentsCents = cashAccounts.filter((row) => !['1001', '1002'].includes(row.accountCode)).reduce((sum, row) => sum + row.closingCents, 0);
   return {
     periodCode, method: 'INDIRECT', from: period.startDate, to: period.endDate,
     ledgerId: ledgerId ? Number(ledgerId) : null, companyId: companyId ? Number(companyId) : null,
@@ -267,6 +275,7 @@ export async function getCashFlowIndirect({ periodCode = utcDate().slice(0, 7), 
     netChangeCents: operatingCashFlowCents + direct.investing.totalCents + direct.financing.totalCents,
     directOperatingCashFlowCents: direct.operating.totalCents,
     reconciles: operatingCashFlowCents === direct.operating.totalCents,
+    cashEquivalents: { cashOnHandCents, cashEquivalentsCents, totalCents: cashOnHandCents + cashEquivalentsCents, accounts: cashAccounts },
   };
 }
 
@@ -313,7 +322,7 @@ export async function getEquityStatement({ periodCode = utcDate().slice(0, 7), l
 
 // ---- Tax return summary (VAT output / input / reversals + surtax + income tax) -------------------------------
 
-export async function getTaxReturn({ periodCode = utcDate().slice(0, 7), surtaxRates = {}, incomeTaxRate = 25 } = {}) {
+export async function getTaxReturn({ periodCode = utcDate().slice(0, 7), surtaxRates = {}, incomeTaxRate = 25, taxAdjustments = {} } = {}) {
   const period = await periodRange(db, periodCode);
   const fromDate = period.startDate;
   const toDate = period.endDate;
@@ -381,12 +390,26 @@ export async function getTaxReturn({ periodCode = utcDate().slice(0, 7), surtaxR
   const educationCents = Math.round(surtaxBaseCents * educationRate / 100);
   const localEducationCents = Math.round(surtaxBaseCents * localEducationRate / 100);
   const surtaxCents = cityCents + educationCents + localEducationCents;
-  // Income tax (所得税): current-period profit before tax from the income statement at the configured rate.
+  // Income tax (所得税): accounting profit before tax adjusted for tax adjustments (纳税调整).
   const incomeStatement = await getIncomeStatement({ periodCode });
   const ratePercent = Number(incomeTaxRate);
   if (!(ratePercent >= 0) || ratePercent > 100) fail(400, 'INVALID_INCOME_TAX_RATE', '所得税税率无效');
   const profitBeforeTaxCents = incomeStatement.netIncomeCents;
-  const incomeTaxCents = profitBeforeTaxCents > 0 ? Math.round(profitBeforeTaxCents * ratePercent / 100) : 0;
+  const permanentDifferencesCents = Math.round(Number(taxAdjustments.permanentDifferencesCents ?? 0) || 0);
+  const researchSuperDeductionCents = Math.round(Number(taxAdjustments.researchSuperDeductionCents ?? 0) || 0);
+  const lossCarryforwardCents = Math.round(Number(taxAdjustments.lossCarryforwardCents ?? 0) || 0);
+  if (researchSuperDeductionCents < 0) fail(400, 'INVALID_TAX_ADJUSTMENT', '研发加计扣除金额不能为负');
+  if (lossCarryforwardCents < 0) fail(400, 'INVALID_TAX_ADJUSTMENT', '弥补亏损金额不能为负');
+  const taxableIncomeBeforeLossCents = profitBeforeTaxCents + permanentDifferencesCents - researchSuperDeductionCents;
+  const taxableIncomeCents = Math.max(0, taxableIncomeBeforeLossCents - lossCarryforwardCents);
+  const incomeTaxCents = taxableIncomeCents > 0 ? Math.round(taxableIncomeCents * ratePercent / 100) : 0;
+  const effectiveRatePercent = profitBeforeTaxCents > 0 ? Math.round((incomeTaxCents / profitBeforeTaxCents) * 10000) / 100 : 0;
+  const taxAdjustmentItems = [
+    { code: 'ACCOUNTING_PROFIT', name: '利润总额', amountCents: profitBeforeTaxCents },
+    { code: 'PERMANENT_DIFF', name: '纳税调整净额', amountCents: permanentDifferencesCents },
+    { code: 'RESEARCH_SUPER_DEDUCTION', name: '研发费用加计扣除', amountCents: -researchSuperDeductionCents },
+    { code: 'LOSS_CARRYFORWARD', name: '弥补以前年度亏损', amountCents: -Math.min(lossCarryforwardCents, Math.max(0, taxableIncomeBeforeLossCents)) },
+  ];
   return {
     periodCode, from: fromDate, to: toDate,
     output: { byRate: outputByRate, totalTaxableCents: outputTaxableCents, totalTaxCents: outputTaxCents },
@@ -394,7 +417,34 @@ export async function getTaxReturn({ periodCode = utcDate().slice(0, 7), surtaxR
     reversedInputTaxCents,
     netTaxPayableCents,
     surtax: { baseVatCents: surtaxBaseCents, cityCents, educationCents, localEducationCents, totalCents: surtaxCents, rates: { city: cityRate, education: educationRate, localEducation: localEducationRate } },
-    incomeTax: { profitBeforeTaxCents, ratePercent, incomeTaxCents },
+    incomeTax: {
+      profitBeforeTaxCents, ratePercent, incomeTaxCents, taxableIncomeCents,
+      permanentDifferencesCents, researchSuperDeductionCents, lossCarryforwardCents, effectiveRatePercent,
+    },
+    // Statutory filing structure (V010): VAT / surtax / corporate income tax schedules in one payload.
+    statutoryReturns: {
+      vatReturn: {
+        outputTaxableCents, outputTaxCents, inputTaxableCents, inputTaxCents, reversedInputTaxCents,
+        netTaxPayableCents, outputByRate, inputByRate,
+      },
+      surtaxReturn: {
+        baseVatCents: surtaxBaseCents,
+        items: [
+          { code: 'CITY', name: '城市维护建设税', ratePercent: cityRate, amountCents: cityCents },
+          { code: 'EDUCATION', name: '教育费附加', ratePercent: educationRate, amountCents: educationCents },
+          { code: 'LOCAL_EDUCATION', name: '地方教育附加', ratePercent: localEducationRate, amountCents: localEducationCents },
+        ],
+        totalCents: surtaxCents,
+      },
+      incomeTaxReturn: {
+        accountingProfitCents: profitBeforeTaxCents,
+        adjustmentItems: taxAdjustmentItems,
+        taxableIncomeCents,
+        ratePercent,
+        taxPayableCents: incomeTaxCents,
+        effectiveRatePercent,
+      },
+    },
   };
 }
 
@@ -402,8 +452,9 @@ export async function getTaxReturn({ periodCode = utcDate().slice(0, 7), surtaxR
  * Accrue period-end surtax and income tax from the tax return summary into the ledger. Stable source ids keep
  * the accrual idempotent per period and tax type (repeat calls return the existing voucher).
  */
-export async function accruePeriodTaxes({ periodCode = utcDate().slice(0, 7), surtaxRates = {}, incomeTaxRate = 25, date = null } = {}) {
-  const summary = await getTaxReturn({ periodCode, surtaxRates, incomeTaxRate });
+export async function accruePeriodTaxes({ periodCode = utcDate().slice(0, 7), surtaxRates = {}, incomeTaxRate = 25, taxAdjustments = {}, deferredTaxCents = 0, date = null } = {}) {
+  const summary = await getTaxReturn({ periodCode, surtaxRates, incomeTaxRate, taxAdjustments });
+  const deferredTax = Math.round(Number(deferredTaxCents ?? 0) || 0);
   return db.transaction(async (tx) => {
     const period = await periodRange(tx, periodCode);
     const accrualDate = date ?? period.endDate;
@@ -431,10 +482,29 @@ export async function accruePeriodTaxes({ periodCode = utcDate().slice(0, 7), su
         ],
       });
     }
+    // Deferred tax (V010): positive = taxable temporary difference (DTL 2226); negative = deductible (DTA 1811).
+    let deferredTaxVoucher = null;
+    if (deferredTax !== 0) {
+      const amount = Math.abs(deferredTax);
+      const journalLines = deferredTax > 0
+        ? [
+          { line_no: 1, account_code: '6801', account_name: '所得税费用', side: 'DEBIT', amountCents: amount },
+          { line_no: 2, account_code: '2226', account_name: '递延所得税负债', side: 'CREDIT', amountCents: amount },
+        ]
+        : [
+          { line_no: 1, account_code: '1811', account_name: '递延所得税资产', side: 'DEBIT', amountCents: amount },
+          { line_no: 2, account_code: '6801', account_name: '所得税费用', side: 'CREDIT', amountCents: amount },
+        ];
+      deferredTaxVoucher = await postJournal(tx, {
+        eventType: 'DEFERRED_TAX_ACCRUAL', sourceType: 'PERIOD_TAX_ACCRUAL', sourceId: baseSourceId + 4, amountCents: amount,
+        summary: `递延所得税计提 ${periodCode}`, date: accrualDate, journalLines,
+      });
+    }
     return {
       periodCode, surtax: summary.surtax, incomeTax: summary.incomeTax,
       surtaxVoucherId: surtaxVoucher?.id ?? null, surtaxVoucherNo: surtaxVoucher?.voucher_no ?? null,
       incomeTaxVoucherId: incomeTaxVoucher?.id ?? null, incomeTaxVoucherNo: incomeTaxVoucher?.voucher_no ?? null,
+      deferredTax: { amountCents: deferredTax, voucherId: deferredTaxVoucher?.id ?? null, voucherNo: deferredTaxVoucher?.voucher_no ?? null },
     };
   });
 }
@@ -501,29 +571,167 @@ export async function postTranslationReserve({ periodCode = utcDate().slice(0, 7
     return {
       periodCode, date: checkDate, baseCurrency, currencies, totalDifferenceCents,
       voucherId: voucher?.id ?? null, voucherNo: voucher?.voucher_no ?? null,
+      monetaryItemCount: openItems.length,
+      nonMonetaryItemsExcluded: true,
     };
   });
 }
 
+// ---- Foreign currency exposure and statement translation (V010) ------------------------------------------------
+
+const MONETARY_ACCOUNT_CODES = [
+  '1001', '1002', '1012', '1121', '1122', '1123', '2201', '2202', '2203', '2211', '2221', '2222', '2223', '2224', '2225', '2226', '2241', '2501', '2502',
+];
+
+/**
+ * Distinguish monetary vs non-monetary balance-sheet items for FX exposure analysis. Monetary items are
+ * restated at closing rates; non-monetary items (inventory, fixed assets, prepayments etc.) stay at
+ * historical cost and are excluded from period-end revaluation.
+ */
+export async function getFxExposure({ periodCode = utcDate().slice(0, 7) } = {}) {
+  const period = await periodRange(db, periodCode);
+  const balance = await getBalanceSheet(periodCode);
+  const baseRows = await rows(db, 'SELECT code FROM currencies WHERE is_base=1 LIMIT 1');
+  const baseCurrency = baseRows[0]?.code ?? 'CNY';
+  const monetaryAccounts = [];
+  const nonMonetaryAccounts = [];
+  for (const account of [...balance.assets.accounts, ...balance.liabilities.accounts]) {
+    const entry = { accountCode: account.accountCode, accountName: account.accountName, balanceCents: account.balanceCents };
+    if (MONETARY_ACCOUNT_CODES.includes(account.accountCode)) monetaryAccounts.push(entry);
+    else nonMonetaryAccounts.push(entry);
+  }
+  const openFxItems = await rows(db, `SELECT currency_code, party_type, COUNT(*) AS item_count, SUM(open_amount_cents) AS open_cents
+    FROM subledger_items WHERE status IN ('OPEN','PARTIAL') AND open_amount_cents>0 AND currency_code<>?
+    GROUP BY currency_code, party_type ORDER BY currency_code, party_type`, [baseCurrency]);
+  const sum = (list) => list.reduce((total, entry) => total + entry.balanceCents, 0);
+  return {
+    periodCode, asOfDate: period.endDate, baseCurrency,
+    monetary: { accounts: monetaryAccounts, totalCents: sum(monetaryAccounts) },
+    nonMonetary: { accounts: nonMonetaryAccounts, totalCents: sum(nonMonetaryAccounts), restatedAtClosingRate: false },
+    openFxItems: openFxItems.map((row) => ({ currencyCode: row.currency_code, partyType: row.party_type, itemCount: Number(row.item_count), openAmountCents: Number(row.open_cents ?? 0) })),
+  };
+}
+
+/**
+ * Translate a company's financial statements into the reporting currency: assets and liabilities at the
+ * closing rate, equity at historical rates, income/expenses at the average rate. The balancing difference
+ * is the translation reserve (外币报表折算差额), optionally posted to 4001.
+ */
+export async function translateStatements({ periodCode = utcDate().slice(0, 7), companyId = null, ledgerId = null, closingRate = null, averageRate = null, historicalRate = null, date = null, post = false } = {}) {
+  const period = await periodRange(db, periodCode);
+  const closing = Number(closingRate);
+  if (!(closing > 0)) fail(400, 'INVALID_TRANSLATION_RATE', '期末汇率必须大于零');
+  const average = averageRate === null || averageRate === undefined ? closing : Number(averageRate);
+  if (!(average > 0)) fail(400, 'INVALID_TRANSLATION_RATE', '平均汇率必须大于零');
+  const historical = historicalRate === null || historicalRate === undefined ? average : Number(historicalRate);
+  if (!(historical > 0)) fail(400, 'INVALID_TRANSLATION_RATE', '历史汇率必须大于零');
+  const [balance, income] = await Promise.all([
+    getBalanceSheet(periodCode, { ledgerId, companyId }),
+    getIncomeStatement({ periodCode, ledgerId, companyId }),
+  ]);
+  const translateList = (accounts, rate) => accounts.map((account) => {
+    // Balance-sheet accounts expose balanceCents, income-statement accounts expose amountCents.
+    const originalCents = Number(account.balanceCents ?? account.amountCents ?? 0);
+    return {
+      accountCode: account.accountCode, accountName: account.accountName,
+      originalCents, rate, translatedCents: Math.round(originalCents * rate),
+    };
+  });
+  const assets = translateList(balance.assets.accounts, closing);
+  const liabilities = translateList(balance.liabilities.accounts, closing);
+  const equity = translateList(balance.equity.accounts, historical);
+  const revenue = translateList(income.revenue.accounts, average);
+  const expenses = translateList(income.expenses.accounts, average);
+  const sumTranslated = (list) => list.reduce((total, entry) => total + entry.translatedCents, 0);
+  const assetsTranslatedCents = sumTranslated(assets);
+  const liabilitiesTranslatedCents = sumTranslated(liabilities);
+  const equityTranslatedCents = sumTranslated(equity);
+  const revenueTranslatedCents = sumTranslated(revenue);
+  const expensesTranslatedCents = sumTranslated(expenses);
+  const netIncomeTranslatedCents = revenueTranslatedCents - expensesTranslatedCents;
+  const translationDifferenceCents = assetsTranslatedCents - liabilitiesTranslatedCents - equityTranslatedCents - netIncomeTranslatedCents;
+  let voucherId = null;
+  let voucherNo = null;
+  if (post && translationDifferenceCents !== 0) {
+    const amount = Math.abs(translationDifferenceCents);
+    await db.transaction(async (tx) => {
+      const journalLines = translationDifferenceCents > 0
+        ? [
+          { line_no: 1, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents: amount },
+          { line_no: 2, account_code: '4001', account_name: '资本公积-其他资本公积', side: 'CREDIT', amountCents: amount },
+        ]
+        : [
+          { line_no: 1, account_code: '4001', account_name: '资本公积-其他资本公积', side: 'DEBIT', amountCents: amount },
+          { line_no: 2, account_code: '2203', account_name: '应付账款', side: 'CREDIT', amountCents: amount },
+        ];
+      const voucher = await postJournal(tx, {
+        eventType: 'TRANSLATION_RESERVE', sourceType: 'FX_TRANSLATION', sourceId: Number(periodCode.replace('-', '')) * 1000 + (companyId ? Number(companyId) * 10 : 0) + 5,
+        amountCents: amount, summary: `外币报表折算差额 ${periodCode}`, date: date ?? period.endDate, journalLines, ledgerId, companyId,
+      });
+      voucherId = voucher.id;
+      voucherNo = voucher.voucher_no;
+    });
+  }
+  return {
+    periodCode, from: period.startDate, to: period.endDate, companyId: companyId ? Number(companyId) : null, ledgerId: ledgerId ? Number(ledgerId) : null,
+    rates: { closing, average, historical },
+    assets, liabilities, equity, revenue, expenses,
+    assetsTranslatedCents, liabilitiesTranslatedCents, equityTranslatedCents,
+    revenueTranslatedCents, expensesTranslatedCents, netIncomeTranslatedCents, translationDifferenceCents,
+    voucherId, voucherNo,
+  };
+}
+
 // ---- Consolidation (aggregate company statements + intercompany eliminations) --------------------------------
 
-export async function getConsolidationReport({ periodCode = utcDate().slice(0, 7), companyIds = null, eliminations = {} } = {}) {
-  const allCompanies = (await db.query('SELECT id, code, name FROM companies WHERE active_flag=1 ORDER BY id')).rows;
+export async function getConsolidationReport({ periodCode = utcDate().slice(0, 7), companyIds = null, ledgerIds = null, eliminations = {} } = {}) {
+  const allCompanies = (await db.query('SELECT id, code, name, ownership_percent FROM companies WHERE active_flag=1 ORDER BY id')).rows;
   const selected = Array.isArray(companyIds) && companyIds.length
     ? allCompanies.filter((company) => companyIds.map(Number).includes(Number(company.id)))
     : allCompanies;
   if (!selected.length) fail(404, 'COMPANY_NOT_FOUND', '没有可合并的公司');
+  const selectedLedgerIds = Array.isArray(ledgerIds) && ledgerIds.length ? ledgerIds.map(Number) : null;
   const perCompany = [];
   for (const company of selected) {
-    const [income, balance] = await Promise.all([
-      getIncomeStatement({ periodCode, companyId: company.id }),
-      getBalanceSheet(periodCode, { companyId: company.id }),
-    ]);
+    const ownershipPercent = Number(company.ownership_percent ?? 100);
+    if (!(ownershipPercent >= 0 && ownershipPercent <= 100)) fail(400, 'INVALID_OWNERSHIP', '持股比例必须在 0 到 100 之间');
+    let income;
+    let balance;
+    if (selectedLedgerIds) {
+      const companyLedgers = (await db.query('SELECT id FROM ledgers WHERE company_id=? AND active_flag=1 ORDER BY id', [company.id])).rows
+        .map((row) => Number(row.id)).filter((id) => selectedLedgerIds.includes(id));
+      if (companyLedgers.length) {
+        const [incomes, balances] = await Promise.all([
+          Promise.all(companyLedgers.map((ledgerId) => getIncomeStatement({ periodCode, ledgerId, companyId: company.id }))),
+          Promise.all(companyLedgers.map((ledgerId) => getBalanceSheet(periodCode, { ledgerId, companyId: company.id }))),
+        ]);
+        income = {
+          revenue: { totalCents: incomes.reduce((total, entry) => total + entry.revenue.totalCents, 0) },
+          expenses: { totalCents: incomes.reduce((total, entry) => total + entry.expenses.totalCents, 0) },
+          netIncomeCents: incomes.reduce((total, entry) => total + entry.netIncomeCents, 0),
+        };
+        balance = {
+          assets: { totalCents: balances.reduce((total, entry) => total + entry.assets.totalCents, 0) },
+          liabilities: { totalCents: balances.reduce((total, entry) => total + entry.liabilities.totalCents, 0) },
+          equity: { totalWithNetIncomeCents: balances.reduce((total, entry) => total + entry.equity.totalWithNetIncomeCents, 0) },
+        };
+      }
+    }
+    if (!income || !balance) {
+      [income, balance] = await Promise.all([
+        getIncomeStatement({ periodCode, companyId: company.id }),
+        getBalanceSheet(periodCode, { companyId: company.id }),
+      ]);
+    }
+    const equityTotalCents = balance.equity.totalWithNetIncomeCents;
+    const nonControllingInterestEquityCents = Math.round((equityTotalCents * (100 - ownershipPercent)) / 100);
     perCompany.push({
-      companyId: Number(company.id), companyCode: company.code, companyName: company.name,
+      companyId: Number(company.id), companyCode: company.code, companyName: company.name, ownershipPercent,
       revenueCents: income.revenue.totalCents, expenseCents: income.expenses.totalCents, netIncomeCents: income.netIncomeCents,
       assetTotalCents: balance.assets.totalCents, liabilityTotalCents: balance.liabilities.totalCents,
-      equityTotalCents: balance.equity.totalWithNetIncomeCents,
+      equityTotalCents,
+      nonControllingInterestEquityCents,
+      parentEquityCents: equityTotalCents - nonControllingInterestEquityCents,
     });
   }
   const sum = (field) => perCompany.reduce((total, entry) => total + entry[field], 0);
@@ -532,18 +740,33 @@ export async function getConsolidationReport({ periodCode = utcDate().slice(0, 7
     intercompanyPayablesCents: Number(eliminations.intercompanyPayablesCents ?? 0),
     intercompanyRevenueCents: Number(eliminations.intercompanyRevenueCents ?? 0),
     intercompanyExpenseCents: Number(eliminations.intercompanyExpenseCents ?? 0),
+    unrealizedProfitCents: Number(eliminations.unrealizedProfitCents ?? 0),
+    equityInvestmentCents: Number(eliminations.equityInvestmentCents ?? 0),
+    minorityInterestCents: eliminations.minorityInterestCents === undefined || eliminations.minorityInterestCents === null ? null : Number(eliminations.minorityInterestCents),
   };
-  for (const value of Object.values(normalized)) if (!(value >= 0)) fail(400, 'INVALID_ELIMINATION', '内部交易抵消金额不能为负数');
+  for (const value of Object.values(normalized)) if (value !== null && !(value >= 0)) fail(400, 'INVALID_ELIMINATION', '内部交易抵消金额不能为负数');
   const revenueCents = sum('revenueCents') - normalized.intercompanyRevenueCents;
   const expenseCents = sum('expenseCents') - normalized.intercompanyExpenseCents;
-  const netIncomeCents = revenueCents - expenseCents;
-  const totalAssetsCents = sum('assetTotalCents') - normalized.intercompanyReceivablesCents;
+  // 未实现内部损益抵消：抵减合并利润（及存货资产）。
+  const netIncomeCents = revenueCents - expenseCents - normalized.unrealizedProfitCents;
+  // 权益抵消：长期股权投资与子公司权益对冲，同时减少资产与权益总额。
+  const totalAssetsCents = sum('assetTotalCents') - normalized.intercompanyReceivablesCents - normalized.unrealizedProfitCents - normalized.equityInvestmentCents;
   const totalLiabilitiesCents = sum('liabilityTotalCents') - normalized.intercompanyPayablesCents;
+  const totalEquityCents = totalAssetsCents - totalLiabilitiesCents;
+  const nonControllingInterestInIncomeCents = perCompany.reduce((total, entry) => total + Math.round((entry.netIncomeCents * (100 - entry.ownershipPercent)) / 100), 0);
+  const computedNonControllingInterestCents = sum('nonControllingInterestEquityCents');
+  const nonControllingInterestCents = normalized.minorityInterestCents !== null ? normalized.minorityInterestCents : computedNonControllingInterestCents;
   return {
-    periodCode, companyCount: perCompany.length, companies: perCompany, eliminations: normalized,
+    periodCode, companyCount: perCompany.length, ledgerIds: selectedLedgerIds, companies: perCompany, eliminations: normalized,
     consolidated: {
-      revenueCents, expenseCents, netIncomeCents, totalAssetsCents, totalLiabilitiesCents,
-      totalEquityCents: totalAssetsCents - totalLiabilitiesCents,
+      revenueCents, expenseCents, netIncomeCents,
+      netIncomeAttributableToParentCents: netIncomeCents - nonControllingInterestInIncomeCents,
+      nonControllingInterestInIncomeCents,
+      totalAssetsCents, totalLiabilitiesCents, totalEquityCents,
+      nonControllingInterestCents,
+      equityAttributableToParentCents: totalEquityCents - nonControllingInterestCents,
+      unrealizedProfitEliminatedCents: normalized.unrealizedProfitCents,
+      equityInvestmentEliminatedCents: normalized.equityInvestmentCents,
     },
   };
 }
