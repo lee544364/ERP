@@ -4,6 +4,27 @@
 
 ---
 
+## 2026-12-31 | v0.5.0 | 采购与应付、销售与应收、质量闭环（履约与质量闭环）
+
+- **变更摘要**：
+  - **采购与应付（评审 #8）**：采购申请（PR）审批/驳回（`approval_status`）与分批转单（`purchase_requisition_conversions`、`PARTIAL/CONVERTED`）；真实采购发票三单匹配（供应商发票号/日期/单价/数量/税率、同供应商票号重复校验含冻结队列、可开票数量校验、默认 2% 价格容差、超容差写冻结队列 `purchase_invoice_holds` 并由审批/驳回处理、过账分录 借 2202 应付暂估 + 借/贷 2204 采购价格差异 + 借 2221 进项税额 / 贷 2203 应付账款、应付到期日按供应商 `payment_days`）；询报价 RFQ/报价/授标（可自动生成采购订单）；采购合同（最大数量/已调用数量、生效日/失效日、`CONTRACT_*` 校验、`EXHAUSTED`）。
+  - **销售与应收（评审 #9）**：ATP 按日查询（现存 + 采购未收 + 生产未完工 − 销售未发）与订单行 `atp_status/atp_confirmed_quantity`；客户信用额度/账期，超额度订单 `credit_status=HOLD`，HOLD 交货返回 409 `CREDIT_HOLD`，`releaseCreditHold` 放行；销售价格条件（客户专属优先、数量门槛降序、有效期，无价返回 `PRICE_NOT_FOUND`）；销售退货（可退数量、按交付加权平均成本或标准成本冲回库存与成本凭证，启用检验的退货入质检库存并生成 `SALES_RETURN_LINE` 检验批，缺计划整笔回滚）；销售贷项单（借 6001 / 贷 1122，核销未清应收，余额未核销保留 `unapplied_amount_cents`）；资金收付扩展：核销折让（借 6603 财务费用-现金折扣）、未分配收付款（收款贷 2205 预收账款 / 付款借 1123 预付账款）、后续核销（`CASH_APPLICATION`，同单同明细不可重复核销）、退款（`CASH_REFUND`，生成 `direction=REFUND` 的 `RFD-` 单据，全额退清原单置 `REFUNDED`）。
+  - **质量闭环（评审 #7 部分）**：检验计划版本与有效期（同物料递增 `version`、`effective_from` 不得早于当前版本、旧版本 `effective_to` 衔接、按业务日期取生效计划）；抽样方案 FIXED/PERCENT 与接收数 Ac（失败样本数 > Ac 即特性 FAIL，`QUALITY_INSPECTION_FAILED`）；结果复核（`review_required` 需 `reviewInspectionResults`）；NCR 状态机（OPEN → CONTAINED → ROOT_CAUSE_ANALYZED → ACTION_PLANNED → VERIFIED → CLOSED，验证无效退回、验证后修改重置、关闭后锁定）；CAPA 与行动项（无行动项/未完成不可验证、逾期标记、验证/关闭锁定）。
+- **架构及数据**：追加 V005（`V005__order_fulfillment_and_quality_closure.sql`，SQLite/MySQL 双套，由 `schema/tables.js` 与生成器产出），不改写 V001–V004：新增 13 张表（采购发票/发票行/发票冻结、询价单/报价、采购合同/合同行、销售退货/退货行、贷项单/贷项分摊、价格条件、NCR/CAPA 等）与旧表新列（客户信用/账期、供应商账期、采购订单合同、采购发票税额/价差/冻结、销售订单信用、销售订单行 ATP/价格来源/退货、收款单未核销/备注、核销折扣、PR 审批/转单、检验计划版本/抽样/复核、特性接收数、NCR 流程字段）；种子配置新增科目 `2204 采购价格差异`、`2205 预收账款`、`1123 预付账款`、`2221 应交税费-进项税额`、`6603 财务费用-现金折扣` 与凭证类型 `DG/RA/RF/RT`。`db.js` 迁移白名单增至 V001–V005。
+  - 新增后端模块 `purchasing.js`、`sales.js`，重写 `procurement.js`、`quality.js`，扩展 `operations.js`（抽取 `createPurchaseOrderInTx`、销售订单行/ATP/信用/价格、发票 `listSalesOrderLines`）、`finance.js`（折扣/未分配/核销/退款）、`validation.js`、`server.js`（新增 REST 路由）。
+  - 前端新增“采购协同”“履约与回款”页面，增强“采购申请”“销售订单”“质量管理”“主数据”页面（信用放行、检验计划版本/抽样/复核、NCR 处理/验证/关闭、CAPA、RFQ/合同/发票/退货等）。
+- **文档**：新增 `doc/prd/v0.5.0/prd.md`；更新 `README.md` 功能范围与文档链接；`doc/prd/qm/prd.md`、`acceptance.md` 追加 v0.5.0 质量闭环扩展；`review-response.md` 追加 v0.5.0 已交付范围与未交付归属。
+- **测试结果**：`npm test` 共 43 项测试，42 通过、1 跳过（MySQL 集成测试，默认跳过）、0 失败；新增 `purchasing.test.js`（5 项：PR 审批/驳回/分批转单、发票三单匹配与价差/税/应付到期日/重复票号、冻结审批/驳回/重新提交、RFQ 授标生成 PO、合同调用上限/有效期/耗尽）、`sales.test.js`（3 项：ATP/价格条件、信用 HOLD/放行/交货拦截、退货成本冲回/贷项单核销 AR）、`quality-workflow.test.js`（7 项：计划版本/有效期、抽样与 Ac、结果复核、NCR 状态机、CAPA、退货检验批、缺计划回滚）、`finance-cash.test.js`（3 项：现金折扣/部分清账/试算平衡、未分配收款/核销/退款、预付款与退回）；调整 `migration.test.js`（V005 表/列/科目/凭证类型断言）、`mrp.test.js`（PR 审批后转单）、`operations.test.js`（`invoicePurchaseOrder` 改从 `purchasing.js` 导入）、`quality.test.js`。`npm run build` 通过（338.93 kB JS，gzip 95.97 kB）；本地启动后端 `/api/health`、采购/销售/质量/资金新接口 HTTP 冒烟通过。MySQL 8.0 实机未验证（环境无 MySQL/Docker），维持补充验收项。
+- **发布方式**：本地演示环境更新；版本号 0.5.0，提交附 `v0.5.0` 标签并推送 `origin/master` 与标签。
+- **边界**：不含仓储执行/拣配发运、工序检验、返工/退供应商处置单、税务引擎、多币种/多账簿、审批流/权限审计、法定报表；预收/预付按订单自动核销与现金折扣自动计算未实现（由用户指定明细、折让金额与未分配金额）；ATP 为汇总可用量而非逐单分配；信用不含外部征信与担保。其余按 `review-response.md` 归属 v0.6.0/v0.7.0。
+
+## 2026-12-31 | 文档增补 | 财务零基础业财知识图谱
+
+- 面向财务基础薄弱的产品经理扩展离线 HTML：补充会计等式、借贷方向、科目与总账/子账关系、科目示例和勾稽控制。
+- 增加采购收货到付款、销售出库开票回款、预付费用摊销、分次收款、库存盘亏、凭证冲销、生产成本及差异等分步案例；解释成本中心分摊和库存→WIP→产成品→销售成本流转。
+- 更新文档版本及 MRP/QM 实现边界说明，使其对应 v0.4.0 演示能力。
+- 验证：检查 HTML 章节锚点、案例结构、版本文字和页面脚本；未运行应用测试（本次为文档变更）。
+
 ## 2026-12-31 | v0.4.1 | v0.4.0 评审修复：MRP 可行性/批量/firm 展开、销售交期、检验样本与 MySQL 测试入口
 
 - **变更摘要**：

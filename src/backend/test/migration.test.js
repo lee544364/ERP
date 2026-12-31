@@ -21,7 +21,7 @@ test('V001 database upgrades to latest schema without losing transactions and se
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -45,6 +45,19 @@ test('V001 database upgrades to latest schema without losing transactions and se
     assert.ok(resultColumns.includes('sample_no'));
     const proposalColumns = (await db.query('PRAGMA table_info(mrp_proposals)')).rows.map((row) => row.name);
     assert.ok(proposalColumns.includes('feasible_flag'));
+    const v5Tables = await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('purchase_invoice_holds','purchase_rfqs','purchase_quotes','purchase_contracts','purchase_contract_lines','purchase_requisition_conversions','sales_price_conditions','sales_returns','sales_return_lines','sales_credit_memos','credit_memo_allocations','quality_capas','quality_capa_actions') ORDER BY name");
+    assert.equal(v5Tables.rows.length, 13);
+    const v5OrderColumns = (await db.query('PRAGMA table_info(sales_orders)')).rows.map((row) => row.name);
+    assert.ok(v5OrderColumns.includes('credit_status'));
+    assert.ok(v5OrderColumns.includes('credit_reason'));
+    const v5LineColumns = (await db.query('PRAGMA table_info(sales_order_lines)')).rows.map((row) => row.name);
+    for (const column of ['returned_quantity', 'atp_status', 'atp_confirmed_quantity', 'price_source']) assert.ok(v5LineColumns.includes(column));
+    const v5InvoiceColumns = (await db.query('PRAGMA table_info(purchase_invoices)')).rows.map((row) => row.name);
+    for (const column of ['supplier_invoice_no', 'subtotal_cents', 'tax_rate', 'tax_amount_cents', 'price_variance_cents']) assert.ok(v5InvoiceColumns.includes(column));
+    const v5Accounts = await db.query("SELECT COUNT(*) AS count FROM gl_accounts WHERE account_code IN ('2204','2205','1123','2221','6603')");
+    assert.equal(Number(v5Accounts.rows[0].count), 5);
+    const v5DocTypes = await db.query("SELECT COUNT(*) AS count FROM finance_document_types WHERE document_type_code IN ('DG','RA','RF','RT')");
+    assert.equal(Number(v5DocTypes.rows[0].count), 4);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });

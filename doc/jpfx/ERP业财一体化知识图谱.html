@@ -21,7 +21,7 @@
     <div class="brand"><span class="brand-mark">E</span><span><strong>ERP AGENT · KNOWLEDGE MAP</strong><small>业财一体化运行机制</small></span></div>
     <div class="nav-caption">知识导航</div>
     <nav class="nav" id="nav">
-      <a href="#overview"><em>00</em>一张图看懂业财</a><a href="#architecture"><em>01</em>总体架构与对象</a><a href="#posting"><em>02</em>财务如何自动记账</a><a href="#cost"><em>03</em>成本如何归集</a><a href="#ar"><em>04</em>应收与销售回款</a><a href="#ap"><em>05</em>应付与采购付款</a><a href="#procurement"><em>06</em>采购执行闭环</a><a href="#sales"><em>07</em>销售执行闭环</a><a href="#production"><em>08</em>生产订单与成本</a><a href="#mrp"><em>09</em>MRP 如何运行</a><a href="#close"><em>10</em>月结与对账</a><a href="#data"><em>11</em>数据知识图谱</a><a href="#sapmap"><em>12</em>SAP 概念映射与边界</a>
+      <a href="#overview"><em>00</em>一张图看懂业财</a><a href="#basics"><em>00A</em>财务零基础</a><a href="#accounts"><em>00B</em>科目与总账</a><a href="#cases"><em>00C</em>分录案例</a><a href="#architecture"><em>01</em>总体架构与对象</a><a href="#posting"><em>02</em>财务如何自动记账</a><a href="#cost"><em>03</em>成本如何归集</a><a href="#ar"><em>04</em>应收与销售回款</a><a href="#ap"><em>05</em>应付与采购付款</a><a href="#procurement"><em>06</em>采购执行闭环</a><a href="#sales"><em>07</em>销售执行闭环</a><a href="#production"><em>08</em>生产订单与成本</a><a href="#mrp"><em>09</em>MRP 如何运行</a><a href="#close"><em>10</em>月结与对账</a><a href="#data"><em>11</em>数据知识图谱</a><a href="#sapmap"><em>12</em>SAP 概念映射与边界</a>
     </nav>
     <div class="side-note"><b>阅读方式</b><br>图中节点可点击查看定义；可搜索本页内容；打印按钮会生成适合保存为 PDF 的版式。</div>
   </aside>
@@ -30,7 +30,7 @@
       <div class="eyebrow">Integrated ERP · FI / CO · Supply Chain</div>
       <h1>ERP 业财一体化<br>知识图谱与运行机制</h1>
       <p>从需求、订单、库存和生产事件出发，沿着单据、会计事件、凭证、子账、总账、成本对象和月结一路追踪。说明“业务做了什么、财务何时记、成本落在哪、余额如何清、MRP 怎样算”。</p>
-      <div class="top-meta"><span class="pill">版本：ERP agent v0.3.0</span><span class="pill">单组织 · 单账簿 · CNY 教学模型</span><span class="pill">对象图可交互</span><span class="pill">独立 HTML · 无外部资源</span></div>
+      <div class="top-meta"><span class="pill">版本：ERP agent v0.4.0</span><span class="pill">单组织 · 单账簿 · CNY 教学模型</span><span class="pill">对象图可交互</span><span class="pill">独立 HTML · 无外部资源</span></div>
       <div class="actions"><button class="action" onclick="window.print()">打印 / 保存 PDF</button><button class="action" onclick="document.getElementById('search').focus()">搜索知识点</button></div>
     </div></header>
     <div class="content">
@@ -66,6 +66,41 @@
           <article class="card accent orange"><h3>法定账务事实</h3><p>借什么科目、贷什么科目、金额多少、属于哪个会计期间。</p><span class="tag o">FI / G/L</span></article>
           <article class="card accent purple"><h3>管理成本事实</h3><p>成本由哪个部门、生产订单、产品或内部项目承担。</p><span class="tag p">CO 对象</span></article>
         </div>
+      </section>
+
+      <section id="basics">
+        <div class="section-head"><div><h2>财务零基础：先学会读懂“钱、货、账”</h2><p>财务系统不是银行流水的另一种展示。它把企业发生的经济事实按规则分类，记录资产、欠款、收入和成本，并说明金额属于谁、哪段时间、什么业务。</p></div><span class="section-no">FI · 00A</span></div>
+        <div class="grid three">
+          <article class="card accent"><h3>业务发生，不等于收付现金</h3><p>采购到货时，货已经进仓，但供应商发票可能几天后才到；销售发货时，客户可能下月才付款。ERP 要分别记录货物流、债权债务和资金流。</p><p><b>产品设计提示：</b>收货、开票、付款应是不同业务动作和不同凭证时点。</p></article>
+          <article class="card accent teal"><h3>资产负债表讲“现在有什么、欠什么”</h3><p>资产是企业控制的资源，例如银行存款、应收账款、库存；负债是企业欠别人的钱，例如应付账款；权益是所有者投入和累计经营成果。</p><div class="formula">资产 = 负债 + 所有者权益</div></article>
+          <article class="card accent orange"><h3>利润表讲“一段时间赚了多少”</h3><p>收入和费用按期间归属。收入减去成本费用得到利润。利润不是银行余额：赊销可以先有收入、后收钱；预付款可以先付钱、后逐月形成费用。</p><div class="formula">利润 = 收入 − 成本 − 费用</div></article>
+        </div>
+        <h3 class="subhead">借方和贷方：只是左右两边，增减要看科目类型</h3>
+        <p class="dim">借方写左边，贷方写右边。每张凭证借方合计必须等于贷方合计。不能把“借”理解为借钱，也不能把“贷”理解为贷款。</p>
+        <div class="table-wrap"><table><thead><tr><th>科目类型</th><th>常见例子</th><th>通常余额方向</th><th>增加记哪边</th><th>记忆方法</th></tr></thead><tbody>
+          <tr><td>资产</td><td>银行、应收、库存、预付费用</td><td>借方</td><td>借方</td><td>企业拥有/可收回的资源增加，记借。</td></tr><tr><td>负债</td><td>应付账款、应付工资、应付暂估</td><td>贷方</td><td>贷方</td><td>企业欠款增加，记贷。</td></tr><tr><td>所有者权益</td><td>实收资本、留存收益</td><td>贷方</td><td>贷方</td><td>所有者权益增加，记贷。</td></tr><tr><td>收入</td><td>主营业务收入</td><td>贷方</td><td>贷方</td><td>收入增加会增加利润和权益，记贷。</td></tr><tr><td>成本/费用</td><td>主营业务成本、人工、制造费用</td><td>借方</td><td>借方</td><td>耗用资源形成成本费用，通常记借。</td></tr>
+        </tbody></table></div>
+        <div class="note"><b>余额速算：</b>资产、成本费用：期末余额 = 期初余额 + 本期借方 − 本期贷方。负债、权益、收入：期末余额 = 期初余额 + 本期贷方 − 本期借方。收入费用期末通常结转到利润，不像银行和库存那样长期保留余额。</div>
+        <h3 class="subhead">五个容易混淆的词</h3>
+        <div class="grid three"><article class="card"><h3>现金流</h3><p>钱什么时候进银行或从银行出去。付款/收款凭证会影响银行和往来款。</p></article><article class="card"><h3>收入/费用确认</h3><p>按业务和会计政策确认本期赚取的收入或耗用的资源，不一定与收付款同日。</p></article><article class="card"><h3>资产化</h3><p>价值暂时留在资产科目，未来随销售、领用或摊销再进入成本费用，例如库存和预付租金。</p></article></div>
+      </section>
+
+      <section id="accounts">
+        <div class="section-head"><div><h2>科目与总账：企业给每种金额贴的分类标签</h2><p>科目表（Chart of Accounts）规定系统可以用哪些类别记账；总账（G/L）按科目归集所有已过账凭证行，是财务报表和对账的核心账本。</p></div><span class="section-no">FI · 00B</span></div>
+        <div class="grid two"><article class="card accent"><h3>科目表不是业务单据清单</h3><p>“银行存款”“库存商品”“主营业务收入”是科目；“采购订单 45001”“销售发票 INV-18”是业务单据。许多不同单据可过到同一个科目，但仍保留各自的来源和明细。</p><p>科目主数据通常要定义：代码、名称、资产负债/损益类别、正常余额方向、是否统驭客户/供应商子账、是否按未清项管理、允许的公司/币种/税务属性。</p></article><article class="card accent teal"><h3>总账、明细账、余额表怎么串起来</h3><ol><li>来源业务生成已审核的会计事件。</li><li>过账规则生成凭证头和借贷行。</li><li>客户/供应商控制科目同时更新对应子账未清项目。</li><li>总账按科目、账簿、期间汇总凭证行形成余额。</li><li>试算平衡表查看所有科目的期初、借贷发生额和期末余额。</li></ol></article></div>
+        <div class="table-wrap"><table><thead><tr><th>示例科目</th><th>类别</th><th>常见方向</th><th>一笔业务如何影响它</th><th>产品/对账要点</th></tr></thead><tbody>
+          <tr><td><span class="code">1002</span> 银行存款</td><td>资产</td><td>借方</td><td>收款借记；付款贷记。</td><td>银行对账单与账面余额需调节。</td></tr><tr><td><span class="code">1122</span> 应收账款</td><td>资产/客户统驭科目</td><td>借方</td><td>客户发票借记；收款清账贷记。</td><td>总账余额应等于客户未清项合计。</td></tr><tr><td><span class="code">1405</span> 库存商品</td><td>资产</td><td>借方</td><td>收货/完工入库借记；发货/领料贷记。</td><td>数量×估价与库存总账价值要能核对。</td></tr><tr><td><span class="code">1408</span> 生产成本-WIP资产</td><td>资产（在制品）</td><td>借方</td><td>期末未完工生产订单已耗成本可按政策形成 WIP。</td><td>避免把未完工产品的全部投入直接当已售成本。</td></tr><tr><td><span class="code">2202</span> 应付暂估/收货发票差异</td><td>负债/过渡科目</td><td>贷方</td><td>收货贷记；供应商发票匹配时借记冲销。</td><td>收货未开票、发票与收货价量差异要解释并清理。</td></tr><tr><td><span class="code">2203</span> 应付账款</td><td>负债/供应商统驭科目</td><td>贷方</td><td>供应商发票贷记；付款清账借记。</td><td>总账余额应等于供应商未清发票合计。</td></tr><tr><td><span class="code">3001</span> 期初权益</td><td>权益</td><td>贷方</td><td>所有者投入或期初迁移贷记。</td><td>应由期初导入/股东权益业务形成。</td></tr><tr><td><span class="code">5001</span> 主营业务成本</td><td>损益/成本</td><td>借方</td><td>已发货产品的库存成本转为销售成本。</td><td>通常与收入按履约和政策匹配。</td></tr><tr><td><span class="code">5002</span> 生产订单在制成本</td><td>生产成本归集</td><td>借方</td><td>材料、作业活动等进入生产订单成本。</td><td>按生产订单/成本中心分析投入和结算。</td></tr><tr><td><span class="code">6001</span> 主营业务收入</td><td>损益/收入</td><td>贷方</td><td>确认销售收入时贷记。</td><td>收入确认时点由合同、履约和企业政策决定。</td></tr>
+        </tbody></table></div>
+        <div class="note bad"><b>平衡不等于正确：</b>借贷相等只证明凭证算术平衡。若把设备误记成维修费，或把客户款误记成收入，凭证仍可能平衡，因此还要校验业务来源、科目规则、税额、期间、客商、成本对象和审批状态。</div>
+        <div class="formula">凭证行 → 科目余额（按期间汇总）　　客户/供应商明细合计 ↔ 应收/应付统驭科目余额</div>
+      </section>
+
+      <section id="cases">
+        <div class="section-head"><div><h2>七个分步案例：从业务动作追到凭证和余额</h2><p>金额单位均为元。为突出核心逻辑，案例暂不含增值税、汇兑、折扣和复杂收入确认；真实产品需按企业税务及会计政策配置。</p></div><span class="section-no">FI · 00C</span></div>
+        <article class="card"><h3>案例 1：赊购原材料 500，收货、收到发票、付款是三件事</h3><p>收到材料先增加库存，并确认“货已到、票未到”的暂估；收到供应商发票后把暂估转成正式应付；付款时冲应付、减少银行存款。</p><div class="entry"><div class="entry-title">① 收货过账（库存增加，暂估负债增加）</div><div class="dr">借：库存/原材料 <b>500</b><span>资产增加</span></div><div>贷：应付暂估/GR-IR <b>500</b><span>负债增加</span></div></div><div class="entry"><div class="entry-title">② 发票匹配过账（暂估清掉，形成供应商应付）</div><div class="dr">借：应付暂估/GR-IR <b>500</b><span>冲销暂估</span></div><div>贷：应付账款-供应商 <b>500</b><span>建立供应商未清项目</span></div></div><div class="entry"><div class="entry-title">③ 付款并清账</div><div class="dr">借：应付账款-供应商 <b>500</b><span>应付减少/发票关闭</span></div><div>贷：银行存款 <b>500</b><span>资产减少</span></div></div><p class="micro">若货已收但供应商发票未到，期末仍有 GR/IR 余额；它不是“坏账”，而是提示收货与发票尚未匹配完成。</p></article>
+        <article class="card" style="margin-top:13px"><h3>案例 2：赊销商品，售价 1,000、库存成本 300</h3><p>出库是库存和成本动作；开票是收入与应收动作；收款是银行和应收清账动作。系统要分别保留三个业务时间点。</p><div class="entry"><div class="entry-title">① 交货/发货（库存成本转为销售成本）</div><div class="dr">借：主营业务成本 <b>300</b><span>费用/成本增加</span></div><div>贷：库存商品 <b>300</b><span>库存资产减少</span></div></div><div class="entry"><div class="entry-title">② 销售开票（确认收入并形成客户应收）</div><div class="dr">借：应收账款-客户 <b>1,000</b><span>客户欠款增加</span></div><div>贷：主营业务收入 <b>1,000</b><span>收入增加</span></div></div><div class="entry"><div class="entry-title">③ 客户付款</div><div class="dr">借：银行存款 <b>1,000</b><span>资金增加</span></div><div>贷：应收账款-客户 <b>1,000</b><span>未清发票关闭</span></div></div><p><b>毛利粗算：</b>收入 1,000 − 销售成本 300 = 毛利 700；尚未扣销售、管理、财务等期间费用。</p></article>
+        <div class="grid two" style="margin-top:13px"><article class="card"><h3>案例 3：预付一年租金 12,000</h3><p>付款日：借预付费用资产 12,000，贷银行 12,000。之后每月：借租金费用 1,000，贷预付费用 1,000。钱已经付完，但费用按受益月份逐步确认，年末预付余额为 0。</p></article><article class="card"><h3>案例 4：客户分两次回款</h3><p>销售发票形成应收 1,000。先收 600：借银行 600、贷应收 600，发票剩余未清 400；再收 400 后清账。产品应允许一笔收款分配多张发票，也允许一张发票分次收款，并记录未分配款。</p></article><article class="card"><h3>案例 5：盘点发现库存短少 100</h3><p>批准盘亏后：借库存盘亏损失 100，贷库存商品 100，同时库存数量减少。盘点差异先进入待审核状态，不能让员工直接改库存余额；原因、审批人和盘点单必须可追溯。</p></article><article class="card"><h3>案例 6：凭证为什么必须能冲销</h3><p>若把销售发票重复过账，不能删除已入账历史；应通过冲销凭证反向借贷并引用原凭证，再按正确业务重做。冲销要校验期间、权限、来源状态和是否已清账。</p></article></div>
+        <article class="card accent purple" style="margin-top:13px"><h3>案例 7：生产一批产品，实际投入 800，完工标准入库 750</h3><p>材料投入 500、人工/设备作业 200、制造费用 100。生产订单是成本“收集桶”；成本先归集到订单，完工时把产品成本转入库存。假设企业采用标准成本入库 750，则投入与入库的差额 50 需按企业差异政策结算。</p><div class="entry"><div class="entry-title">① 领料（材料成本进入生产订单）</div><div class="dr">借：生产订单成本-材料 <b>500</b><span>成本对象 = 生产订单 MO-001</span></div><div>贷：原材料/库存 <b>500</b><span>材料库存减少</span></div></div><div class="entry"><div class="entry-title">② 报工及制造费用分摊</div><div class="dr">借：生产订单成本-人工/制造费用 <b>300</b><span>成本对象 = MO-001</span></div><div>贷：作业分摊/制造费用吸收 <b>300</b><span>内部来源或吸收科目</span></div></div><div class="entry"><div class="entry-title">③ 完工入库 750；④ 订单差异 50（示意）</div><div class="dr">借：产成品库存 750；借：生产差异 50<span>差异方向取决于实际与标准</span></div><div>贷：生产订单成本 800<span>订单成本归零/结算</span></div></div><p class="micro">差异究竟进入存货、销售成本还是当期损益，取决于计价方法、完工状态、结算规则和适用会计政策。未完工订单可能保留 WIP，不应在每次领料时直接把全部成本视为已售成本。</p></article>
       </section>
 
       <section id="architecture">
@@ -135,6 +170,8 @@
         </tbody></table></div>
         <h3 class="subhead">生产成本构成与订单成本流</h3>
         <div class="formula">生产订单实际成本 = 实际材料耗用 + 实际作业活动 + 间接费用吸收 + 外协服务 ± 退料/调整<br>订单差异 = 生产订单实际成本 − 已入库产成品价值 − 期末在制品（按选定结算逻辑）</div>
+        <div class="grid two" style="margin-top:13px"><article class="card accent purple"><h3>成本、费用、库存和 WIP 的关系</h3><p>买入材料时通常先成为库存资产；领到尚未完工的生产订单后转成在制成本；完工后转成产成品库存；产成品发给客户后才按计价规则转为销售成本。只有已经消耗且不再带来未来经济利益的部分，才通常进入当期损益。</p><div class="state"><span>原材料库存</span><i>→</i><span>生产订单 / WIP</span><i>→</i><span>产成品库存</span><i>→</i><span>销售成本</span></div></article><article class="card accent orange"><h3>成本中心和生产订单不是一回事</h3><p>成本中心回答“哪个长期部门负责这笔费用”，例如维修部；生产订单回答“哪一批产品实际用了多少资源”。维修部可能先承担维修工资，再按机器工时把费用分配给多个生产订单。产品经理要让规则能解释发送方、接收方、分摊依据、运行期间和冲销方式。</p></article></div>
+        <div class="note"><b>小例子：</b>维修中心本月费用 300，A 线机器运行 60 小时、B 线 25 小时、C 线 15 小时。按 100 小时作业量分摊，三个接收方分别承担 180、75、45。分摊前后企业总成本仍为 300；变化的是“成本由谁承担”的分析归属。</div>
         <div class="flow"><div class="flow-step"><b>计划订单成本</b><small>BOM 标准用量 × 标准/计划价 + 路线标准工时 × 活动费率 + 间接费</small></div><span class="arrow">→</span><div class="flow-step"><b>发料 / 报工</b><small>真实材料数量、活动数量、费率和过账日期进入订单</small></div><span class="arrow">→</span><div class="flow-step"><b>订单累计实际</b><small>按成本要素、物料、活动类型和成本对象分解</small></div><span class="arrow">→</span><div class="flow-step"><b>完工入库</b><small>贷记订单成本，借记产成品库存</small></div><span class="arrow">→</span><div class="flow-step"><b>WIP / 差异结算</b><small>未完工留 WIP；完工订单将残余差异结算到存货/损益</small></div></div>
         <h3 class="subhead">成本归集与分摊的控制点</h3>
         <div class="grid two">
@@ -249,7 +286,7 @@
           <article class="card"><h3>MRP ≠ ATP</h3><p>MRP 解决未来物料供需计划与补货建议；ATP（可承诺量）回答某个客户订单是否能在指定日期承诺。ATP 通常逐订单确认，MRP 面向计划周期和整体供应平衡。</p></article>
           <article class="card"><h3>MRP ≠ 会计过账</h3><p>MRP 创建的是需求/供应建议，通常不直接形成 FI 凭证。采购收货、发票、生产领料、报工和完工实际发生后才触发库存/财务过账。订单承诺可供管理分析。</p></article>
         </div>
-        <div class="note bad"><b>当前产品边界：</b>ERP agent v0.3.0 已有 BOM、生产订单、采购订单、库存和成本过账，但尚未实现完整的需求时间线、分层 BOM 时段净算、批量策略、提前期排程、产能排程和 MRP 建议/异常工作台。上面是目标能力蓝图，不应误读为现有程序已提供的 MRP 功能。</div>
+        <div class="note bad"><b>当前产品边界：</b>v0.4.0 已实现基础 MRP 需求净算、BOM 展开、批量建议及建议确认/转换，同时支持基础质量检验；本图谱的时间桶、例外处理和产能/排程扩展属于目标蓝图，不能据此推断演示程序已覆盖完整 SAP MRP 能力。</div>
       </section>
 
       <section id="close">
@@ -284,7 +321,7 @@
           <tr><td>会计事件</td><td>来源单据 → FI 凭证头/行 → 总账期间余额</td><td>自动过账与汇总</td><td>业务事件为什么产生这张凭证？余额能否逐笔重算？</td></tr>
           <tr><td>凭证行</td><td>客户/供应商/物料/仓库/成本中心/生产订单/利润中心</td><td>多维会计归属</td><td>这笔费用属于哪个部门/产品/订单/区域？</td></tr>
         </tbody></table></div>
-        <h3 class="subhead">ERP agent v0.3.0 逻辑表映射</h3>
+        <h3 class="subhead">ERP agent v0.4.0 逻辑表映射</h3>
         <div class="table-wrap"><table><thead><tr><th>领域对象</th><th>当前实现表</th><th>职责</th><th>追溯字段/约束</th></tr></thead><tbody>
           <tr><td>会计事件和凭证</td><td><code>accounting_events</code>、<code>vouchers</code>、<code>voucher_lines</code></td><td>来源事件、凭证头与借贷行</td><td>event_type、source_type/source_id、voucher_date、line_no</td></tr>
           <tr><td>维度和总账汇总</td><td><code>voucher_dimensions</code>、<code>gl_accounts</code>、<code>account_period_balances</code></td><td>成本对象维度、科目属性、期间借贷/期末余额</td><td>account_code + period_code；凭证行为汇总来源</td></tr>
@@ -305,11 +342,11 @@
           <tr><td>物料移动与估价</td><td>Material Document、Movement Type、Valuation Class、GR/IR</td><td>数量移动触发库存价值和科目确定；收货/发票时差由 GR/IR 处理。</td><td>移动平均成本和暂估模型；未实现完整移动类型、税费、批次和 Material Ledger。</td></tr>
           <tr><td>成本中心会计</td><td>Cost Center、Activity Type、Assessment/Distribution Cycle</td><td>原始成本归集、活动费率、周期发送方/接收方和分摊追溯。</td><td>成本中心、费率、百分比分摊；驱动量周期、分摊循环版本仍需扩展。</td></tr>
           <tr><td>产品成本与生产订单</td><td>Product Cost by Order、WIP、Variance、Settlement</td><td>计划成本估算、实际成本收集、在制品、差异类别和结算规则。</td><td>已实现简化的实际材料/报工、WIP 和总差异结算；未覆盖完整差异类别与 settlement profile。</td></tr>
-          <tr><td>计划与供应</td><td>MRP Live / Classic MRP、Planned Order、Purchase Requisition、ATP</td><td>需求/供应时间线、净算、BOM 展开、批量、提前期和计划员例外。</td><td>MRP 是目标蓝图；当前尚未开发净算引擎。</td></tr>
+          <tr><td>计划与供应</td><td>MRP Live / Classic MRP、Planned Order、Purchase Requisition、ATP</td><td>需求/供应时间线、净算、BOM 展开、批量、提前期和计划员例外。</td><td>已具备基础净算与建议；高级策略、产能约束和完整例外处置仍属扩展范围。</td></tr>
         </tbody></table></div>
         <h3 class="subhead">产品分阶段路线建议</h3>
         <div class="grid four">
-          <article class="card accent"><span class="tag b">阶段 1 · 已有 v0.3.0</span><h3>事务级业财闭环</h3><p>库存与凭证同事务，采购/销售分批执行，FI 凭证、应收应付、基本 CO 归集与月结检查。</p></article>
+          <article class="card accent"><span class="tag b">阶段 1 · 已有 v0.4.0</span><h3>事务级业财闭环</h3><p>库存与凭证同事务，采购/销售分批执行，FI 凭证、应收应付、基本 CO 归集与月结检查。</p></article>
           <article class="card accent teal"><span class="tag t">阶段 2 · 供应计划</span><h3>需求管理与 MRP</h3><p>需求时间桶、BOM 版本/损耗、供应合并、批量策略、提前期、计划订单/采购建议和异常消息。</p></article>
           <article class="card accent orange"><span class="tag o">阶段 3 · 运营控制</span><h3>仓储、质量与能力</h3><p>批次/序列号、质量检验、库位拣配、工作中心能力、报工校验、采购和信用审批。</p></article>
           <article class="card accent purple"><span class="tag p">阶段 4 · 完整 FI/CO</span><h3>法定核算和多维盈利</h3><p>税务、多币种、多账簿、汇兑、固定资产、银行接口、标准成本卷积、差异类别、产品实际成本和获利分析。</p></article>
@@ -323,7 +360,7 @@
           <li>SAP Help Portal：<a href="https://help.sap.com/docs/SAP_ERP/b704a8db767040a08100adc846218964/be5eb6531de6b64ce10000000a174cb4.html" target="_blank" rel="noreferrer">Invoices for Purchase Orders</a>，收货与发票使用 GR/IR 清账、不同到达顺序下的发票校验逻辑。</li>
         </ul>
       </section>
-      <footer class="footer">ERP agent · 业财一体化知识图谱 · v0.3.0 · 教学与架构说明文档。业务规则、估价方法、收入确认、税务和法定报表必须按企业适用准则、政策及配置确认。</footer>
+      <footer class="footer">ERP agent · 业财一体化知识图谱 · v0.4.0 · 教学与架构说明文档。业务规则、估价方法、收入确认、税务和法定报表必须按企业适用准则、政策及配置确认。</footer>
     </div>
   </main>
 </div>

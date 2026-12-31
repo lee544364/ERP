@@ -29,7 +29,8 @@ before(async () => {
   ({ db, closeDatabase, initializeDatabase } = database);
   const operations = await import('../src/operations.js');
   ({ createPurchaseOrder, receivePurchaseOrder, createSalesOrder, shipSalesOrder, createProductionOrder, issueProductionOrder, completeProductionOrder, adjustInventory } = operations);
-  ({ invoicePurchaseOrder, deliverSalesOrder, invoiceSalesOrder } = operations);
+  ({ deliverSalesOrder, invoiceSalesOrder } = operations);
+  ({ invoicePurchaseOrder } = await import('../src/purchasing.js'));
   const finance = await import('../src/finance.js');
   ({ createCashDocument, runPeriodClose } = finance);
   await initializeDatabase();

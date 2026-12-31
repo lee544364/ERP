@@ -57,8 +57,8 @@ test('purchase receipt with inspection required enters quality stock and creates
   const item = await db.query('SELECT inspection_required FROM items WHERE id=?', [itemId]);
   assert.equal(Number(item.rows[0].inspection_required), 1);
   await assert.rejects(
-    quality.createInspectionPlan({ planCode: 'IP-DUP', planName: '重复计划', itemId, characteristics: [{ code: 'A', name: 'A', lowerLimit: 1 }] }),
-    /已存在有效检验计划/,
+    quality.createInspectionPlan({ planCode: 'IP-FGQC', planName: '重复计划编码', itemId, characteristics: [{ code: 'A', name: 'A', lowerLimit: 1 }] }),
+    /已存在/,
   );
 
   const purchaseId = await operations.createPurchaseOrder({ supplierId: 1, warehouseId: 1, lines: [{ itemId, quantity: 10, unitPrice: 12 }] });

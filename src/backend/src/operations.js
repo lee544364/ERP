@@ -3,6 +3,7 @@ import { fail } from './errors.js';
 import { utcNow, utcDate, documentNo, moneyCents, numericSourceId, postJournal } from './accounting.js';
 import { applyInventory } from './inventory.js';
 import { createInspectionLot } from './quality.js';
+import { resolveSalesPrice, atpAtDate, getCustomerCredit } from './sales.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 
@@ -28,8 +29,8 @@ export const listMasters = async (name) => {
 export async function createMaster(name, input) {
   const now = utcNow();
   if (name === 'items') return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, now, now]);
-  if (name === 'customers') return insertMaster('customers', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
-  if (name === 'suppliers') return insertMaster('suppliers', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
+  if (name === 'customers') return insertMaster('customers', ['code', 'name', 'credit_limit_cents', 'payment_days', 'created_at', 'updated_at'], [input.code, input.name, moneyCents(input.creditLimit ?? 0), input.paymentDays ?? 30, now, now]);
+  if (name === 'suppliers') return insertMaster('suppliers', ['code', 'name', 'payment_days', 'created_at', 'updated_at'], [input.code, input.name, input.paymentDays ?? 30, now, now]);
   if (name === 'warehouses') return insertMaster('warehouses', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
   if (name === 'boms') {
     return db.transaction(async (tx) => {
@@ -78,17 +79,19 @@ async function assertOrderItems(tx, lineItems, allowedTypes) {
   }
 }
 
+export async function createPurchaseOrderInTx(tx, input) {
+  await assertRefs(tx, 'suppliers', input.supplierId, 'supplier');
+  await assertRefs(tx, 'warehouses', input.warehouseId, 'warehouse');
+  await assertOrderItems(tx, input.lines, ['RAW', 'SEMI', 'FINISHED']);
+  const now = utcNow();
+  const orderNo = documentNo('PO');
+  const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, expected_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', input.orderDate ?? utcDate(), input.expectedDate ?? null, now, now]);
+  for (const line of input.lines) await tx.query('INSERT INTO purchase_order_lines (order_id, item_id, ordered_quantity, received_quantity, unit_price_cents, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), now, now]);
+  return order.insertId;
+}
+
 export async function createPurchaseOrder(input) {
-  return db.transaction(async (tx) => {
-    await assertRefs(tx, 'suppliers', input.supplierId, 'supplier');
-    await assertRefs(tx, 'warehouses', input.warehouseId, 'warehouse');
-    await assertOrderItems(tx, input.lines, ['RAW', 'SEMI', 'FINISHED']);
-    const now = utcNow();
-    const orderNo = documentNo('PO');
-    const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, expected_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', input.orderDate ?? utcDate(), input.expectedDate ?? null, now, now]);
-    for (const line of input.lines) await tx.query('INSERT INTO purchase_order_lines (order_id, item_id, ordered_quantity, received_quantity, unit_price_cents, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), now, now]);
-    return order.insertId;
-  });
+  return db.transaction((tx) => createPurchaseOrderInTx(tx, input));
 }
 
 export async function createSalesOrder(input) {
@@ -97,11 +100,53 @@ export async function createSalesOrder(input) {
     await assertRefs(tx, 'warehouses', input.warehouseId, 'warehouse');
     await assertOrderItems(tx, input.lines, ['FINISHED', 'SEMI']);
     const now = utcNow();
+    const orderDate = input.orderDate ?? utcDate();
     const orderNo = documentNo('SO');
-    const order = await tx.query('INSERT INTO sales_orders (order_no, customer_id, warehouse_id, status, order_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [orderNo, input.customerId, input.warehouseId, 'OPEN', input.orderDate ?? utcDate(), now, now]);
-    for (const line of input.lines) await tx.query('INSERT INTO sales_order_lines (order_id, item_id, ordered_quantity, shipped_quantity, unit_price_cents, requested_date, confirmed_date, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), line.requestedDate ?? null, line.confirmedDate ?? null, now, now]);
+    const prepared = [];
+    let orderTotalCents = 0;
+    for (const line of input.lines) {
+      const demandDate = line.confirmedDate ?? line.requestedDate ?? orderDate;
+      let unitPriceCents;
+      let priceSource = 'MANUAL';
+      if (line.unitPrice === undefined || line.unitPrice === null) {
+        const price = await resolveSalesPrice(tx, { itemId: line.itemId, customerId: input.customerId, quantity: line.quantity, date: orderDate });
+        if (!price) fail(409, 'PRICE_NOT_FOUND', `物料 ${line.itemId} 在日期 ${orderDate} 未找到有效销售价格条件，请手工填写单价`, { itemId: line.itemId });
+        unitPriceCents = price.unitPriceCents;
+        priceSource = 'CONDITION';
+      } else {
+        unitPriceCents = moneyCents(line.unitPrice);
+      }
+      const atp = await atpAtDate(tx, { itemId: line.itemId, warehouseId: input.warehouseId, date: demandDate });
+      const confirmedQuantity = Math.max(0, Math.min(Number(line.quantity), roundQuantity3(atp.atp)));
+      const atpStatus = confirmedQuantity >= Number(line.quantity) - 0.0001 ? 'FULL' : confirmedQuantity > 0 ? 'PARTIAL' : 'NONE';
+      orderTotalCents += Math.round(Number(line.quantity) * unitPriceCents);
+      prepared.push({ ...line, unitPriceCents, priceSource, atpStatus, atpConfirmedQuantity: confirmedQuantity, demandDate });
+    }
+    let creditStatus = 'OK';
+    let creditReason = null;
+    const credit = await getCustomerCredit(tx, input.customerId);
+    if (credit.limited && credit.totalExposureCents + orderTotalCents > credit.creditLimitCents) {
+      creditStatus = 'HOLD';
+      creditReason = `订单金额 ${(orderTotalCents / 100).toFixed(2)} 加现有敞口 ${(credit.totalExposureCents / 100).toFixed(2)} 超出信用额度 ${(credit.creditLimitCents / 100).toFixed(2)}`;
+    }
+    const order = await tx.query(
+      'INSERT INTO sales_orders (order_no, customer_id, warehouse_id, status, order_date, credit_status, credit_reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [orderNo, input.customerId, input.warehouseId, 'OPEN', orderDate, creditStatus, creditReason, now, now],
+    );
+    for (const line of prepared) {
+      await tx.query(
+        `INSERT INTO sales_order_lines
+          (order_id, item_id, ordered_quantity, shipped_quantity, returned_quantity, unit_price_cents, requested_date, confirmed_date, atp_status, atp_confirmed_quantity, price_source, created_at, updated_at)
+          VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [order.insertId, line.itemId, line.quantity, line.unitPriceCents, line.requestedDate ?? null, line.confirmedDate ?? null, line.atpStatus, line.atpConfirmedQuantity, line.priceSource, now, now],
+      );
+    }
     return order.insertId;
   });
+}
+
+function roundQuantity3(value) {
+  return Math.round(Number(value) * 1000) / 1000;
 }
 
 export async function createProductionOrderInTx(tx, input) {
@@ -167,42 +212,13 @@ export async function receivePurchaseOrder(orderId, requestedLines = null) {
   });
 }
 
-export async function invoicePurchaseOrder(orderId, requestedLines = null) {
-  return db.transaction(async (tx) => {
-    const orders = await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [orderId]);
-    if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
-    const order = orders[0];
-    const lines = await rows(tx, `SELECT l.*, COALESCE((SELECT SUM(i.invoiced_quantity) FROM purchase_invoice_lines i WHERE i.purchase_order_line_id=l.id),0) AS invoiced_quantity FROM purchase_order_lines l WHERE l.order_id=? ORDER BY l.id`, [orderId]);
-    const byId = new Map(lines.map((line) => [Number(line.id), line]));
-    const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.received_quantity) - Number(line.invoiced_quantity) })).filter((line) => line.quantity > 0);
-    if (!quantities.length) fail(409, 'NOTHING_TO_INVOICE', '没有已收货且未开票数量');
-    if (new Set(quantities.map((line) => Number(line.lineId))).size !== quantities.length) fail(400, 'DUPLICATE_ORDER_LINE', '同一订单行不能重复开票');
-    let total = 0;
-    for (const item of quantities) {
-      const line = byId.get(Number(item.lineId));
-      if (!line) fail(400, 'PURCHASE_LINE_NOT_FOUND', '采购订单行不存在');
-      if (Number(item.quantity) > Number(line.received_quantity) - Number(line.invoiced_quantity) + 0.0001) fail(409, 'INVOICE_OVER_RECEIPT', '采购发票数量不能超过已收货未开票数量');
-      total += Math.round(Number(item.quantity) * Number(line.unit_price_cents));
-    }
-    const invoiceNo = documentNo('PI'); const date = utcDate(); const sourceId = numericSourceId();
-    const voucher = await postJournal(tx, { eventType: 'PURCHASE_INVOICE', sourceType: 'PURCHASE_INVOICE', sourceId, amountCents: total, summary: `采购发票 ${invoiceNo} / ${order.order_no}`, date, journalLines: [
-      { line_no: 1, account_code: '2202', account_name: '应付暂估', side: 'DEBIT', amountCents: total },
-      { line_no: 2, account_code: '2203', account_name: '应付账款', side: 'CREDIT', amountCents: total },
-    ] });
-    const invoice = await tx.query('INSERT INTO purchase_invoices (invoice_no, supplier_id, purchase_order_id, invoice_date, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [invoiceNo, order.supplier_id, orderId, date, total, voucher.id, 'POSTED', utcNow()]);
-    for (const item of quantities) { const line = byId.get(Number(item.lineId)); const receiptValue = Math.round(Number(item.quantity) * Number(line.unit_price_cents)); await tx.query('INSERT INTO purchase_invoice_lines (invoice_id, purchase_order_line_id, invoiced_quantity, unit_price_cents, receipt_value_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [invoice.insertId, line.id, item.quantity, line.unit_price_cents, receiptValue, utcNow()]); }
-    const due = new Date(`${date}T00:00:00Z`); due.setUTCDate(due.getUTCDate()+30);
-    await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['SUPPLIER', order.supplier_id, 'KR', invoice.insertId, voucher.id, 'CNY', total, total, due.toISOString().slice(0,10), 'OPEN', utcNow(), utcNow()]);
-    return { invoiceNo, amountCents: total, voucherNo: voucher.voucher_no };
-  });
-}
-
 export async function deliverSalesOrder(orderId, requestedLines = null) {
   return db.transaction(async (tx) => {
     const orders = await rows(tx, 'SELECT * FROM sales_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '销售订单不存在');
     const order = orders[0];
     if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '销售订单已完成或取消');
+    if (order.credit_status === 'HOLD') fail(409, 'CREDIT_HOLD', '销售订单处于信用冻结状态，需先由信用主管释放后才能交货');
     const lines = await rows(tx, 'SELECT * FROM sales_order_lines WHERE order_id=? ORDER BY id', [orderId]);
     const lineById = new Map(lines.map((line) => [Number(line.id), line]));
     const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.ordered_quantity) - Number(line.shipped_quantity) })).filter((line) => line.quantity > 0);
@@ -263,7 +279,9 @@ export async function invoiceSalesOrder(orderId, requestedLines = null) {
       const line = lineById.get(Number(requested.lineId));
       await tx.query('INSERT INTO sales_invoice_lines (invoice_id, sales_order_line_id, invoiced_quantity, unit_price_cents, created_at) VALUES (?, ?, ?, ?, ?)', [invoice.insertId, line.id, requested.quantity, line.unit_price_cents, utcNow()]);
     }
-    const dueDate = new Date(`${date}T00:00:00Z`); dueDate.setUTCDate(dueDate.getUTCDate() + 30);
+    const customerRow = await rows(tx, 'SELECT payment_days FROM customers WHERE id=?', [order.customer_id]);
+    const customerPaymentDays = Number(customerRow[0]?.payment_days ?? 30);
+    const dueDate = new Date(`${date}T00:00:00Z`); dueDate.setUTCDate(dueDate.getUTCDate() + customerPaymentDays);
     await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['CUSTOMER', order.customer_id, 'DR', invoice.insertId, voucher.id, 'CNY', amountCents, amountCents, dueDate.toISOString().slice(0, 10), 'OPEN', utcNow(), utcNow()]);
     return { invoiceNo, amountCents, voucherNo: voucher.voucher_no };
   });

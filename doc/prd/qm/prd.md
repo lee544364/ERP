@@ -31,3 +31,14 @@
 ## 不在本版本范围
 
 抽样方案与 AQL、检验工具/量具、检验成本、多次收货分批次检验、库存转质检、质量证书、供应商质量评分、客户投诉/8D、纠正预防措施（CAPA）、检验批合并/拆分、UD 自动决策与审批流。
+
+## v0.5.0 扩展（质量闭环）
+
+> 以下内容由 v0.5.0 交付并覆盖上文“仅记录”“不在本版本范围”的限制；完整规则、接口与验收见 [`doc/prd/v0.5.0/prd.md`](../v0.5.0/prd.md)。
+
+- **计划版本**：同一物料可维护多个检验计划版本，新版本自动递增 `version`；新版本生效日不得早于当前最新版本（`INSPECTION_PLAN_EFFECTIVE_OVERLAP`）；新版本晚于旧版本生效时旧版本自动在前一天失效；收货/完工/退货按业务日期取生效计划（`effective_from`、`version` 降序）；计划编码全局唯一（`INSPECTION_PLAN_CODE_EXISTS`）。
+- **抽样方案与 Ac**：`FIXED` 使用特性 `sample_size`；`PERCENT` 按批次数量 × `sample_percent` 向上取整（至少 1 且不超过批次数量）；特性 `accept_number` 为允许不合格样本数，失败样本数超过 Ac 才判定特性不合格。
+- **结果复核**：`review_required=1` 的计划须先调用结果复核（`reviewer`、`remark`），否则使用决策返回 `RESULT_REVIEW_REQUIRED`。
+- **NCR 流程**：状态 `OPEN → CONTAINED → ROOT_CAUSE_ANALYZED → ACTION_PLANNED → VERIFIED → CLOSED`；拒收写入供应商与处置方式（采购来源 `RETURN_SUPPLIER`、其他 `REWORK`，报废 `SCRAP`）；`verifyNonconformance` 校验信息完整（`NCR_INCOMPLETE`），`effective=false` 退回措施制定；仅 VERIFIED 可关闭（`NCR_NOT_VERIFIED`）；关闭后不可修改/验证/重复关闭（`NCR_ALREADY_CLOSED`）。
+- **CAPA**：`quality_capas` / `quality_capa_actions`；行动项全部完成且至少一条后才可验证有效性（`CAPA_NO_ACTIONS`、`CAPA_ACTIONS_INCOMPLETE`）；仅 VERIFIED 可关闭（`CAPA_NOT_VERIFIED`）；已验证/关闭后锁定（`CAPA_NOT_EDITABLE`）；列表返回逾期与行动项统计。
+- **退货检验**：启用检验的物料发生销售退货时，退货数量进入质检库存并生成来源 `SALES_RETURN_LINE` 的检验批；无有效检验计划则整笔退货回滚（`INSPECTION_PLAN_MISSING`）。

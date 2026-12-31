@@ -94,35 +94,150 @@ export async function createCashDocument(input) {
     if (!party.length) fail(400, 'PARTY_NOT_FOUND', '往来单位不存在或已停用');
     const cashDocNo = documentNo(customerReceipt ? 'RCPT' : 'PAY');
     const selected = [];
-    let total = 0;
-    for (const item of input.items) {
+    let allocated = 0;
+    let discountTotal = 0;
+    const items = input.items ?? [];
+    for (const item of items) {
       const open = await rows(tx, 'SELECT * FROM subledger_items WHERE id=? AND party_type=? AND party_id=? AND status IN (?,?)', [item.subledgerItemId, expectedParty, input.partyId, 'OPEN', 'PARTIAL']);
       if (!open.length) fail(400, 'SUBLEDGER_ITEM_NOT_OPEN', `往来明细 ${item.subledgerItemId} 不存在、已清账或不属于该往来单位`);
       const value = amountCents(item.amount);
-      if (value <= 0 || value > Number(open[0].open_amount_cents)) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额必须大于零且不能超过未清金额');
-      selected.push({ entry: open[0], amount: value });
-      total += value;
+      const discount = amountCents(item.discount ?? 0);
+      if (value <= 0) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额必须大于零');
+      if (discount < 0) fail(400, 'CLEARING_AMOUNT_INVALID', '回款折让金额不能为负数');
+      if (value + discount > Number(open[0].open_amount_cents)) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额与折让之和不能超过未清金额');
+      selected.push({ entry: open[0], amount: value, discount });
+      allocated += value;
+      discountTotal += discount;
     }
-    if (!total) fail(400, 'CASH_AMOUNT_INVALID', '收付款金额必须大于零');
+    const unapplied = amountCents(input.unappliedAmount ?? 0);
+    if (unapplied < 0) fail(400, 'CASH_AMOUNT_INVALID', '未分配金额不能为负数');
+    const totalCash = allocated + unapplied;
+    if (totalCash <= 0) fail(400, 'CASH_AMOUNT_INVALID', '收付款金额必须大于零');
     const sourceId = numericSourceId();
     const date = input.transactionDate ?? utcDate();
     const eventType = customerReceipt ? 'CUSTOMER_RECEIPT' : 'SUPPLIER_PAYMENT';
-    const journalLines = customerReceipt ? [
-      { line_no: 1, account_code: input.bankAccountCode, account_name: '银行存款', side: 'DEBIT', amountCents: total },
-      { line_no: 2, account_code: '1122', account_name: '应收账款', side: 'CREDIT', amountCents: total },
-    ] : [
-      { line_no: 1, account_code: '2203', account_name: '应付账款', side: 'DEBIT', amountCents: total },
-      { line_no: 2, account_code: input.bankAccountCode, account_name: '银行存款', side: 'CREDIT', amountCents: total },
-    ];
-    const voucher = await postJournal(tx, { eventType, sourceType: 'CASH_DOCUMENT', sourceId, amountCents: total, summary: `${customerReceipt ? '客户收款' : '供应商付款'} ${cashDocNo}`, date, journalLines });
-    const cash = await tx.query('INSERT INTO cash_documents (cash_document_no, direction, party_type, party_id, bank_account_code, amount_cents, transaction_date, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [cashDocNo, input.direction, input.partyType, input.partyId, input.bankAccountCode, total, date, voucher.id, 'POSTED', utcNow()]);
-    for (const selectedItem of selected) {
-      const next = Number(selectedItem.entry.open_amount_cents) - selectedItem.amount;
-      const status = next === 0 ? 'CLEARED' : 'PARTIAL';
-      await tx.query('INSERT INTO subledger_clearings (cash_document_id, subledger_item_id, amount_cents, created_at) VALUES (?, ?, ?, ?)', [cash.insertId, selectedItem.entry.id, selectedItem.amount, utcNow()]);
-      await tx.query('UPDATE subledger_items SET open_amount_cents=?, status=?, updated_at=? WHERE id=?', [next, status, utcNow(), selectedItem.entry.id]);
+    const journalLines = [];
+    let lineNo = 1;
+    if (customerReceipt) {
+      journalLines.push({ line_no: lineNo++, account_code: input.bankAccountCode, account_name: '银行存款', side: 'DEBIT', amountCents: totalCash });
+      if (discountTotal > 0) journalLines.push({ line_no: lineNo++, account_code: '6603', account_name: '财务费用-现金折扣', side: 'DEBIT', amountCents: discountTotal });
+      if (allocated + discountTotal > 0) journalLines.push({ line_no: lineNo++, account_code: '1122', account_name: '应收账款', side: 'CREDIT', amountCents: allocated + discountTotal });
+      if (unapplied > 0) journalLines.push({ line_no: lineNo++, account_code: '2205', account_name: '预收账款', side: 'CREDIT', amountCents: unapplied });
+    } else {
+      if (allocated + discountTotal > 0) journalLines.push({ line_no: lineNo++, account_code: '2203', account_name: '应付账款', side: 'DEBIT', amountCents: allocated + discountTotal });
+      if (unapplied > 0) journalLines.push({ line_no: lineNo++, account_code: '1123', account_name: '预付账款', side: 'DEBIT', amountCents: unapplied });
+      journalLines.push({ line_no: lineNo++, account_code: input.bankAccountCode, account_name: '银行存款', side: 'CREDIT', amountCents: totalCash });
+      if (discountTotal > 0) journalLines.push({ line_no: lineNo++, account_code: '6603', account_name: '财务费用-现金折扣', side: 'CREDIT', amountCents: discountTotal });
     }
-    return { cashDocumentNo: cashDocNo, voucherNo: voucher.voucher_no, amountCents: total };
+    const voucher = await postJournal(tx, { eventType, sourceType: 'CASH_DOCUMENT', sourceId, amountCents: totalCash + discountTotal, summary: `${customerReceipt ? '客户收款' : '供应商付款'} ${cashDocNo}`, date, journalLines });
+    const now = utcNow();
+    const cash = await tx.query(
+      `INSERT INTO cash_documents (cash_document_no, direction, party_type, party_id, bank_account_code, amount_cents, unapplied_amount_cents, transaction_date, voucher_id, status, remark, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [cashDocNo, input.direction, input.partyType, input.partyId, input.bankAccountCode, totalCash, unapplied, date, voucher.id, 'POSTED', input.remark ?? null, now],
+    );
+    for (const selectedItem of selected) {
+      const cleared = selectedItem.amount + selectedItem.discount;
+      const next = Number(selectedItem.entry.open_amount_cents) - cleared;
+      const status = next === 0 ? 'CLEARED' : 'PARTIAL';
+      await tx.query('INSERT INTO subledger_clearings (cash_document_id, subledger_item_id, amount_cents, discount_cents, created_at) VALUES (?, ?, ?, ?, ?)', [cash.insertId, selectedItem.entry.id, selectedItem.amount, selectedItem.discount, now]);
+      await tx.query('UPDATE subledger_items SET open_amount_cents=?, status=?, updated_at=? WHERE id=?', [next, status, now, selectedItem.entry.id]);
+    }
+    return { cashDocumentId: Number(cash.insertId), cashDocumentNo: cashDocNo, voucherNo: voucher.voucher_no, amountCents: totalCash, allocatedCents: allocated, discountCents: discountTotal, unappliedCents: unapplied };
+  });
+}
+
+export async function listUnappliedCash() {
+  return (await db.query(`SELECT d.*, CASE WHEN d.party_type='CUSTOMER' THEN c.name ELSE s.name END AS party_name,
+    CASE WHEN d.party_type='CUSTOMER' THEN c.code ELSE s.code END AS party_code, v.voucher_no
+    FROM cash_documents d LEFT JOIN customers c ON d.party_type='CUSTOMER' AND c.id=d.party_id
+    LEFT JOIN suppliers s ON d.party_type='SUPPLIER' AND s.id=d.party_id JOIN vouchers v ON v.id=d.voucher_id
+    WHERE d.unapplied_amount_cents > 0 AND d.direction IN ('RECEIPT','PAYMENT') ORDER BY d.id DESC LIMIT 200`)).rows;
+}
+
+export async function applyUnappliedCash(cashDocumentId, input) {
+  return db.transaction(async (tx) => {
+    const documents = await rows(tx, 'SELECT * FROM cash_documents WHERE id=?', [cashDocumentId]);
+    if (!documents.length) fail(404, 'CASH_DOCUMENT_NOT_FOUND', '收付款单据不存在');
+    const document = documents[0];
+    if (!['RECEIPT', 'PAYMENT'].includes(document.direction)) fail(409, 'CASH_DOCUMENT_NOT_APPLICABLE', '该单据不是收款或付款单，不能核销');
+    const expectedParty = document.direction === 'RECEIPT' ? 'CUSTOMER' : 'SUPPLIER';
+    if (document.party_type !== expectedParty) fail(400, 'PARTY_DIRECTION_MISMATCH', '单据往来类型异常');
+    let remaining = Number(document.unapplied_amount_cents);
+    if (!(remaining > 0)) fail(409, 'NO_UNAPPLIED_CASH', '该收付款单没有未分配余额可核销');
+    const sourceId = numericSourceId();
+    const date = input.transactionDate ?? utcDate();
+    const now = utcNow();
+    const appliedRows = [];
+    let appliedTotal = 0;
+    for (const item of input.items) {
+      const open = await rows(tx, 'SELECT * FROM subledger_items WHERE id=? AND party_type=? AND party_id=? AND status IN (?,?)', [item.subledgerItemId, expectedParty, document.party_id, 'OPEN', 'PARTIAL']);
+      if (!open.length) fail(400, 'SUBLEDGER_ITEM_NOT_OPEN', `往来明细 ${item.subledgerItemId} 不存在、已清账或不属于该往来单位`);
+      const existing = await rows(tx, 'SELECT id FROM subledger_clearings WHERE cash_document_id=? AND subledger_item_id=?', [cashDocumentId, item.subledgerItemId]);
+      if (existing.length) fail(409, 'CASH_ALREADY_APPLIED_TO_ITEM', '该收付款单已核销过此往来明细，请使用新的收款单或选择其他明细');
+      const value = amountCents(item.amount);
+      if (value <= 0) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额必须大于零');
+      if (value > Number(open[0].open_amount_cents)) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额不能超过未清金额');
+      if (value > remaining) fail(400, 'UNAPPLIED_AMOUNT_INSUFFICIENT', `核销金额超过未分配余额 ${(remaining / 100).toFixed(2)}`);
+      appliedRows.push({ entry: open[0], amount: value });
+      appliedTotal += value;
+      remaining -= value;
+    }
+    if (!appliedTotal) fail(400, 'CASH_AMOUNT_INVALID', '核销金额必须大于零');
+    const journalLines = document.direction === 'RECEIPT' ? [
+      { line_no: 1, account_code: '2205', account_name: '预收账款', side: 'DEBIT', amountCents: appliedTotal },
+      { line_no: 2, account_code: '1122', account_name: '应收账款', side: 'CREDIT', amountCents: appliedTotal },
+    ] : [
+      { line_no: 1, account_code: '2203', account_name: '应付账款', side: 'DEBIT', amountCents: appliedTotal },
+      { line_no: 2, account_code: '1123', account_name: '预付账款', side: 'CREDIT', amountCents: appliedTotal },
+    ];
+    const voucher = await postJournal(tx, {
+      eventType: 'CASH_APPLICATION', sourceType: 'CASH_DOCUMENT', sourceId, amountCents: appliedTotal,
+      summary: `${document.direction === 'RECEIPT' ? '预收款核销应收' : '预付款核销应付'} ${document.cash_document_no}`, date, journalLines,
+    });
+    for (const applied of appliedRows) {
+      const next = Number(applied.entry.open_amount_cents) - applied.amount;
+      await tx.query('INSERT INTO subledger_clearings (cash_document_id, subledger_item_id, amount_cents, discount_cents, created_at) VALUES (?, ?, ?, 0, ?)', [cashDocumentId, applied.entry.id, applied.amount, now]);
+      await tx.query('UPDATE subledger_items SET open_amount_cents=?, status=?, updated_at=? WHERE id=?', [next, next === 0 ? 'CLEARED' : 'PARTIAL', now, applied.entry.id]);
+    }
+    await tx.query('UPDATE cash_documents SET unapplied_amount_cents=?, status=CASE WHEN ? = 0 THEN ? ELSE status END WHERE id=?', [remaining, remaining, remaining === 0 ? 'APPLIED' : 'POSTED', cashDocumentId]);
+    return { cashDocumentId: Number(document.id), cashDocumentNo: document.cash_document_no, appliedCents: appliedTotal, remainingUnappliedCents: remaining, voucherNo: voucher.voucher_no };
+  });
+}
+
+export async function refundUnappliedCash(cashDocumentId, input) {
+  return db.transaction(async (tx) => {
+    const documents = await rows(tx, 'SELECT * FROM cash_documents WHERE id=?', [cashDocumentId]);
+    if (!documents.length) fail(404, 'CASH_DOCUMENT_NOT_FOUND', '收付款单据不存在');
+    const document = documents[0];
+    if (!['RECEIPT', 'PAYMENT'].includes(document.direction)) fail(409, 'CASH_DOCUMENT_NOT_REFUNDABLE', '该单据不是收款或付款单，不能退款');
+    const unapplied = Number(document.unapplied_amount_cents);
+    const value = amountCents(input.amount);
+    if (!(value > 0)) fail(400, 'REFUND_AMOUNT_INVALID', '退款金额必须大于零');
+    if (value > unapplied) fail(409, 'UNAPPLIED_AMOUNT_INSUFFICIENT', `退款金额超过未分配余额 ${(unapplied / 100).toFixed(2)}`);
+    const date = input.transactionDate ?? utcDate();
+    const refundNo = documentNo('RFD');
+    const customerReceipt = document.direction === 'RECEIPT';
+    const journalLines = customerReceipt ? [
+      { line_no: 1, account_code: '2205', account_name: '预收账款', side: 'DEBIT', amountCents: value },
+      { line_no: 2, account_code: document.bank_account_code, account_name: '银行存款', side: 'CREDIT', amountCents: value },
+    ] : [
+      { line_no: 1, account_code: document.bank_account_code, account_name: '银行存款', side: 'DEBIT', amountCents: value },
+      { line_no: 2, account_code: '1123', account_name: '预付账款', side: 'CREDIT', amountCents: value },
+    ];
+    const voucher = await postJournal(tx, {
+      eventType: 'CASH_REFUND', sourceType: 'CASH_DOCUMENT', sourceId: numericSourceId(), amountCents: value,
+      summary: `${customerReceipt ? '预收款退款' : '预付款退回'} ${refundNo} / 原单 ${document.cash_document_no}`, date, journalLines,
+    });
+    const now = utcNow();
+    const remaining = unapplied - value;
+    await tx.query('UPDATE cash_documents SET unapplied_amount_cents=?, status=CASE WHEN ? = 0 AND amount_cents = ? THEN ? ELSE status END WHERE id=?', [remaining, remaining, remaining === 0 ? value : -1, remaining === 0 && Number(document.amount_cents) === value ? 'REFUNDED' : 'POSTED', cashDocumentId]);
+    await tx.query(
+      `INSERT INTO cash_documents (cash_document_no, direction, party_type, party_id, bank_account_code, amount_cents, unapplied_amount_cents, transaction_date, voucher_id, status, remark, created_at)
+       VALUES (?, 'REFUND', ?, ?, ?, ?, 0, ?, ?, 'POSTED', ?, ?)`,
+      [refundNo, document.party_type, document.party_id, document.bank_account_code, value, date, voucher.id, input.remark ?? `退款冲减原单 ${document.cash_document_no}`, now],
+    );
+    return { cashDocumentNo: refundNo, originalCashDocumentNo: document.cash_document_no, voucherNo: voucher.voucher_no, amountCents: value, remainingUnappliedCents: remaining };
   });
 }
 

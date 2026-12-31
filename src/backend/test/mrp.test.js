@@ -184,6 +184,10 @@ test('proposal conversion links PR/PO and production order, and the next MRP run
   assert.equal(Number(pr.quantity), 20);
   assert.equal(Number(pr.estimated_price_cents), 1000);
   assert.equal(pr.required_date, mrp.addDays(horizonStart, 3));
+  assert.equal(pr.approval_status, 'PENDING');
+  await assert.rejects(procurement.convertRequisitionToPurchaseOrder(conversion.documentId, { supplierId: 1 }), /审批通过/);
+  const approval = await procurement.approveRequisition(conversion.documentId, { approvedBy: '采购主管' });
+  assert.equal(approval.approvalStatus, 'APPROVED');
 
   const prConversion = await procurement.convertRequisitionToPurchaseOrder(conversion.documentId, { supplierId: 1 });
   assert.ok(prConversion.orderNo.startsWith('PO-'));
