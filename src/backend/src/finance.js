@@ -1,5 +1,6 @@
-import { db } from './db.js';
+import { db, lockClause } from './db.js';
 import { fail } from './errors.js';
+import { assertIsoDate } from './bounds.js';
 import { documentNo, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
@@ -97,8 +98,15 @@ export async function createCashDocument(input) {
     let allocated = 0;
     let discountTotal = 0;
     const items = input.items ?? [];
+    const itemIds = items.map((item) => Number(item.subledgerItemId));
+    if (new Set(itemIds).size !== itemIds.length) {
+      fail(400, 'DUPLICATE_SUBLEDGER_ITEM', '同一往来明细不能在一次收付款中重复核销，请合并为一行或分单处理');
+    }
+    const transactionDate = input.transactionDate ?? utcDate();
+    assertIsoDate(transactionDate, 'INVALID_TRANSACTION_DATE', '交易日期');
     for (const item of items) {
-      const open = await rows(tx, 'SELECT * FROM subledger_items WHERE id=? AND party_type=? AND party_id=? AND status IN (?,?)', [item.subledgerItemId, expectedParty, input.partyId, 'OPEN', 'PARTIAL']);
+      // Lock the AR/AP item so concurrent cash documents cannot clear the same open balance twice.
+      const open = await rows(tx, `SELECT * FROM subledger_items WHERE id=? AND party_type=? AND party_id=? AND status IN (?,?)${lockClause()}`, [item.subledgerItemId, expectedParty, input.partyId, 'OPEN', 'PARTIAL']);
       if (!open.length) fail(400, 'SUBLEDGER_ITEM_NOT_OPEN', `往来明细 ${item.subledgerItemId} 不存在、已清账或不属于该往来单位`);
       const value = amountCents(item.amount);
       const discount = amountCents(item.discount ?? 0);
@@ -114,7 +122,7 @@ export async function createCashDocument(input) {
     const totalCash = allocated + unapplied;
     if (totalCash <= 0) fail(400, 'CASH_AMOUNT_INVALID', '收付款金额必须大于零');
     const sourceId = numericSourceId();
-    const date = input.transactionDate ?? utcDate();
+    const date = transactionDate;
     const eventType = customerReceipt ? 'CUSTOMER_RECEIPT' : 'SUPPLIER_PAYMENT';
     const journalLines = [];
     let lineNo = 1;
@@ -157,7 +165,7 @@ export async function listUnappliedCash() {
 
 export async function applyUnappliedCash(cashDocumentId, input) {
   return db.transaction(async (tx) => {
-    const documents = await rows(tx, 'SELECT * FROM cash_documents WHERE id=?', [cashDocumentId]);
+    const documents = await rows(tx, `SELECT * FROM cash_documents WHERE id=?${lockClause()}`, [cashDocumentId]);
     if (!documents.length) fail(404, 'CASH_DOCUMENT_NOT_FOUND', '收付款单据不存在');
     const document = documents[0];
     if (!['RECEIPT', 'PAYMENT'].includes(document.direction)) fail(409, 'CASH_DOCUMENT_NOT_APPLICABLE', '该单据不是收款或付款单，不能核销');
@@ -165,13 +173,17 @@ export async function applyUnappliedCash(cashDocumentId, input) {
     if (document.party_type !== expectedParty) fail(400, 'PARTY_DIRECTION_MISMATCH', '单据往来类型异常');
     let remaining = Number(document.unapplied_amount_cents);
     if (!(remaining > 0)) fail(409, 'NO_UNAPPLIED_CASH', '该收付款单没有未分配余额可核销');
+    const itemIds = input.items.map((item) => Number(item.subledgerItemId));
+    if (new Set(itemIds).size !== itemIds.length) fail(400, 'DUPLICATE_SUBLEDGER_ITEM', '同一往来明细不能在本次核销中重复填写，请合并为一行');
+    const transactionDate = input.transactionDate ?? utcDate();
+    assertIsoDate(transactionDate, 'INVALID_TRANSACTION_DATE', '交易日期');
     const sourceId = numericSourceId();
-    const date = input.transactionDate ?? utcDate();
+    const date = transactionDate;
     const now = utcNow();
     const appliedRows = [];
     let appliedTotal = 0;
     for (const item of input.items) {
-      const open = await rows(tx, 'SELECT * FROM subledger_items WHERE id=? AND party_type=? AND party_id=? AND status IN (?,?)', [item.subledgerItemId, expectedParty, document.party_id, 'OPEN', 'PARTIAL']);
+      const open = await rows(tx, `SELECT * FROM subledger_items WHERE id=? AND party_type=? AND party_id=? AND status IN (?,?)${lockClause()}`, [item.subledgerItemId, expectedParty, document.party_id, 'OPEN', 'PARTIAL']);
       if (!open.length) fail(400, 'SUBLEDGER_ITEM_NOT_OPEN', `往来明细 ${item.subledgerItemId} 不存在、已清账或不属于该往来单位`);
       const existing = await rows(tx, 'SELECT id FROM subledger_clearings WHERE cash_document_id=? AND subledger_item_id=?', [cashDocumentId, item.subledgerItemId]);
       if (existing.length) fail(409, 'CASH_ALREADY_APPLIED_TO_ITEM', '该收付款单已核销过此往来明细，请使用新的收款单或选择其他明细');
@@ -207,7 +219,7 @@ export async function applyUnappliedCash(cashDocumentId, input) {
 
 export async function refundUnappliedCash(cashDocumentId, input) {
   return db.transaction(async (tx) => {
-    const documents = await rows(tx, 'SELECT * FROM cash_documents WHERE id=?', [cashDocumentId]);
+    const documents = await rows(tx, `SELECT * FROM cash_documents WHERE id=?${lockClause()}`, [cashDocumentId]);
     if (!documents.length) fail(404, 'CASH_DOCUMENT_NOT_FOUND', '收付款单据不存在');
     const document = documents[0];
     if (!['RECEIPT', 'PAYMENT'].includes(document.direction)) fail(409, 'CASH_DOCUMENT_NOT_REFUNDABLE', '该单据不是收款或付款单，不能退款');
@@ -215,7 +227,9 @@ export async function refundUnappliedCash(cashDocumentId, input) {
     const value = amountCents(input.amount);
     if (!(value > 0)) fail(400, 'REFUND_AMOUNT_INVALID', '退款金额必须大于零');
     if (value > unapplied) fail(409, 'UNAPPLIED_AMOUNT_INSUFFICIENT', `退款金额超过未分配余额 ${(unapplied / 100).toFixed(2)}`);
-    const date = input.transactionDate ?? utcDate();
+    const transactionDate = input.transactionDate ?? utcDate();
+    assertIsoDate(transactionDate, 'INVALID_TRANSACTION_DATE', '退款日期');
+    const date = transactionDate;
     const refundNo = documentNo('RFD');
     const customerReceipt = document.direction === 'RECEIPT';
     const journalLines = customerReceipt ? [
@@ -230,14 +244,28 @@ export async function refundUnappliedCash(cashDocumentId, input) {
       summary: `${customerReceipt ? '预收款退款' : '预付款退回'} ${refundNo} / 原单 ${document.cash_document_no}`, date, journalLines,
     });
     const now = utcNow();
+    const previouslyRefunded = Number(document.refunded_amount_cents ?? 0);
+    const refundedTotal = previouslyRefunded + value;
     const remaining = unapplied - value;
-    await tx.query('UPDATE cash_documents SET unapplied_amount_cents=?, status=CASE WHEN ? = 0 AND amount_cents = ? THEN ? ELSE status END WHERE id=?', [remaining, remaining, remaining === 0 ? value : -1, remaining === 0 && Number(document.amount_cents) === value ? 'REFUNDED' : 'POSTED', cashDocumentId]);
-    await tx.query(
-      `INSERT INTO cash_documents (cash_document_no, direction, party_type, party_id, bank_account_code, amount_cents, unapplied_amount_cents, transaction_date, voucher_id, status, remark, created_at)
-       VALUES (?, 'REFUND', ?, ?, ?, ?, 0, ?, ?, 'POSTED', ?, ?)`,
-      [refundNo, document.party_type, document.party_id, document.bank_account_code, value, date, voucher.id, input.remark ?? `退款冲减原单 ${document.cash_document_no}`, now],
+    // Status is based on cumulative refunds vs. the refundable (unapplied) balance, not a single refund amount.
+    const nextStatus = remaining === 0
+      ? (refundedTotal >= Number(document.amount_cents) ? 'REFUNDED' : 'APPLIED')
+      : document.status;
+    const updated = await tx.query(
+      'UPDATE cash_documents SET unapplied_amount_cents=?, refunded_amount_cents=?, status=? WHERE id=? AND unapplied_amount_cents=?',
+      [remaining, refundedTotal, nextStatus, cashDocumentId, unapplied],
     );
-    return { cashDocumentNo: refundNo, originalCashDocumentNo: document.cash_document_no, voucherNo: voucher.voucher_no, amountCents: value, remainingUnappliedCents: remaining };
+    if (updated.affectedRows !== 1) fail(409, 'UNAPPLIED_AMOUNT_INSUFFICIENT', '未分配余额已变化，请刷新后重试');
+    const refundDocument = await tx.query(
+      `INSERT INTO cash_documents (cash_document_no, direction, party_type, party_id, bank_account_code, amount_cents, unapplied_amount_cents, refunded_amount_cents, refund_of_id, transaction_date, voucher_id, status, remark, created_at)
+       VALUES (?, 'REFUND', ?, ?, ?, ?, 0, 0, ?, ?, ?, 'POSTED', ?, ?)`,
+      [refundNo, document.party_type, document.party_id, document.bank_account_code, value, document.id, date, voucher.id, input.remark ?? `退款冲减原单 ${document.cash_document_no}`, now],
+    );
+    return {
+      refundDocumentId: refundDocument.insertId, refundDocumentNo: refundNo, cashDocumentNo: refundNo, refundOfId: Number(document.id),
+      originalCashDocumentNo: document.cash_document_no, voucherNo: voucher.voucher_no, amountCents: value,
+      refundedTotalCents: refundedTotal, remainingUnappliedCents: remaining, originalStatus: nextStatus,
+    };
   });
 }
 

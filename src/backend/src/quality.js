@@ -109,17 +109,20 @@ export async function listInspectionPlans() {
   }));
 }
 
-export async function createInspectionLot(tx, { itemId, warehouseId, quantity, sourceType, sourceId }) {
-  const plan = await findEffectivePlan(tx, itemId, utcDate());
-  if (!plan) fail(409, 'INSPECTION_PLAN_MISSING', '物料已启用检验，但未配置有效的检验计划');
+export async function createInspectionLot(tx, { itemId, warehouseId, quantity, sourceType, sourceId, date }) {
+  const businessDate = date ? String(date).slice(0, 10) : utcDate();
+  // Select the inspection plan effective on the actual business date (receipt / completion / return date),
+  // not blindly on the day the record happens to be entered.
+  const plan = await findEffectivePlan(tx, itemId, businessDate);
+  if (!plan) fail(409, 'INSPECTION_PLAN_MISSING', `物料 ${itemId} 在业务日期 ${businessDate} 未配置有效的检验计划`);
   const lotNo = documentNo('IL');
   const now = utcNow();
   const lot = await tx.query(
-    `INSERT INTO inspection_lots (lot_no, plan_id, item_id, warehouse_id, source_type, source_id, quantity, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [lotNo, plan.id, itemId, warehouseId, sourceType, sourceId, quantity, 'RESULTS_PENDING', now, now],
+    `INSERT INTO inspection_lots (lot_no, plan_id, item_id, warehouse_id, source_type, source_id, quantity, business_date, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [lotNo, plan.id, itemId, warehouseId, sourceType, sourceId, quantity, businessDate, 'RESULTS_PENDING', now, now],
   );
-  return { id: lot.insertId, lotNo, planId: Number(plan.id), planVersion: Number(plan.version) || 1 };
+  return { id: lot.insertId, lotNo, planId: Number(plan.id), planVersion: Number(plan.version) || 1, businessDate };
 }
 
 export async function listInspectionLots({ status } = {}) {

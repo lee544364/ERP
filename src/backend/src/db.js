@@ -26,6 +26,8 @@ if (client === 'sqlite') {
     password: process.env.DB_PASSWORD ?? '',
     charset: 'utf8mb4',
     timezone: 'Z',
+    // Return DATE/DATETIME as strings so MySQL behaves like SQLite text values across the app.
+    dateStrings: true,
     waitForConnections: true,
     connectionLimit: 10,
   });
@@ -93,6 +95,9 @@ export const db = {
 };
 
 export const dbClient = client;
+// MySQL uses InnoDB row locks (`FOR UPDATE`) to serialize conflicting business attempts;
+// SQLite already serializes write transactions through `BEGIN IMMEDIATE` and its queue.
+export const lockClause = () => (client === 'mysql' ? ' FOR UPDATE' : '');
 
 async function executeScript(path, executor = db) {
   const sql = await readFile(path, 'utf8');
@@ -109,7 +114,7 @@ async function applyPendingMigrations() {
     const version = fileName.match(/^V\d+/)[0];
     if (appliedVersions.has(version)) continue;
     await executeScript(join(migrationDirectory, fileName));
-    if (!['V001', 'V002', 'V003', 'V004', 'V005'].includes(version)) {
+    if (!['V001', 'V002', 'V003', 'V004', 'V005', 'V006'].includes(version)) {
       await db.query('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', [version, new Date().toISOString().slice(0, 19).replace('T', ' ')]);
     }
   }

@@ -11,7 +11,7 @@ const monthStart = `${today.slice(0, 7)}-01`;
 const monthEndDate = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).toISOString().slice(0, 10);
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
-const CURRENT_VERSION = 'V005';
+const CURRENT_VERSION = 'V006';
 
 function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
   const statements = client === 'sqlite' ? ['PRAGMA foreign_keys = ON;'] : [];
@@ -53,12 +53,16 @@ function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
     ['V005', 'idx_quality_capas_ncr', 'quality_capas(ncr_id, status)'],
     ['V005', 'idx_quality_capa_actions_capa', 'quality_capa_actions(capa_id, status)'],
     ['V005', 'idx_purchase_requisition_conversions_pr', 'purchase_requisition_conversions(requisition_id)'],
+    ['V006', 'uniq_purchase_invoices_supplier_invoice', 'purchase_invoices(supplier_id, supplier_invoice_no)', true],
+    ['V006', 'idx_cash_documents_refund_of', 'cash_documents(refund_of_id)'],
+    ['V006', 'idx_credit_memo_allocations_memo', 'credit_memo_allocations(credit_memo_id)'],
   ];
-  for (const [indexVersion, name, target] of indexes) {
+  for (const [indexVersion, name, target, unique = false] of indexes) {
     if (indexVersion > version || indexVersion < minVersion) continue;
+    const uniqueKeyword = unique ? 'UNIQUE ' : '';
     statements.push(client === 'sqlite'
-    ? `CREATE INDEX IF NOT EXISTS ${name} ON ${target};`
-    : `CREATE INDEX ${name} ON ${target};`);
+    ? `CREATE ${uniqueKeyword}INDEX IF NOT EXISTS ${name} ON ${target};`
+    : `CREATE ${uniqueKeyword}INDEX ${name} ON ${target};`);
   }
   return statements;
 }
@@ -202,19 +206,19 @@ async function output(client) {
   const dir = join(root, client);
   await mkdir(join(dir, 'migrations'), { recursive: true });
   const schema = schemaFor(client, CURRENT_VERSION);
-  const v5Schema = schemaFor(client, 'V005', 'V005').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
-  const v5Alter = columnAdditions.V005.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
+  const v6Schema = schemaFor(client, 'V006', 'V006').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
+  const v6Alter = columnAdditions.V006.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
   const seedDict = dictionarySql(client);
   const demo = demoSql(client);
   const config = configurationSql(client);
   const v3Defaults = v3ItemDefaultsSql();
   const insertVersion = (version) => `INSERT INTO schema_migrations (version, applied_at) VALUES ('${version}', '${utc}') ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE version=VALUES(version)' : 'ON CONFLICT(version) DO NOTHING'};`;
-  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n`, 'utf8');
+  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n${insertVersion('V006')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-dict.sql'), `${seedDict.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-demo.sql'), `${demo.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-config.sql'), `${config.join('\n')}\n`, 'utf8');
-  // Published migrations V001-V004 are immutable and intentionally not regenerated; only the new V005 is emitted.
-  await writeFile(join(dir, 'migrations', 'V005__order_fulfillment_and_quality_closure.sql'), `${v5Alter.join('\n')}\n${v5Schema.join('\n')}\n${insertVersion('V005')}\n`, 'utf8');
+  // Published migrations V001-V005 are immutable and intentionally not regenerated; only the new V006 is emitted.
+  await writeFile(join(dir, 'migrations', 'V006__review_fixes.sql'), `${v6Alter.join('\n')}\n${v6Schema.join('\n')}\n${insertVersion('V006')}\n`, 'utf8');
 }
 
 await Promise.all(['sqlite', 'mysql'].map(output));

@@ -1,5 +1,6 @@
-import { db } from './db.js';
+import { db, lockClause } from './db.js';
 import { fail } from './errors.js';
+import { assertIsoDate, assertNumberInRange } from './bounds.js';
 import { documentNo, moneyCents, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
 import { createPurchaseOrderInTx } from './operations.js';
 
@@ -38,7 +39,10 @@ async function computeInvoiceDraft(tx, { purchaseOrderId, lines }) {
     const invoicable = roundQuantity(Number(line.received_quantity) - Number(line.invoiced_quantity));
     if (quantity > invoicable + EPSILON) fail(409, 'INVOICE_OVER_RECEIPT', '采购发票数量不能超过已收货未开票数量');
     const poUnitPriceCents = Number(line.unit_price_cents);
-    const unitPriceCents = item.unitPrice !== undefined && item.unitPrice !== null ? moneyCents(item.unitPrice) : poUnitPriceCents;
+    let unitPriceCents = poUnitPriceCents;
+    if (item.unitPrice !== undefined && item.unitPrice !== null) {
+      unitPriceCents = Math.round(assertNumberInRange(item.unitPrice, { min: 0, max: 1_000_000, code: 'INVALID_UNIT_PRICE', label: '发票单价' }) * 100);
+    }
     const lineSubtotal = Math.round(quantity * unitPriceCents);
     const lineReceived = Math.round(quantity * poUnitPriceCents);
     subtotalCents += lineSubtotal;
@@ -82,16 +86,28 @@ async function postPurchaseInvoiceInTx(tx, { order, lines, subtotalCents, receiv
 
 export async function createPurchaseInvoice(input) {
   return db.transaction(async (tx) => {
-    const orderRows = await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [input.purchaseOrderId]);
-    if (!orderRows.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
-    const supplierInvoiceNo = (input.supplierInvoiceNo ?? '').trim() || documentNo('SINV');
+    if (input.supplierInvoiceNo !== undefined && input.supplierInvoiceNo !== null && typeof input.supplierInvoiceNo !== 'string') {
+      fail(400, 'INVALID_SUPPLIER_INVOICE_NO', '供应商发票号必须是文本');
+    }
+    const trimmedInvoiceNo = (input.supplierInvoiceNo ?? '').trim();
+    if (trimmedInvoiceNo.length > 64) fail(400, 'INVALID_SUPPLIER_INVOICE_NO', '供应商发票号长度不能超过 64 个字符');
+    const supplierInvoiceNo = trimmedInvoiceNo || documentNo('SINV');
     const invoiceDate = input.invoiceDate ?? utcDate();
-    const taxRate = Number(input.taxRate ?? 0);
-    const tolerancePercent = input.tolerancePercent === undefined ? DEFAULT_PRICE_TOLERANCE_PERCENT : Number(input.tolerancePercent);
+    assertIsoDate(invoiceDate, 'INVALID_INVOICE_DATE', '发票日期');
+    const taxRate = assertNumberInRange(input.taxRate === undefined ? 0 : input.taxRate, { min: 0, max: 100, code: 'INVALID_TAX_RATE', label: '发票税率' });
+    const tolerancePercent = assertNumberInRange(
+      input.tolerancePercent === undefined ? DEFAULT_PRICE_TOLERANCE_PERCENT : input.tolerancePercent,
+      { min: 0, max: 100, code: 'INVALID_TOLERANCE_PERCENT', label: '价差容差百分比' },
+    );
+    // Lock the purchase order and supplier row (MySQL FOR UPDATE) so concurrent invoices for the same
+    // order/supplier cannot double-post quantities or reuse a vendor invoice number.
+    const orderRows = await rows(tx, `SELECT * FROM purchase_orders WHERE id=?${lockClause()}`, [input.purchaseOrderId]);
+    if (!orderRows.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
+    await rows(tx, `SELECT id FROM suppliers WHERE id=?${lockClause()}`, [orderRows[0].supplier_id]);
     // Duplicate vendor invoice numbers are rejected before any quantity/capacity checks so retries are unambiguous.
-    const duplicate = await rows(tx, 'SELECT id FROM purchase_invoices WHERE supplier_id=? AND supplier_invoice_no=?', [orderRows[0].supplier_id, supplierInvoiceNo]);
+    const duplicate = await rows(tx, `SELECT id FROM purchase_invoices WHERE supplier_id=? AND supplier_invoice_no=?${lockClause()}`, [orderRows[0].supplier_id, supplierInvoiceNo]);
     if (duplicate.length) fail(409, 'DUPLICATE_SUPPLIER_INVOICE', `供应商发票号 ${supplierInvoiceNo} 已过账，不能重复入账`);
-    const holdDuplicate = await rows(tx, "SELECT id FROM purchase_invoice_holds WHERE supplier_id=? AND supplier_invoice_no=? AND status='FROZEN'", [orderRows[0].supplier_id, supplierInvoiceNo]);
+    const holdDuplicate = await rows(tx, `SELECT id FROM purchase_invoice_holds WHERE supplier_id=? AND supplier_invoice_no=? AND status='FROZEN'${lockClause()}`, [orderRows[0].supplier_id, supplierInvoiceNo]);
     if (holdDuplicate.length) fail(409, 'DUPLICATE_SUPPLIER_INVOICE', `供应商发票号 ${supplierInvoiceNo} 已在冻结待审批队列中`);
     const draft = await computeInvoiceDraft(tx, { purchaseOrderId: input.purchaseOrderId, lines: input.lines });
     const taxAmountCents = Math.round(draft.subtotalCents * taxRate / 100);
@@ -125,14 +141,15 @@ export async function invoicePurchaseOrder(orderId, requestedLines = null) {
 
 export async function approvePurchaseInvoiceHold(holdId, input = {}) {
   return db.transaction(async (tx) => {
-    const holds = await rows(tx, 'SELECT * FROM purchase_invoice_holds WHERE id=?', [holdId]);
+    const holds = await rows(tx, `SELECT * FROM purchase_invoice_holds WHERE id=?${lockClause()}`, [holdId]);
     if (!holds.length) fail(404, 'INVOICE_HOLD_NOT_FOUND', '冻结发票不存在');
     const hold = holds[0];
     if (hold.status !== 'FROZEN') fail(409, 'INVOICE_HOLD_NOT_FROZEN', '该冻结发票已处理');
-    const duplicate = await rows(tx, 'SELECT id FROM purchase_invoices WHERE supplier_id=? AND supplier_invoice_no=?', [hold.supplier_id, hold.supplier_invoice_no]);
-    if (duplicate.length) fail(409, 'DUPLICATE_SUPPLIER_INVOICE', `供应商发票号 ${hold.supplier_invoice_no} 已过账，不能重复入账`);
-    const order = (await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [hold.purchase_order_id]))[0];
+    const order = (await rows(tx, `SELECT * FROM purchase_orders WHERE id=?${lockClause()}`, [hold.purchase_order_id]))[0];
     if (!order) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
+    await rows(tx, `SELECT id FROM suppliers WHERE id=?${lockClause()}`, [hold.supplier_id]);
+    const duplicate = await rows(tx, `SELECT id FROM purchase_invoices WHERE supplier_id=? AND supplier_invoice_no=?${lockClause()}`, [hold.supplier_id, hold.supplier_invoice_no]);
+    if (duplicate.length) fail(409, 'DUPLICATE_SUPPLIER_INVOICE', `供应商发票号 ${hold.supplier_invoice_no} 已过账，不能重复入账`);
     const lines = JSON.parse(hold.lines_json);
     for (const line of lines) {
       const poLine = await rows(tx, `SELECT l.received_quantity, COALESCE((SELECT SUM(i.invoiced_quantity) FROM purchase_invoice_lines i WHERE i.purchase_order_line_id=l.id),0) AS invoiced_quantity
@@ -146,18 +163,20 @@ export async function approvePurchaseInvoiceHold(holdId, input = {}) {
       supplierInvoiceNo: hold.supplier_invoice_no, invoiceDate: hold.invoice_date, taxRate: Number(hold.tax_rate), taxAmountCents: Number(hold.tax_amount_cents), amountCents: Number(hold.amount_cents),
     });
     const now = utcNow();
-    await tx.query('UPDATE purchase_invoice_holds SET status=?, invoice_id=?, decision_note=?, decided_at=?, updated_at=? WHERE id=?', ['APPROVED', posted.invoiceId, input.note ?? input.approvedBy ?? null, now, now, hold.id]);
+    const updated = await tx.query("UPDATE purchase_invoice_holds SET status='APPROVED', invoice_id=?, decision_note=?, decided_at=?, updated_at=? WHERE id=? AND status='FROZEN'", [posted.invoiceId, input.note ?? input.approvedBy ?? null, now, now, hold.id]);
+    if (updated.affectedRows !== 1) fail(409, 'INVOICE_HOLD_NOT_FROZEN', '该冻结发票已处理');
     return { ...posted, holdId: Number(hold.id), holdNo: hold.hold_no };
   });
 }
 
 export async function rejectPurchaseInvoiceHold(holdId, input = {}) {
   return db.transaction(async (tx) => {
-    const holds = await rows(tx, 'SELECT * FROM purchase_invoice_holds WHERE id=?', [holdId]);
+    const holds = await rows(tx, `SELECT * FROM purchase_invoice_holds WHERE id=?${lockClause()}`, [holdId]);
     if (!holds.length) fail(404, 'INVOICE_HOLD_NOT_FOUND', '冻结发票不存在');
     if (holds[0].status !== 'FROZEN') fail(409, 'INVOICE_HOLD_NOT_FROZEN', '该冻结发票已处理');
     const now = utcNow();
-    await tx.query('UPDATE purchase_invoice_holds SET status=?, decision_note=?, decided_at=?, updated_at=? WHERE id=?', ['REJECTED', input.note ?? input.reason ?? null, now, now, holdId]);
+    const updated = await tx.query("UPDATE purchase_invoice_holds SET status='REJECTED', decision_note=?, decided_at=?, updated_at=? WHERE id=? AND status='FROZEN'", [input.note ?? input.reason ?? null, now, now, holdId]);
+    if (updated.affectedRows !== 1) fail(409, 'INVOICE_HOLD_NOT_FROZEN', '该冻结发票已处理');
     return { holdId: Number(holdId), holdNo: holds[0].hold_no, status: 'REJECTED' };
   });
 }
@@ -192,6 +211,7 @@ export async function listPurchaseOrderLines(orderId) {
 
 export async function createRfq(input) {
   return db.transaction(async (tx) => {
+    if (input.requiredDate !== undefined) assertIsoDate(input.requiredDate, 'INVALID_RFQ_DATE', '需求日期');
     const item = await rows(tx, 'SELECT id FROM items WHERE id=? AND active_flag=1', [input.itemId]);
     if (!item.length) fail(400, 'ITEM_NOT_FOUND', '物料不存在或已停用');
     const warehouse = await rows(tx, 'SELECT id FROM warehouses WHERE id=? AND active_flag=1', [input.warehouseId]);
@@ -216,6 +236,7 @@ export async function listRfqs() {
 
 export async function addQuote(rfqId, input) {
   return db.transaction(async (tx) => {
+    if (input.validUntil !== undefined) assertIsoDate(input.validUntil, 'INVALID_QUOTE_DATE', '报价有效期');
     const rfqs = await rows(tx, 'SELECT * FROM purchase_rfqs WHERE id=?', [rfqId]);
     if (!rfqs.length) fail(404, 'RFQ_NOT_FOUND', '询价单不存在');
     if (rfqs[0].status !== 'OPEN') fail(409, 'RFQ_NOT_OPEN', '询价单已授标或关闭，不能继续报价');
@@ -236,11 +257,12 @@ export async function addQuote(rfqId, input) {
 
 export async function awardQuote(rfqId, input) {
   return db.transaction(async (tx) => {
-    const rfqs = await rows(tx, 'SELECT * FROM purchase_rfqs WHERE id=?', [rfqId]);
+    // Lock the RFQ row: a concurrent second award waits and then sees status AWARDED.
+    const rfqs = await rows(tx, `SELECT * FROM purchase_rfqs WHERE id=?${lockClause()}`, [rfqId]);
     if (!rfqs.length) fail(404, 'RFQ_NOT_FOUND', '询价单不存在');
     const rfq = rfqs[0];
     if (rfq.status !== 'OPEN') fail(409, 'RFQ_NOT_OPEN', '询价单已授标或关闭');
-    const quotes = await rows(tx, 'SELECT * FROM purchase_quotes WHERE id=? AND rfq_id=?', [input.quoteId, rfqId]);
+    const quotes = await rows(tx, `SELECT * FROM purchase_quotes WHERE id=? AND rfq_id=?${lockClause()}`, [input.quoteId, rfqId]);
     if (!quotes.length) fail(404, 'QUOTE_NOT_FOUND', '报价不存在或不属于该询价单');
     if (quotes[0].status !== 'SUBMITTED') fail(409, 'QUOTE_NOT_AWARDABLE', '报价已作废，不能授标');
     const quote = quotes[0];
@@ -248,6 +270,8 @@ export async function awardQuote(rfqId, input) {
     if (!supplier.length) fail(409, 'SUPPLIER_INACTIVE', '报价供应商已停用，不能授标');
     const now = utcNow();
     const reason = input.reason?.trim() || '综合价格、交期与履约选定';
+    const claimed = await tx.query("UPDATE purchase_rfqs SET status='AWARDED', awarded_quote_id=?, award_reason=?, updated_at=? WHERE id=? AND status='OPEN'", [quote.id, reason, now, rfq.id]);
+    if (claimed.affectedRows !== 1) fail(409, 'RFQ_NOT_OPEN', '询价单已授标或关闭');
     await tx.query("UPDATE purchase_quotes SET status=CASE WHEN id=? THEN 'AWARDED' ELSE 'REJECTED' END, updated_at=? WHERE rfq_id=?", [quote.id, now, rfqId]);
     let orderId = null;
     let orderNo = null;
@@ -258,8 +282,8 @@ export async function awardQuote(rfqId, input) {
         lines: [{ itemId: Number(rfq.item_id), quantity: Number(rfq.quantity), unitPrice: Number(quote.unit_price_cents) / 100 }],
       });
       orderNo = (await rows(tx, 'SELECT order_no FROM purchase_orders WHERE id=?', [orderId]))[0]?.order_no ?? null;
+      await tx.query('UPDATE purchase_rfqs SET purchase_order_id=? WHERE id=?', [orderId, rfq.id]);
     }
-    await tx.query('UPDATE purchase_rfqs SET status=?, awarded_quote_id=?, award_reason=?, purchase_order_id=?, updated_at=? WHERE id=?', ['AWARDED', quote.id, reason, orderId, now, rfq.id]);
     return { rfqId: Number(rfq.id), rfqNo: rfq.rfq_no, status: 'AWARDED', awardedQuoteId: Number(quote.id), supplierId: Number(quote.supplier_id), unitPriceCents: Number(quote.unit_price_cents), reason, orderId, orderNo };
   });
 }
@@ -268,6 +292,8 @@ export async function awardQuote(rfqId, input) {
 
 export async function createContract(input) {
   return db.transaction(async (tx) => {
+    assertIsoDate(input.startDate, 'INVALID_CONTRACT_DATE', '合同开始日期');
+    assertIsoDate(input.endDate, 'INVALID_CONTRACT_DATE', '合同结束日期');
     const supplier = await rows(tx, 'SELECT id FROM suppliers WHERE id=? AND active_flag=1', [input.supplierId]);
     if (!supplier.length) fail(400, 'SUPPLIER_NOT_FOUND', '供应商不存在或已停用');
     if (input.endDate < input.startDate) fail(400, 'INVALID_CONTRACT_PERIOD', '合同结束日期不能早于开始日期');
@@ -277,7 +303,7 @@ export async function createContract(input) {
     for (const line of input.lines) {
       const item = await rows(tx, 'SELECT id FROM items WHERE id=? AND active_flag=1', [line.itemId]);
       if (!item.length) fail(400, 'ITEM_NOT_FOUND', `物料 ${line.itemId} 不存在或已停用`);
-      const unitPriceCents = moneyCents(line.unitPrice);
+      const unitPriceCents = Math.round(assertNumberInRange(line.unitPrice, { min: 0, max: 1_000_000, code: 'INVALID_UNIT_PRICE', label: '合同单价' }) * 100);
       const amount = Math.round(Number(line.maxQuantity) * unitPriceCents);
       totalAmountCents += amount;
       lines.push({ itemId: Number(line.itemId), unitPriceCents, maxQuantity: roundQuantity(line.maxQuantity) });
@@ -306,7 +332,8 @@ export async function listContracts() {
 
 export async function createPurchaseOrderFromContract(contractId, input) {
   return db.transaction(async (tx) => {
-    const contracts = await rows(tx, 'SELECT * FROM purchase_contracts WHERE id=?', [contractId]);
+    // Lock the contract header and its lines so concurrent call-offs cannot exceed max quantities.
+    const contracts = await rows(tx, `SELECT * FROM purchase_contracts WHERE id=?${lockClause()}`, [contractId]);
     if (!contracts.length) fail(404, 'CONTRACT_NOT_FOUND', '采购合同不存在');
     const contract = contracts[0];
     if (contract.status === 'EXHAUSTED') fail(409, 'CONTRACT_EXHAUSTED', '合同已执行完毕或不可用');
@@ -314,7 +341,7 @@ export async function createPurchaseOrderFromContract(contractId, input) {
     const today = utcDate();
     if (today < String(contract.start_date).slice(0, 10)) fail(409, 'CONTRACT_NOT_EFFECTIVE', '合同尚未到生效日期');
     if (today > String(contract.end_date).slice(0, 10)) fail(409, 'CONTRACT_EXPIRED', '合同已过期，不能继续调用');
-    const contractLines = await rows(tx, 'SELECT * FROM purchase_contract_lines WHERE contract_id=? ORDER BY id', [contractId]);
+    const contractLines = await rows(tx, `SELECT * FROM purchase_contract_lines WHERE contract_id=? ORDER BY id${lockClause()}`, [contractId]);
     const byId = new Map(contractLines.map((line) => [Number(line.id), line]));
     if (new Set(input.lines.map((line) => Number(line.contractLineId))).size !== input.lines.length) fail(400, 'DUPLICATE_CONTRACT_LINE', '同一合同行不能在一次调用中重复填写');
     const orderLines = [];
@@ -335,11 +362,16 @@ export async function createPurchaseOrderFromContract(contractId, input) {
     });
     const now = utcNow();
     for (const { contractLine, quantity } of orderLines) {
-      await tx.query('UPDATE purchase_contract_lines SET called_quantity=called_quantity+?, updated_at=? WHERE id=?', [quantity, now, contractLine.id]);
+      const updatedLine = await tx.query(
+        'UPDATE purchase_contract_lines SET called_quantity=called_quantity+?, updated_at=? WHERE id=? AND called_quantity + ? <= max_quantity + ?',
+        [quantity, now, contractLine.id, quantity, EPSILON],
+      );
+      if (updatedLine.affectedRows !== 1) fail(409, 'CONTRACT_QUANTITY_EXCEEDED', `合同行剩余可调用数量为 ${roundQuantity(Number(contractLine.max_quantity) - Number(contractLine.called_quantity))}，不能超量调用`, { contractLineId: Number(contractLine.id) });
     }
     const updatedLines = await rows(tx, 'SELECT max_quantity, called_quantity FROM purchase_contract_lines WHERE contract_id=?', [contractId]);
     const exhausted = updatedLines.every((line) => Number(line.called_quantity) >= Number(line.max_quantity) - EPSILON);
-    await tx.query('UPDATE purchase_contracts SET called_amount_cents=called_amount_cents+?, status=?, updated_at=? WHERE id=?', [amountCents, exhausted ? 'EXHAUSTED' : 'ACTIVE', now, contractId]);
+    const contractUpdated = await tx.query('UPDATE purchase_contracts SET called_amount_cents=called_amount_cents+?, status=?, updated_at=? WHERE id=? AND status=?', [amountCents, exhausted ? 'EXHAUSTED' : 'ACTIVE', now, contractId, 'ACTIVE']);
+    if (contractUpdated.affectedRows !== 1) fail(409, 'CONTRACT_NOT_ACTIVE', '合同未生效或已关闭');
     await tx.query('UPDATE purchase_orders SET contract_id=?, updated_at=? WHERE id=?', [contractId, now, orderId]);
     const orderNo = (await rows(tx, 'SELECT order_no FROM purchase_orders WHERE id=?', [orderId]))[0]?.order_no ?? null;
     return { contractId: Number(contract.id), contractNo: contract.contract_no, orderId, orderNo, amountCents, contractStatus: exhausted ? 'EXHAUSTED' : 'ACTIVE' };

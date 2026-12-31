@@ -21,7 +21,7 @@ test('V001 database upgrades to latest schema without losing transactions and se
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -58,6 +58,15 @@ test('V001 database upgrades to latest schema without losing transactions and se
     assert.equal(Number(v5Accounts.rows[0].count), 5);
     const v5DocTypes = await db.query("SELECT COUNT(*) AS count FROM finance_document_types WHERE document_type_code IN ('DG','RA','RF','RT')");
     assert.equal(Number(v5DocTypes.rows[0].count), 4);
+    const v6CashColumns = (await db.query('PRAGMA table_info(cash_documents)')).rows.map((row) => row.name);
+    for (const column of ['refunded_amount_cents', 'refund_of_id']) assert.ok(v6CashColumns.includes(column));
+    const v6LotColumns = (await db.query('PRAGMA table_info(inspection_lots)')).rows.map((row) => row.name);
+    assert.ok(v6LotColumns.includes('business_date'));
+    const v6AllocColumns = (await db.query('PRAGMA table_info(credit_memo_allocations)')).rows.map((row) => row.name);
+    for (const column of ['sales_invoice_id', 'allocation_source']) assert.ok(v6AllocColumns.includes(column));
+    const v6Indexes = (await db.query("SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN ('uniq_purchase_invoices_supplier_invoice','idx_cash_documents_refund_of','idx_credit_memo_allocations_memo') ORDER BY name")).rows;
+    assert.equal(v6Indexes.length, 3);
+    assert.match(v6Indexes.find((row) => row.name === 'uniq_purchase_invoices_supplier_invoice').sql, /UNIQUE/i);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });

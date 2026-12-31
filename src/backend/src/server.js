@@ -84,7 +84,7 @@ app.post('/api/orders/purchase', asyncRoute(async (request, response) => {
 }));
 app.post('/api/orders/purchase/:id/receive', asyncRoute(async (request, response) => {
   const input = parse(orderSchemas.execution, request.body ?? {});
-  response.json({ code: 'OK', data: await receivePurchaseOrder(idParam(request.params.id), input?.lines) });
+  response.json({ code: 'OK', data: await receivePurchaseOrder(idParam(request.params.id), input?.lines, { date: input?.date }) });
 }));
 app.post('/api/orders/purchase/:id/invoice', asyncRoute(async (request, response) => { const input = parse(orderSchemas.execution, request.body ?? {}); response.json({ code: 'OK', data: await invoicePurchaseOrder(idParam(request.params.id), input?.lines) }); }));
 app.get('/api/orders/purchase/:id/lines', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listPurchaseOrderLines(idParam(request.params.id)) })));
@@ -106,7 +106,8 @@ app.post('/api/orders/production/:id/issue', asyncRoute(async (request, response
 }));
 app.post('/api/orders/production/:id/confirm', asyncRoute(async (request, response) => { const input = parse(orderSchemas.confirmation, request.body); response.json({ code: 'OK', data: await confirmProductionActivity(idParam(request.params.id), input) }); }));
 app.post('/api/orders/production/:id/complete', asyncRoute(async (request, response) => {
-  response.json({ code: 'OK', data: await completeProductionOrder(idParam(request.params.id)) });
+  const input = parse(orderSchemas.productionComplete, request.body ?? {}) ?? {};
+  response.json({ code: 'OK', data: await completeProductionOrder(idParam(request.params.id), { date: input.date }) });
 }));
 
 app.get('/api/finance/accounts', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listAccounts(String(request.query.period ?? utcDate().slice(0,7))) })));

@@ -1,5 +1,6 @@
 import { db } from './db.js';
 import { fail } from './errors.js';
+import { assertIsoDate } from './bounds.js';
 import { utcNow, utcDate, documentNo, moneyCents, numericSourceId, postJournal } from './accounting.js';
 import { applyInventory } from './inventory.js';
 import { createInspectionLot } from './quality.js';
@@ -103,6 +104,7 @@ export async function createSalesOrder(input) {
     const orderDate = input.orderDate ?? utcDate();
     const orderNo = documentNo('SO');
     const prepared = [];
+    const pendingDemand = [];
     let orderTotalCents = 0;
     for (const line of input.lines) {
       const demandDate = line.confirmedDate ?? line.requestedDate ?? orderDate;
@@ -117,10 +119,17 @@ export async function createSalesOrder(input) {
         unitPriceCents = moneyCents(line.unitPrice);
       }
       const atp = await atpAtDate(tx, { itemId: line.itemId, warehouseId: input.warehouseId, date: demandDate });
-      const confirmedQuantity = Math.max(0, Math.min(Number(line.quantity), roundQuantity3(atp.atp)));
+      // Earlier lines of this same order (same item/warehouse with demand date on or before this line)
+      // consume ATP sequentially so duplicate item lines cannot promise the same stock twice.
+      const sameOrderPriorDemand = pendingDemand
+        .filter((entry) => entry.itemId === Number(line.itemId) && entry.date <= demandDate)
+        .reduce((sum, entry) => sum + entry.quantity, 0);
+      const available = roundQuantity3(atp.atp - sameOrderPriorDemand);
+      const confirmedQuantity = Math.max(0, Math.min(Number(line.quantity), available));
       const atpStatus = confirmedQuantity >= Number(line.quantity) - 0.0001 ? 'FULL' : confirmedQuantity > 0 ? 'PARTIAL' : 'NONE';
       orderTotalCents += Math.round(Number(line.quantity) * unitPriceCents);
       prepared.push({ ...line, unitPriceCents, priceSource, atpStatus, atpConfirmedQuantity: confirmedQuantity, demandDate });
+      pendingDemand.push({ itemId: Number(line.itemId), date: demandDate, quantity: roundQuantity3(Number(line.quantity)) });
     }
     let creditStatus = 'OK';
     let creditReason = null;
@@ -171,12 +180,14 @@ export async function createProductionOrder(input) {
   return db.transaction((tx) => createProductionOrderInTx(tx, input));
 }
 
-export async function receivePurchaseOrder(orderId, requestedLines = null) {
+export async function receivePurchaseOrder(orderId, requestedLines = null, options = {}) {
   return db.transaction(async (tx) => {
     const orders = await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
     const order = orders[0];
     if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '采购订单已完成或取消');
+    const receiptDate = options.date ?? utcDate();
+    assertIsoDate(receiptDate, 'INVALID_RECEIPT_DATE', '收货日期');
     const lines = await rows(tx, 'SELECT * FROM purchase_order_lines WHERE order_id=? ORDER BY id', [orderId]);
     const lineById = new Map(lines.map((line) => [Number(line.id), line]));
     const quantities = requestedLines?.length ? requestedLines : lines.map((line) => ({ lineId: Number(line.id), quantity: Number(line.ordered_quantity) - Number(line.received_quantity) })).filter((line) => line.quantity > 0);
@@ -184,7 +195,7 @@ export async function receivePurchaseOrder(orderId, requestedLines = null) {
     if (!quantities.length) fail(409, 'ORDER_ALREADY_RECEIVED', '采购订单没有待收货数量');
     const receiptNo = documentNo('GR');
     const now = utcNow();
-    const receipt = await tx.query('INSERT INTO purchase_receipts (receipt_no, purchase_order_id, warehouse_id, receipt_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [receiptNo, orderId, order.warehouse_id, utcDate(), 'POSTED', now, now]);
+    const receipt = await tx.query('INSERT INTO purchase_receipts (receipt_no, purchase_order_id, warehouse_id, receipt_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [receiptNo, orderId, order.warehouse_id, receiptDate, 'POSTED', now, now]);
     let total = 0;
     const inspectionLots = [];
     for (const requested of quantities) {
@@ -198,7 +209,7 @@ export async function receivePurchaseOrder(orderId, requestedLines = null) {
       const itemRows = await rows(tx, 'SELECT id, inspection_required FROM items WHERE id=?', [line.item_id]);
       const requiresInspection = Number(itemRows[0]?.inspection_required ?? 0) === 1;
       if (requiresInspection) {
-        const lot = await createInspectionLot(tx, { itemId: line.item_id, warehouseId: order.warehouse_id, quantity: received, sourceType: 'PURCHASE_RECEIPT_LINE', sourceId: receiptLine.insertId });
+        const lot = await createInspectionLot(tx, { itemId: line.item_id, warehouseId: order.warehouse_id, quantity: received, sourceType: 'PURCHASE_RECEIPT_LINE', sourceId: receiptLine.insertId, date: receiptDate });
         inspectionLots.push({ lotId: lot.id, lotNo: lot.lotNo, itemId: Number(line.item_id) });
       }
       await applyInventory(tx, { eventType: 'PURCHASE_RECEIPT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: received, unitCostCents: Number(line.unit_price_cents), stockStatus: requiresInspection ? 'QUALITY' : 'UNRESTRICTED', sourceType: 'PURCHASE_LINE', sourceId: receiptLine.insertId, journalEventType: 'PURCHASE_RECEIPT', summary: `采购收货 ${order.order_no}` });
@@ -351,12 +362,14 @@ export async function confirmProductionActivity(orderId, input) {
   });
 }
 
-export async function completeProductionOrder(orderId) {
+export async function completeProductionOrder(orderId, options = {}) {
   return db.transaction(async (tx) => {
     const orders = await rows(tx, 'SELECT * FROM production_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '生产订单不存在');
     const order = orders[0];
     if (order.status !== 'IN_PROGRESS') fail(409, 'ORDER_NOT_EXECUTABLE', '生产订单必须先完成领料');
+    const completionDate = options.date ?? utcDate();
+    assertIsoDate(completionDate, 'INVALID_COMPLETION_DATE', '完工日期');
     const costRows = await rows(tx, 'SELECT * FROM production_order_costs WHERE production_order_id=?', [orderId]);
     const costs = costRows[0];
     const outputItem = await rows(tx, 'SELECT standard_cost_cents, inspection_required FROM items WHERE id=?', [order.output_item_id]);
@@ -369,12 +382,12 @@ export async function completeProductionOrder(orderId) {
     await applyInventory(tx, { eventType: 'PRODUCTION_RECEIPT', itemId: order.output_item_id, warehouseId: order.warehouse_id, quantityDelta: Number(order.planned_quantity), unitCostCents: outputUnitCost, stockStatus: requiresInspection ? 'QUALITY' : 'UNRESTRICTED', sourceType: 'PRODUCTION_ORDER', sourceId: orderId, journalEventType: 'PRODUCTION_RECEIPT', journalAmountCents: receiptValue, summary: `生产完工入库 ${order.order_no}`, dimensions: prodDimension });
     let inspectionLot = null;
     if (requiresInspection) {
-      const lot = await createInspectionLot(tx, { itemId: order.output_item_id, warehouseId: order.warehouse_id, quantity: Number(order.planned_quantity), sourceType: 'PRODUCTION_ORDER', sourceId: orderId });
+      const lot = await createInspectionLot(tx, { itemId: order.output_item_id, warehouseId: order.warehouse_id, quantity: Number(order.planned_quantity), sourceType: 'PRODUCTION_ORDER', sourceId: orderId, date: completionDate });
       inspectionLot = { lotId: lot.id, lotNo: lot.lotNo, itemId: Number(order.output_item_id) };
     }
     await tx.query('UPDATE production_orders SET completed_quantity=planned_quantity, status=?, updated_at=? WHERE id=?', ['COMPLETED', utcNow(), orderId]);
     await tx.query('UPDATE production_order_costs SET receipt_value_cents=?, updated_at=? WHERE production_order_id=?', [receiptValue, utcNow(), orderId]);
-    return { orderNo: order.order_no, producedQuantity: Number(order.planned_quantity), completedCostCents: actualCost, standardReceiptValueCents: receiptValue, varianceCents: actualCost - receiptValue, inspectionLot };
+    return { orderNo: order.order_no, producedQuantity: Number(order.planned_quantity), completedCostCents: actualCost, standardReceiptValueCents: receiptValue, varianceCents: actualCost - receiptValue, completionDate, inspectionLot };
   });
 }
 

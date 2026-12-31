@@ -1,6 +1,8 @@
 # v0.4.0 评审问题处理与版本归属（14 项）
 
 > 评审建议逐项对应处理结论。代码修复项均附带自动化测试；范围外能力不做“已完成”声明，明确归属版本。
+>
+> 后续记录：v0.5.1（2026-12-31）已按新一轮评审修复 10 项问题并完成 MySQL 8.0 实机集成测试，详见第五、六、七节；第四节 v0.5.0 交付范围与上述 6–13 路线归属保持不变。
 
 ## 一、本次 v0.4.1 已修复（1–5、14）
 
@@ -11,7 +13,7 @@
 | 3 | 固定批量算法边界与优先级 | **已修复**。批量优先级明确为：**固定批量 > 最小订货量 > 订货批量倍数 > 最大批量**。固定批量不再当作最小值取 `max(需求, 固定)`，而是按固定批量拆单（需求 250、固定 100 → 3 张 100）。最大批量始终限制每张建议数量；倍数与最大量冲突时最大量优先，且物料主数据校验拒绝“倍数大于最大批量”及“最小量大于最大批量”。新增多组组合边界单测。 |
 | 4 | Firm 自制计划订单未展开组件需求 | **已修复**。已确认（FIRMED）的计划生产订单建议在下一轮 MRP 中除作为成品供应外，还按其 BOM 生成下层组件相关需求（元素类型 `DEPENDENT_DEMAND`，来源 `MRP_FIRM_PROPOSAL`，组件日期取建议下达日并截断到计划期起始日），组件缺口可被正常识别并产生建议。 |
 | 5 | 检验 `sampleSize` 未执行 | **已修复**。`inspection_results` 新增 `sample_no`。检验结果按“特性 × 样本编号”分别录入并保留历史；`recordInspectionResult` 校验样本编号范围（`INVALID_SAMPLE_NO`）。**完成条件**：每个特性的 1..`sample_size` 全部样本均有结果才进入 `UD_PENDING` 并可决策，样本不足返回 `INSPECTION_RESULTS_INCOMPLETE`。**汇总判定**：单样本按上下限判定 PASS/FAIL；特性取全部样本最新结果判定（任一样本 FAIL 即特性 FAIL）；批次存在任一 FAIL 样本时禁止 `ACCEPT`（`QUALITY_INSPECTION_FAILED`），可复测单一样本更新结果，或执行 `REJECT/SCRAP`。列表/详情返回样本进度与失败样本数，前端按样本逐行录入。 |
-| 14 | MySQL 兼容性未实机验证 | **补充测试入口与验收项**。新增 `src/backend/test/mysql.integration.test.js`（默认跳过，`npm run test:mysql` 启用）覆盖迁移版本、主数据、收货质检、样本决策、销售交期、MRP 运行与试算平衡。当前环境未安装 MySQL 8.0 / Docker，**实机执行仍为未验证**，列为补充验收项，需在具备 MySQL 8.0 的环境按下方命令执行并记录结果。 |
+| 14 | MySQL 兼容性未实机验证 | **补充测试入口与验收项**。新增 `src/backend/test/mysql.integration.test.js`（默认跳过，`npm run test:mysql` 启用）覆盖迁移版本、主数据、收货质检、样本决策、销售交期、MRP 运行与试算平衡。当前环境未安装 MySQL 8.0 / Docker，**实机执行仍为未验证**，列为补充验收项，需在具备 MySQL 8.0 的环境按下方命令执行并记录结果。（**v0.5.1 已在本机 MySQL 8.0.33 实机执行通过，见第七节**） |
 
 ### MySQL 集成测试运行方式
 
@@ -54,4 +56,47 @@ v0.5.0 按上述归属交付“履约与质量闭环”，详见 `doc/prd/v0.5.0
 - **#8 采购与应付闭环（已交付）**：采购申请审批/驳回与分批转单；采购发票三单匹配（供应商发票号/日期/单价/税额、重复校验、数量与价格容差、冻结队列审批/驳回、价差科目 2204/2221/2202/2203）；询报价 RFQ/报价/授标；采购合同有效期与调用上限。
 - **#9 销售与应收闭环（已交付）**：ATP 按日计算与订单行承诺状态；客户信用额度/账期与冻结放行；销售价格条件；销售退货与成本冲回；贷项单及应收核销；回款折让、未分配收付款（2205/1123）、后续核销与退款（`CASH_APPLICATION`/`CASH_REFUND`）。
 - **#7 质量闭环部分（已交付）**：检验计划版本与有效期、FIXED/PERCENT 抽样与 Ac 判定、结果复核；NCR 遏制/根因/纠正/预防/验证/关闭；CAPA 行动项与逾期。工序检验、返工/退供应商处置单仍随 v0.6.0 交付。
-- **未交付（维持原归属）**：仓储执行与拣配发运（#6）、生产现场与工序检验（#10）、税务/多币种/付款建议等财务深化（#11）、平台治理（#12）、MRP 预测与计划深化（#13）；MySQL 8.0 实机集成测试仍为补充验收项。
+- **未交付（维持原归属）**：仓储执行与拣配发运（#6）、生产现场与工序检验（#10）、税务/多币种/付款建议等财务深化（#11）、平台治理（#12）、MRP 预测与计划深化（#13）；MySQL 8.0 实机集成测试仍为补充验收项。（其中 MySQL 实机测试已在 v0.5.1 完成，见第七节；其余路线项仍未实现。）
+
+## 五、v0.5.1 评审 10 项修复（2026-12-31）
+
+> 本节编号 1–10 为 v0.5.0 评审提出的新一轮问题，与前四节 v0.4.0 评审编号无关。所有修复均在 SQLite 默认库与 MySQL 8.0 实机测试中验证；代码位置列到文件与函数/符号。
+
+| # | 问题 | 修复结论与代码位置 | 自动化测试与结果 |
+| --- | --- | --- | --- |
+| 1 | ATP 不得把质检、冻结等受限库存计入 | **已修复**。`src/backend/src/sales.js` `atpAtDate` 仅汇总 `inventory_balances.quantity`（可用库存），明确不把 `quality_quantity`（质检）与 `blocked_quantity`（冻结）计入现存量；`getAtp` 按日序列继承同一口径。 | `src/backend/test/review-fixes.test.js`：`#1 ATP only counts unrestricted stock and excludes quality and blocked inventory`（收货待检入 QUALITY → ATP=0；接受放行 → ATP=10；再次待检与拒收入 BLOCKED 后 ATP 仍为 10）通过。 |
+| 2 | 客户信用敞口需包含已发货但尚未开票金额 | **已修复**。`src/backend/src/sales.js` `getCustomerCredit` 新增 `shippedUninvoicedCents = Σ((shipped_quantity − 已开票数量) × unit_price_cents)`（订单非 CANCELLED），`totalExposureCents = openArCents + orderExposureCents + shippedUninvoicedCents`；发货后至开票前敞口不下降，开票后转入 `openArCents`。校验实现位于 `operations.js` `createSalesOrder`（含订单金额）。 | `review-fixes.test.js`：`#2 credit exposure keeps shipped-but-uninvoiced orders until invoiced`（发货后 `shippedUninvoicedCents=8000`、新单 3000 触发 HOLD；开票后 `openArCents=8000` 且总敞口仍 11000；额度恰好用满允许、超 1 分 HOLD）通过；`mysql.integration.test.js` 同口径验证通过。 |
+| 3 | 收付款创建及未分配款后续核销拒绝请求内重复往来明细，返回明确业务错误 | **已修复**。`src/backend/src/finance.js` `createCashDocument` 与 `applyUnappliedCash` 在进入金额处理前校验 `items` 内 `subledgerItemId` 唯一，重复返回 400 `DUPLICATE_SUBLEDGER_ITEM`（提示合并一行或分单）；单行金额仍校验 `amount(+discount) ≤ 未清金额`、顺序校验累计核销不超过 `unapplied_amount_cents`（`UNAPPLIED_AMOUNT_INSUFFICIENT`）。 | `review-fixes.test.js`：`#3 cash documents reject duplicate subledger lines and enforce aggregate amount limits`（重复行且合计恰好等于未清、重复行且合计超未清、未分配后续核销重复行、多明细合计超未分配、恰好等于边界成功）通过；MySQL 集成测试覆盖重复行 `DUPLICATE_SUBLEDGER_ITEM`。 |
+| 4 | 多次部分退款状态计算错误，缺退款与原单结构化关联 | **已修复**。`V006` 为 `cash_documents` 增加 `refunded_amount_cents`、`refund_of_id`（索引 `idx_cash_documents_refund_of`）；`src/backend/src/finance.js` `refundUnappliedCash` 以累计退款 `refundedTotal = 原累计 + 本次` 计算，`remaining = unapplied − 本次`；状态：`remaining === 0 ? (refundedTotal >= amount_cents ? 'REFUNDED' : 'APPLIED') : 原状态`；退款单 `direction='REFUND'`、`refund_of_id=原单id`、单号 `RFD-`；原单更新采用条件更新 `WHERE id=? AND unapplied_amount_cents=?`，并发冲突返回 409 `UNAPPLIED_AMOUNT_INSUFFICIENT`；返回 `refundDocumentId/refundDocumentNo/refundOfId/originalCashDocumentNo/refundedTotalCents/remainingUnappliedCents/originalStatus`。 | `review-fixes.test.js`：`#4 partial refunds accumulate and derive status from cumulative refunds and refundable balance`（100 元分 30/30/40 三次退清，前两次保持 `POSTED`、第三次 `REFUNDED`；第 2 次后超额退 71 被拒；退清后再退被拒；3 张退款单 `refund_of_id` 指向原单；混合单（核销 30+未分配 70）退 70 后状态 `APPLIED`）通过；`#8d` 并并发退款验证通过；MySQL 集成测试并并发与关联校验通过。 |
+| 5 | 销售退货贷项单优先核销原销售发票；不足/已清时允许显式选择其他应收或保留未核销余额，并完整记录分配关系 | **已修复**。`V006` 为 `credit_memo_allocations` 增加 `sales_invoice_id`、`allocation_source`（默认 `ORIGINAL_INVOICE`，索引 `idx_credit_memo_allocations_memo`）；`src/backend/src/sales.js` `createSalesCreditMemo` 重写分配逻辑：① 按同一客户/同一订单且包含退货订单行的未清应收（按到期日、行锁 `FOR UPDATE`）优先核销并记录 `ORIGINAL_INVOICE`；② 再按请求 `allocations[{subledgerItemId, amount?}]` 显式核销，逐项校验（重复 `DUPLICATE_ALLOCATION_ITEM`、超出可分配余额 `CREDIT_MEMO_ALLOCATION_EXCEEDS`、非本客户/已清账/不存在 `SUBLEDGER_ITEM_NOT_OPEN`、金额非正 `INVALID_ALLOCATION_AMOUNT`、超出未清 `ALLOCATION_EXCEEDS_OPEN`），记录 `USER_SELECTED` 与实际 `sales_invoice_id`；③ 剩余保留未核销余额；状态 OPEN/PARTIAL/APPLIED；`listCreditMemos` 返回分配明细（含 `invoice_no` 与 `allocation_source`）；`validation.js` 校验 `creditMemo.allocations`。 | `review-fixes.test.js`：`#5 credit memo settles the original invoice first and records explicit allocations for the rest`（原发票先行核销 5000，剩余 3000 显式分配其他发票并记录 `sales_invoice_id/invoice_no`；6 类错误分配回滚且原单未动；原发票已清后的退货未指定分配 → `OPEN` 4000 不挪用其他应收；部分显式分配 1500 → `PARTIAL` 留 500）通过；MySQL 集成测试验证原发票优先分配与记录通过。 |
+| 6 | 检验批按实际业务日期选用有效检验计划，收货/完工/退货传入业务日期 | **已修复**。`V006` 为 `inspection_lots` 增加 `business_date`；`src/backend/src/quality.js` `createInspectionLot(tx, {..., date})` 写 `business_date` 并以该日期调用 `findEffectivePlan`（缺失计划报 409 `INSPECTION_PLAN_MISSING` 并含业务日期）；`operations.js` `receivePurchaseOrder(orderId, lines, {date})`（缺省今日、非法 400 `INVALID_RECEIPT_DATE`）与 `completeProductionOrder(orderId, {date})`（非法 400 `INVALID_COMPLETION_DATE`）；`sales.js` `createSalesReturn({..., returnDate})`（非法 400 `INVALID_RETURN_DATE`）写入 `sales_returns.return_date` 并传入检验批；`validation.js` 增加 `execution.date`、`productionComplete`、`salesReturn.returnDate`；`server.js` 透传收货日期与完工日期。 | `review-fixes.test.js`：`#6a goods receipt uses its business date...`、`#6b production completion uses its business date...`、`#6c sales return uses its business date...`（切换日前业务日选 v1、切换日后选 v2、`business_date` 落库、非法日期 400 且不落单/不改状态、早于所有计划 409 并回滚）通过；MySQL 集成测试检验 `DATE_FORMAT(business_date)` 与计划版本一致。 |
+| 7 | 同一销售订单重复物料行应按物料/仓库/需求日期合并或顺序扣减 ATP | **已修复**。`src/backend/src/operations.js` `createSalesOrder` 维护订单内 `pendingDemand`，对同物料且前置行需求日期 ≤ 当前行需求日期的数量累计后从 `atp.atp` 扣除，`confirmedQuantity = max(0, min(quantity, available))` 再判定 FULL/PARTIAL/NONE，避免同一库存被重复确认。 | `review-fixes.test.js`：`#7 duplicate item lines in one sales order consume ATP sequentially`（库存 10，两行各 6 → 第一行 FULL 6、第二行 PARTIAL 4；三行各 5 → FULL 5 / FULL 5 / NONE 0；查询订单后 ATP=-2、需求 12）通过。 |
+| 8 | 采购发票提交/审批、RFQ 授标、合同调用和现金核销并发保护 | **已修复**。`src/backend/src/db.js` 新增 `lockClause()`：MySQL 使用 `SELECT ... FOR UPDATE` 行锁，SQLite 依赖 `BEGIN IMMEDIATE` 写事务串行队列；`V006` 在 `purchase_invoices(supplier_id, supplier_invoice_no)` 增加唯一索引兜底。`purchasing.js`：`createPurchaseInvoice` 锁采购订单、供应商、重复票号查询（含冻结队列）；`approvePurchaseInvoiceHold/rejectPurchaseInvoiceHold` 锁冻结行并条件更新 `WHERE status='FROZEN'`（冲突 409 `INVOICE_HOLD_NOT_FROZEN`，审批先锁订单/供应商复核可开票量与票号）；`awardQuote` 锁 RFQ 行并条件抢占 `UPDATE ... WHERE status='OPEN'`（冲突 409 `RFQ_NOT_OPEN`）；`createPurchaseOrderFromContract` 锁合同头与行，调用行条件更新 `called_quantity + ? <= max_quantity + ?`（冲突 409 `CONTRACT_QUANTITY_EXCEEDED`），合同头条件更新状态。`finance.js`：`createCashDocument` 锁往来明细、`applyUnappliedCash` 锁收付款单与往来明细、`refundUnappliedCash` 锁原单并条件更新未分配余额。 | SQLite `review-fixes.test.js`：`#8a concurrent duplicate purchase invoice submission posts only once`、`#8b concurrent invoice hold decisions post or reject at most once`（并发审批两次、并发驳回两次、审批 vs 驳回竞态均仅一次生效且账/单一致）、`#8c concurrent RFQ award and contract call-offs cannot duplicate orders or exceed limits`、`#8d concurrent cash clearing, unapplied application and refunds never double-clear` 全部通过。MySQL 8.0 实机：`mysql.integration.test.js` 用 `Promise.allSettled` 并发重复发票、并发审批冻结发票、并发 RFQ 授标、并发合同调用、并发现金收款、并发退款，全部验证“仅一次成功、冲突返回 409/400 业务错误、无重复过账”，测试 1/1 通过。 |
+| 9 | 采购发票税率、价差容差、日期与销售价格条件数值/日期边界校验 | **已修复**。新增 `src/backend/src/bounds.js`：`isIsoDate`（真实日历日期校验）、`assertIsoDate`、`assertNumberInRange`（非数值/越界 400）。`purchasing.js`：`createPurchaseInvoice` 校验 `supplierInvoiceNo` 类型/≤64 (`INVALID_SUPPLIER_INVOICE_NO`)、`invoiceDate` 有效日期 (`INVALID_INVOICE_DATE`)、`taxRate` 0–100 (`INVALID_TAX_RATE`)、`tolerancePercent` 0–100 (`INVALID_TOLERANCE_PERCENT`)、发票单价 ≥0 (`INVALID_UNIT_PRICE`)，均在入库/过账前抛 400；`createContract` 起止日期、期间顺序与合同单价；`createRfq`/`addQuote` 日期。`sales.js`：`createSalesPriceCondition` 生效/失效日期、失效早于生效（`INVALID_PRICE_PERIOD`）、单价 0–1,000,000 (`INVALID_UNIT_PRICE`)、最小数量 ≥0 (`INVALID_MIN_QUANTITY`)。`finance.js`：交易/退款日期有效日期 (`INVALID_TRANSACTION_DATE`)。`validation.js`：全局 `date` schema 使用真实日历校验，新增 `productionComplete`、`execution.date`、`salesReturn.returnDate`、`creditMemo.allocations`；HTTP 路由经 `parse` 统一返回 400 `VALIDATION_ERROR`。 | `review-fixes.test.js`：`#9 numeric and date boundary validation rejects illegal values before persistence`（直接调用函数绕过 zod：税率 -1/100.01/NaN/字符串、容差 -1/101、日期 2026-02-30/2026-13-01、票号非文本/65 字符、负/NaN 单价、价格条件非法日期/倒置期间/负单价/负数量、RFQ/报价/合同日期与合同单价/期间、收付款/核销/退款非法日期均返回 400 且失败后发票/冻结/价格条件/合同/资金单据计数不变；边界合法值税率 100、容差 0 可过账、价格条件单价 0 与生效=失效日可保存；zod schema 对同类非法值抛 400 `VALIDATION_ERROR` 并按字段定位）通过；MySQL 集成测试验证非法税率 400 `INVALID_TAX_RATE` 未入库。 |
+| 10 | 执行 MySQL 8.0 集成测试并记录真实结果；默认跳过不能作为已验证依据 | **已完成实机验证**。`src/backend/src/db.js` MySQL 连接池增加 `dateStrings: true`，使 MySQL DATE/DATETIME 以字符串返回、与 SQLite 一致（修复 MRP 时间桶日期比较在 MySQL 上失败的问题）；`src/backend/test/mysql.integration.test.js` 扩展为校验 V001–V006 迁移、V006 新增 5 列与唯一索引、收货检验批 `business_date`、采购发票边界校验、并发重复发票/并发审批冻结发票/并发 RFQ 授标/并发合同调用/并发现金收款/并发退款、信用敞口、贷项单原发票优先分配、重复往来明细与退款关联，并检查试算平衡。 | 真实环境执行结果见第七节：`npm run test:mysql` 在 MySQL 8.0.33 上 **1/1 通过（0 失败，0 跳过）**，耗时约 6.1s；另验证真实 MySQL 从 V001 升级至 V006 成功。默认 `npm test` 中该文件仍按设计跳过（1 skipped），不作为已验证依据。 |
+
+## 六、仍未实现/未解决项（路线项，不得标记完成）
+
+以下能力在本轮评审（v0.5.1）中**未实现**，维持原路线归属，不宣称已完成：
+
+- **#6 仓储执行**：库位、上架/拣货任务、波次、包装发运、两步转储、批次/序列号、FEFO/FIFO、循环盘点 —— 仍为 **v0.6.0** 路线项。
+- **#10 生产现场控制**：分批领退料/反冲、工序先后约束、多工序/班次/能力排程、报废返工、外协、完工质检不合格处置 —— 仍为 **v0.6.0** 路线项（当前仅支持整单领料/完工与完工待检）。
+- **#11 财务与资金深化**：税务引擎、多币种、多账簿、付款建议/审批/银行文件、流水匹配、固定资产、期间调整、法定报表 —— 仍为 **v0.7.0** 路线项。
+- **#12 平台治理**：公司/法人/账簿隔离、角色与数据权限、审批流、maker-checker、审计、组织层级、主数据版本/有效期全局化 —— 仍为 **v0.7.0** 路线项。
+- **#13 MRP 深化**：预测与需求冲减、工厂日历、工作日提前期、调拨供应、能力计划、冻结/计划时界、方案对比 —— 仍为 **v0.6.0 / v0.7.0** 路线项。
+- **其他明确边界**：工序检验、退货返工/退供应商处置单、预收/预付按订单自动核销与现金折扣自动计算、多币种/多账簿、审批流/权限审计与法定报表；ATP 为汇总可用量（同单重复行顺序扣减，尚未做跨订单逐单预留）；信用检查不含外部征信与担保。
+
+## 七、MySQL 8.0 实机集成测试环境与真实结果（2026-12-31）
+
+- **数据库**：本机已安装并运行 **MySQL 8.0.33**（Windows 服务 `mysqld.exe`，监听 `127.0.0.1:3306` / `33060`；安装目录 `E:\mysql\mysql\server`，数据目录 `E:\mysql\mysql\server\data`；本机无 Docker）。
+- **测试库**：新建专用空库 `erp_agent_test`（名称包含 `test`，仅用于集成测试）；另建 `erp_agent_upgrade_test` 用于升级路径验证。连接账号为本地 root，口令通过环境变量 `DB_PASSWORD` 注入，不写入仓库/文档。
+- **执行命令**（PowerShell / Git Bash 等价）：
+
+```bash
+RUN_MYSQL_INTEGRATION=1 DB_CLIENT=mysql DB_HOST=127.0.0.1 DB_PORT=3306 \
+DB_NAME=erp_agent_test DB_USER=root DB_PASSWORD=<本地测试口令> npm run test:mysql
+```
+
+- **真实结果**：`MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency` **ok**；`# tests 1 / # pass 1 / # fail 0 / # skipped 0`，测试耗时 6061ms（npm 总耗时 6329ms）。覆盖内容：V001–V006 迁移与版本记录；V006 5 个新列与 `uniq_purchase_invoices_supplier_invoice` 唯一索引；收货检验批 `business_date` 与计划版本；质检接受放行；MRP 时间桶使用确认交货日；非法税率 400 未入库；并发重复采购发票仅 1 张成功（另一 409 `DUPLICATE_SUPPLIER_INVOICE`）；并发审批冻结发票仅 1 次过账（另一 409 `INVOICE_HOLD_NOT_FROZEN`）；并发 RFQ 授标仅生成 1 张采购订单（另一 409 `RFQ_NOT_OPEN`）；并发合同调用不超过合同上限（另一 409 `CONTRACT_QUANTITY_EXCEEDED`）；已发货未开票敞口与 HOLD；贷项单原发票优先分配；重复往来明细 400；并发现金收款仅一次清账；并发退款仅一次扣减未分配余额且生成 1 张 `refund_of_id` 关联退款单；试算平衡。
+- **MySQL 升级路径验证**：在 `erp_agent_upgrade_test` 导入 `src/database/mysql/migrations/V001__init.sql` 与 `seed-demo.sql`、写入 `schema_migrations` V001 后执行 `initializeDatabase()`，结果 `schema_migrations = V001,V002,V003,V004,V005,V006`，V006 新增列计数 5、唯一索引存在、原种子数据保留（`items=2`、`vouchers=1`）。注：用 mysql CLI 导入 UTF-8 SQL 需加 `--default-character-set=utf8mb4`；应用内连接池已配置 `charset: 'utf8mb4'`。
+- **SQLite 回归**：`npm test` 共 57 项测试，**56 通过、1 跳过（MySQL 集成测试）、0 失败**；其中新增 `review-fixes.test.js` 14 项、既有 42 项全部回归通过，`migration.test.js` 断言 V001→V006 及 V006 列/唯一索引。

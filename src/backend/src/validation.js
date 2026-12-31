@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { fail } from './errors.js';
+import { isIsoDate } from './bounds.js';
 
 const positiveQuantity = z.number().finite().positive().max(1_000_000);
 const nonNegativeNumber = z.number().finite().min(0).max(1_000_000_000);
 const positiveId = z.number().int().positive();
 const code = z.string().trim().min(2).max(32).regex(/^[A-Za-z0-9_-]+$/);
 const name = z.string().trim().min(1).max(128);
-const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(isIsoDate, { message: '日期无效，需为 YYYY-MM-DD 格式的有效日期' });
 
 const inspectionPlanSchema = z.object({
   planCode: code,
@@ -82,7 +83,8 @@ export const orderSchemas = {
   purchase: z.object({ supplierId: positiveId, warehouseId: positiveId, orderDate: date.optional(), expectedDate: date.optional(), lines: z.array(z.object({ itemId: positiveId, quantity: positiveQuantity, unitPrice: z.number().finite().min(0).max(1_000_000) })).min(1).max(200) }),
   sales: z.object({ customerId: positiveId, warehouseId: positiveId, orderDate: date.optional(), lines: z.array(salesLineSchema).min(1).max(200) }),
   production: z.object({ outputItemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, orderDate: date.optional(), dueDate: date.optional() }),
-  execution: z.object({ lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity })).min(1).max(200).optional() }).optional(),
+  execution: z.object({ lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity })).min(1).max(200).optional(), date: date.optional() }).optional(),
+  productionComplete: z.object({ date: date.optional() }).optional(),
   confirmation: z.object({ routingId: positiveId, quantity: positiveQuantity, laborMinutes: z.number().finite().positive().max(1_000_000), confirmationDate: date.optional() }),
   manualVoucher: z.object({ summary: z.string().trim().min(3).max(200), voucherDate: date.optional(), lines: z.array(z.object({ accountCode: code, debit: z.number().finite().min(0), credit: z.number().finite().min(0), costCenterId: positiveId.optional(), internalOrderId: positiveId.optional() })).min(2).max(100) }),
   cashDocument: z.object({
@@ -147,8 +149,12 @@ export const orderSchemas = {
     salesOrderId: positiveId,
     lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity })).min(1).max(200),
     reason: reasonText,
+    returnDate: date.optional(),
   }),
-  creditMemo: z.object({ memoDate: date.optional(), reason: optionalText(255) }).optional(),
+  creditMemo: z.object({
+    memoDate: date.optional(), reason: optionalText(255),
+    allocations: z.array(z.object({ subledgerItemId: positiveId, amount: z.number().finite().positive().max(1_000_000_000).optional() })).max(100).optional(),
+  }).optional(),
   ncrUpdate: z.object({
     containment: optionalText(255), rootCause: optionalText(255), correctiveAction: optionalText(255),
     preventiveAction: optionalText(255), owner: optionalText(64), dueDate: date.optional(),

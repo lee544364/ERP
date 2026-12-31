@@ -24,3 +24,9 @@
 - CAPA：无行动项验证返回 `CAPA_NO_ACTIONS`；部分完成验证返回 `CAPA_ACTIONS_INCOMPLETE` 并提示剩余数量；全部完成后可验证有效性（`VERIFIED`），再关闭（`CLOSED`）；已验证/关闭后新增行动项或完成行动项被拒；逾期 CAPA 标记 `overdue=true`，关闭后为 false；列表返回行动项统计与明细。
 - 退货检验：启用检验的物料退货数量进入质检库存并生成 `SALES_RETURN_LINE` 检验批（含 `return_no`）；检验放行后转为可用库存；缺少有效计划时整笔退货回滚，库存、销售退货单与订单行退货数量均不变化。
 - 迁移与界面：V001 升级至 V005 后新表、新列、科目与凭证类型存在；前端质量管理页可维护计划版本/抽样/复核、提交结果复核、处理 NCR 与 CAPA，后端测试与前端构建通过。
+
+## v0.5.1 评审修复验收（QM 相关）
+
+- 检验批业务日期：收货/完工/退货分别在检验计划版本切换日前后的业务日期执行，检验批 `business_date` 与所选计划版本与业务日期一致（切换日前业务日选旧版本、切换日及之后选新版本）；收货/完工/退货日期非法（如 `2026-02-30`、`2026-13-01`）返回 400 `INVALID_RECEIPT_DATE` / `INVALID_COMPLETION_DATE` / `INVALID_RETURN_DATE` 且不产生业务单据、检验批或库存变化；业务日期早于所有计划 409 `INSPECTION_PLAN_MISSING` 并回滚收货/退货。
+- ATP 库存隔离：待检（`quality_quantity`）与拒收冻结（`blocked_quantity`）库存不计入 ATP，接受放行转为可用库存后才计入；相关用例见 `src/backend/test/review-fixes.test.js` 的 `#1`、`#6a/#6b/#6c`。
+- 迁移：`V006__review_fixes.sql` 增加 `inspection_lots.business_date`；SQLite 与 MySQL 实机升级（V001→V006）均验证通过。

@@ -1,5 +1,6 @@
-import { db } from './db.js';
+import { db, lockClause } from './db.js';
 import { fail } from './errors.js';
+import { assertIsoDate, assertNumberInRange } from './bounds.js';
 import { documentNo, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
 import { applyInventory } from './inventory.js';
 import { createInspectionLot } from './quality.js';
@@ -21,16 +22,23 @@ export async function getCustomerCredit(tx, customerId) {
   if (!customers.length) fail(400, 'CUSTOMER_NOT_FOUND', '客户不存在或已停用');
   const customer = customers[0];
   const ar = await rows(tx, "SELECT COALESCE(SUM(open_amount_cents),0) AS cents FROM subledger_items WHERE party_type='CUSTOMER' AND party_id=? AND status IN ('OPEN','PARTIAL')", [customerId]);
+  // Unshipped order value (open demand) plus shipped-but-not-yet-invoiced value keeps exposure continuous until invoicing.
   const exposure = await rows(tx, `SELECT COALESCE(SUM((l.ordered_quantity - l.shipped_quantity) * l.unit_price_cents),0) AS cents
     FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id WHERE o.customer_id=? AND o.status IN ('OPEN','PARTIAL')`, [customerId]);
+  const shippedUninvoiced = await rows(tx, `SELECT COALESCE(SUM(CASE WHEN l.shipped_quantity > COALESCE(inv.invoiced_quantity, 0)
+      THEN (l.shipped_quantity - COALESCE(inv.invoiced_quantity, 0)) * l.unit_price_cents ELSE 0 END), 0) AS cents
+    FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id
+    LEFT JOIN (SELECT sales_order_line_id, SUM(invoiced_quantity) AS invoiced_quantity FROM sales_invoice_lines GROUP BY sales_order_line_id) inv ON inv.sales_order_line_id=l.id
+    WHERE o.customer_id=? AND o.status <> 'CANCELLED'`, [customerId]);
   const openArCents = Math.round(Number(ar[0].cents ?? 0));
   const orderExposureCents = Math.round(Number(exposure[0].cents ?? 0));
+  const shippedUninvoicedCents = Math.round(Number(shippedUninvoiced[0].cents ?? 0));
   const creditLimitCents = Number(customer.credit_limit_cents ?? 0);
-  const totalExposureCents = openArCents + orderExposureCents;
+  const totalExposureCents = openArCents + orderExposureCents + shippedUninvoicedCents;
   return {
     customerId: Number(customer.id), customerCode: customer.code, customerName: customer.name,
     creditLimitCents, paymentDays: Number(customer.payment_days ?? 30),
-    openArCents, orderExposureCents, totalExposureCents,
+    openArCents, orderExposureCents, shippedUninvoicedCents, totalExposureCents,
     availableCents: creditLimitCents > 0 ? Math.max(0, creditLimitCents - totalExposureCents) : null,
     limited: creditLimitCents > 0,
   };
@@ -59,6 +67,8 @@ export async function releaseCreditHold(orderId, input = {}) {
 
 export async function atpAtDate(tx, { itemId, warehouseId, date }) {
   const checkDate = String(date ?? utcDate()).slice(0, 10);
+  // ATP must only promise unrestricted stock (`quantity`); inspection (`quality_quantity`)
+  // and blocked (`blocked_quantity`) stock are never included in the on-hand figure.
   const balances = await rows(tx, 'SELECT COALESCE(SUM(quantity),0) AS quantity FROM inventory_balances WHERE item_id=? AND warehouse_id=?', [itemId, warehouseId]);
   const purchase = await rows(tx, `SELECT COALESCE(SUM(l.ordered_quantity - l.received_quantity),0) AS quantity
     FROM purchase_order_lines l JOIN purchase_orders o ON o.id=l.order_id
@@ -96,18 +106,22 @@ export async function getAtp({ itemId, warehouseId, date = null, horizonDays = 3
 
 export async function createSalesPriceCondition(input) {
   return db.transaction(async (tx) => {
+    if (input.validFrom !== undefined) assertIsoDate(input.validFrom, 'INVALID_PRICE_DATE', '价格条件生效日期');
+    if (input.validTo !== undefined) assertIsoDate(input.validTo, 'INVALID_PRICE_DATE', '价格条件失效日期');
+    if (input.validFrom && input.validTo && input.validTo < input.validFrom) fail(400, 'INVALID_PRICE_PERIOD', '价格条件失效日期不能早于生效日期');
+    const unitPrice = assertNumberInRange(input.unitPrice, { min: 0, max: 1_000_000, code: 'INVALID_UNIT_PRICE', label: '销售单价' });
+    const minQuantity = input.minQuantity === undefined ? 0 : assertNumberInRange(input.minQuantity, { min: 0, max: 1_000_000, code: 'INVALID_MIN_QUANTITY', label: '最小数量' });
     const item = await rows(tx, 'SELECT id FROM items WHERE id=? AND active_flag=1', [input.itemId]);
     if (!item.length) fail(400, 'ITEM_NOT_FOUND', '物料不存在或已停用');
     if (input.customerId) {
       const customer = await rows(tx, 'SELECT id FROM customers WHERE id=? AND active_flag=1', [input.customerId]);
       if (!customer.length) fail(400, 'CUSTOMER_NOT_FOUND', '客户不存在或已停用');
     }
-    if (input.validFrom && input.validTo && input.validTo < input.validFrom) fail(400, 'INVALID_PRICE_PERIOD', '价格条件失效日期不能早于生效日期');
     const now = utcNow();
     const result = await tx.query(
       `INSERT INTO sales_price_conditions (customer_id, item_id, min_quantity, unit_price_cents, valid_from, valid_to, active_flag, remark, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      [input.customerId ?? null, input.itemId, input.minQuantity ?? 0, Math.round(Number(input.unitPrice) * 100), input.validFrom ?? null, input.validTo ?? null, input.remark ?? null, now, now],
+      [input.customerId ?? null, input.itemId, minQuantity, Math.round(unitPrice * 100), input.validFrom ?? null, input.validTo ?? null, input.remark ?? null, now, now],
     );
     return { id: result.insertId, itemId: Number(input.itemId), customerId: input.customerId ?? null };
   });
@@ -133,15 +147,18 @@ export async function resolveSalesPrice(tx, { itemId, customerId, quantity, date
 
 // ---- Sales returns and credit memos ---------------------------------------------------------------------
 
-export async function createSalesReturn({ salesOrderId, lines, reason }) {
+export async function createSalesReturn(input = {}) {
+  const { salesOrderId, lines, reason } = input;
   return db.transaction(async (tx) => {
     const orders = await rows(tx, 'SELECT * FROM sales_orders WHERE id=?', [salesOrderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '销售订单不存在');
     const order = orders[0];
+    if (!Array.isArray(lines) || !lines.length) fail(400, 'INVALID_RETURN_LINES', '退货明细不能为空');
     if (new Set(lines.map((line) => Number(line.lineId))).size !== lines.length) fail(400, 'DUPLICATE_ORDER_LINE', '同一订单行不能在一次退货中重复填写');
     const orderLines = await rows(tx, 'SELECT * FROM sales_order_lines WHERE order_id=?', [salesOrderId]);
     const lineById = new Map(orderLines.map((line) => [Number(line.id), line]));
-    const returnDate = utcDate();
+    const returnDate = input.returnDate ?? utcDate();
+    assertIsoDate(returnDate, 'INVALID_RETURN_DATE', '退货日期');
     const now = utcNow();
     const returnNo = documentNo('RTN');
     const prepared = [];
@@ -198,7 +215,7 @@ export async function createSalesReturn({ salesOrderId, lines, reason }) {
       }
       if (entry.requiresInspection) {
         try {
-          const lot = await createInspectionLot(tx, { itemId: entry.line.item_id, warehouseId: order.warehouse_id, quantity: entry.quantity, sourceType: 'SALES_RETURN_LINE', sourceId: returnLineId });
+          const lot = await createInspectionLot(tx, { itemId: entry.line.item_id, warehouseId: order.warehouse_id, quantity: entry.quantity, sourceType: 'SALES_RETURN_LINE', sourceId: returnLineId, date: returnDate });
           inspectionLots.push({ lotId: lot.id, lotNo: lot.lotNo, itemId: Number(entry.line.item_id) });
         } catch (error) {
           fail(409, 'INSPECTION_PLAN_MISSING', `退货物料 ${entry.line.item_id} 已启用检验，但未配置有效的检验计划`);
@@ -219,6 +236,7 @@ export async function createSalesCreditMemo(returnId, input = {}) {
     if (existing.length) fail(409, 'CREDIT_MEMO_EXISTS', `退货单 ${salesReturn.return_no} 已开具贷项单 ${existing[0].memo_no}`, { memoId: Number(existing[0].id), memoNo: existing[0].memo_no });
     const amountCents = Number(salesReturn.total_value_cents);
     const memoDate = input.memoDate ?? utcDate();
+    assertIsoDate(memoDate, 'INVALID_MEMO_DATE', '贷项单日期');
     const sourceId = numericSourceId();
     const memoNo = documentNo('CM');
     const voucher = await postJournal(tx, {
@@ -236,24 +254,69 @@ export async function createSalesCreditMemo(returnId, input = {}) {
       [memoNo, returnId, salesReturn.customer_id, salesReturn.sales_order_id, memoDate, amountCents, amountCents, voucher.id, 'OPEN', input.reason ?? salesReturn.reason, now],
     );
     const memoId = created.insertId;
-    const openItems = await rows(tx, `SELECT * FROM subledger_items WHERE party_type='CUSTOMER' AND party_id=? AND status IN ('OPEN','PARTIAL') AND open_amount_cents > 0 ORDER BY due_date, id`, [salesReturn.customer_id]);
     let remaining = amountCents;
     let applied = 0;
-    for (const item of openItems) {
-      if (remaining <= 0) break;
+    const allocations = [];
+    const allocate = async (item, amount, allocationSource, salesInvoiceId) => {
       const open = Number(item.open_amount_cents);
-      const allocation = Math.min(remaining, open);
-      if (!(allocation > 0)) continue;
-      const nextOpen = open - allocation;
-      const status = nextOpen === 0 ? 'CLEARED' : 'PARTIAL';
-      await tx.query('UPDATE subledger_items SET open_amount_cents=?, status=?, updated_at=? WHERE id=?', [nextOpen, status, now, item.id]);
-      await tx.query('INSERT INTO credit_memo_allocations (credit_memo_id, subledger_item_id, amount_cents, created_at) VALUES (?, ?, ?, ?)', [memoId, item.id, allocation, now]);
-      remaining -= allocation;
-      applied += allocation;
+      const nextOpen = open - amount;
+      await tx.query('UPDATE subledger_items SET open_amount_cents=?, status=?, updated_at=? WHERE id=?', [nextOpen, nextOpen === 0 ? 'CLEARED' : 'PARTIAL', now, item.id]);
+      await tx.query(
+        'INSERT INTO credit_memo_allocations (credit_memo_id, subledger_item_id, sales_invoice_id, allocation_source, amount_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        [memoId, item.id, salesInvoiceId ?? null, allocationSource, amount, now],
+      );
+      remaining -= amount;
+      applied += amount;
+      allocations.push({ subledgerItemId: Number(item.id), salesInvoiceId: salesInvoiceId ?? null, amountCents: amount, source: allocationSource });
+    };
+    // 1) Original sales invoice(s) for the returned order lines are always settled first.
+    const returnLines = await rows(tx, 'SELECT sales_order_line_id FROM sales_return_lines WHERE return_id=?', [returnId]);
+    const returnedLineIds = returnLines.map((line) => Number(line.sales_order_line_id));
+    if (returnedLineIds.length) {
+      const originalItems = await rows(tx, `SELECT s.*, si.id AS sales_invoice_id
+        FROM subledger_items s JOIN sales_invoices si ON si.id=s.document_id
+        WHERE s.party_type='CUSTOMER' AND s.party_id=? AND s.document_type_code='DR'
+          AND s.status IN ('OPEN','PARTIAL') AND s.open_amount_cents > 0
+          AND si.sales_order_id=?
+          AND EXISTS (SELECT 1 FROM sales_invoice_lines sil WHERE sil.invoice_id=si.id AND sil.sales_order_line_id IN (${returnedLineIds.map(() => '?').join(',')}))
+        ORDER BY s.due_date, s.id${lockClause()}`, [salesReturn.customer_id, salesReturn.sales_order_id, ...returnedLineIds]);
+      for (const item of originalItems) {
+        if (remaining <= 0) break;
+        const allocation = Math.min(remaining, Number(item.open_amount_cents));
+        if (!(allocation > 0)) continue;
+        await allocate(item, allocation, 'ORIGINAL_INVOICE', item.sales_invoice_id);
+      }
+    }
+    // 2) Any leftover may only be applied to explicitly selected open AR items, otherwise it stays unapplied.
+    const requestedAllocations = input.allocations ?? [];
+    const requestedIds = new Set();
+    for (const requested of requestedAllocations) {
+      const itemId = Number(requested.subledgerItemId);
+      if (requestedIds.has(itemId)) fail(400, 'DUPLICATE_ALLOCATION_ITEM', '同一应收项目不能在贷项单分配中重复填写');
+      requestedIds.add(itemId);
+    }
+    for (const requested of requestedAllocations) {
+      if (remaining <= 0) fail(400, 'CREDIT_MEMO_ALLOCATION_EXCEEDS', '贷项单可分配余额不足，不能继续分配');
+      const itemId = Number(requested.subledgerItemId);
+      const openRows = await rows(tx, `SELECT s.*, si.id AS sales_invoice_id FROM subledger_items s
+        LEFT JOIN sales_invoices si ON s.document_type_code='DR' AND si.id=s.document_id
+        WHERE s.id=? AND s.party_type='CUSTOMER' AND s.party_id=? AND s.status IN ('OPEN','PARTIAL') AND s.open_amount_cents > 0${lockClause()}`,
+      [itemId, salesReturn.customer_id]);
+      if (!openRows.length) fail(400, 'SUBLEDGER_ITEM_NOT_OPEN', `往来明细 ${itemId} 不存在、已清账或不属于该客户`);
+      if (allocations.some((allocation) => allocation.subledgerItemId === itemId)) {
+        fail(400, 'DUPLICATE_ALLOCATION_ITEM', '该应收项目已由原销售发票优先核销，不能重复分配');
+      }
+      const item = openRows[0];
+      const open = Number(item.open_amount_cents);
+      const requestedAmount = requested.amount === undefined ? Math.min(remaining, open) : Math.round(Number(requested.amount) * 100);
+      if (!(requestedAmount > 0)) fail(400, 'INVALID_ALLOCATION_AMOUNT', '贷项单分配金额必须大于零');
+      if (requestedAmount > remaining) fail(400, 'CREDIT_MEMO_ALLOCATION_EXCEEDS', `贷项单可分配余额为 ${(remaining / 100).toFixed(2)}，分配金额超出余额`);
+      if (requestedAmount > open) fail(409, 'ALLOCATION_EXCEEDS_OPEN', `应收明细未清金额为 ${(open / 100).toFixed(2)}，分配金额不能超过未清金额`);
+      await allocate(item, requestedAmount, 'USER_SELECTED', item.sales_invoice_id ?? null);
     }
     const memoStatus = remaining === 0 ? (applied > 0 ? 'APPLIED' : 'OPEN') : (applied > 0 ? 'PARTIAL' : 'OPEN');
     await tx.query('UPDATE sales_credit_memos SET applied_amount_cents=?, unapplied_amount_cents=?, status=? WHERE id=?', [applied, remaining, memoStatus, memoId]);
-    return { memoId, memoNo, returnId: Number(returnId), returnNo: salesReturn.return_no, amountCents, appliedCents: applied, unappliedCents: remaining, status: memoStatus, voucherNo: voucher.voucher_no };
+    return { memoId, memoNo, returnId: Number(returnId), returnNo: salesReturn.return_no, amountCents, appliedCents: applied, unappliedCents: remaining, status: memoStatus, voucherNo: voucher.voucher_no, allocations };
   });
 }
 
@@ -266,9 +329,13 @@ export async function listSalesReturns() {
 }
 
 export async function listCreditMemos() {
-  return (await db.query(`SELECT m.*, c.code AS customer_code, c.name AS customer_name, r.return_no, o.order_no, v.voucher_no
+  const memos = (await db.query(`SELECT m.*, c.code AS customer_code, c.name AS customer_name, r.return_no, o.order_no, v.voucher_no
     FROM sales_credit_memos m JOIN customers c ON c.id=m.customer_id JOIN sales_returns r ON r.id=m.return_id
     JOIN sales_orders o ON o.id=m.sales_order_id JOIN vouchers v ON v.id=m.voucher_id ORDER BY m.id DESC LIMIT 200`)).rows;
+  const allocations = (await db.query(`SELECT a.*, si.invoice_no, s.document_id
+    FROM credit_memo_allocations a JOIN subledger_items s ON s.id=a.subledger_item_id
+    LEFT JOIN sales_invoices si ON si.id=a.sales_invoice_id ORDER BY a.id`)).rows;
+  return memos.map((memo) => ({ ...memo, allocations: allocations.filter((allocation) => Number(allocation.credit_memo_id) === Number(memo.id)) }));
 }
 
 export async function listSalesOrderLines(orderId) {
