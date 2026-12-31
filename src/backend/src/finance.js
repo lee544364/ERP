@@ -80,8 +80,11 @@ export async function createManualVoucher(input) {
       }
       journalLines.push({ line_no: index + 1, account_code: account[0].account_code, account_name: account[0].account_name, side: debit ? 'DEBIT' : 'CREDIT', amountCents: debit || credit, dimensions });
     }
-    const voucher = await postJournal(tx, { eventType: 'MANUAL_JOURNAL', sourceType: 'MANUAL', sourceId, amountCents: debitTotal, summary: input.summary, date: input.voucherDate, journalLines });
-    return { voucherNo: voucher.voucher_no, debitCents: debitTotal, creditCents: creditTotal };
+    const ledgerId = input.ledgerId ? Number(input.ledgerId) : 1;
+    const ledger = await rows(tx, 'SELECT id FROM ledgers WHERE id=? AND active_flag=1', [ledgerId]);
+    if (!ledger.length) fail(400, 'LEDGER_NOT_FOUND', '账簿不存在或已停用');
+    const voucher = await postJournal(tx, { eventType: 'MANUAL_JOURNAL', sourceType: 'MANUAL', sourceId, amountCents: debitTotal, summary: input.summary, date: input.voucherDate, journalLines, ledgerId });
+    return { voucherNo: voucher.voucher_no, debitCents: debitTotal, creditCents: creditTotal, ledgerId };
   });
 }
 
@@ -91,8 +94,16 @@ export async function createCashDocument(input) {
     const expectedParty = customerReceipt ? 'CUSTOMER' : 'SUPPLIER';
     if (input.partyType !== expectedParty) fail(400, 'PARTY_DIRECTION_MISMATCH', '收款必须选择客户，付款必须选择供应商');
     const partyTable = customerReceipt ? 'customers' : 'suppliers';
-    const party = await rows(tx, `SELECT id, code, name FROM ${partyTable} WHERE id=? AND active_flag=1`, [input.partyId]);
+    const party = await rows(tx, `SELECT id, code, name, discount_percent, discount_days, payment_days FROM ${partyTable} WHERE id=? AND active_flag=1`, [input.partyId]);
     if (!party.length) fail(400, 'PARTY_NOT_FOUND', '往来单位不存在或已停用');
+    const discountPercentFor = (dueDate, date) => {
+      const percent = Number(party[0].discount_percent ?? 0);
+      const discountDays = Number(party[0].discount_days ?? 0);
+      const paymentDays = Number(party[0].payment_days ?? 30);
+      if (!(percent > 0) || !(discountDays > 0) || !dueDate) return 0;
+      const deadline = datePlusDays(String(dueDate).slice(0, 10), -(paymentDays - discountDays));
+      return date <= deadline ? percent : 0;
+    };
     const cashDocNo = documentNo(customerReceipt ? 'RCPT' : 'PAY');
     const selected = [];
     let allocated = 0;
@@ -108,11 +119,23 @@ export async function createCashDocument(input) {
       // Lock the AR/AP item so concurrent cash documents cannot clear the same open balance twice.
       const open = await rows(tx, `SELECT * FROM subledger_items WHERE id=? AND party_type=? AND party_id=? AND status IN (?,?)${lockClause()}`, [item.subledgerItemId, expectedParty, input.partyId, 'OPEN', 'PARTIAL']);
       if (!open.length) fail(400, 'SUBLEDGER_ITEM_NOT_OPEN', `往来明细 ${item.subledgerItemId} 不存在、已清账或不属于该往来单位`);
-      const value = amountCents(item.amount);
-      const discount = amountCents(item.discount ?? 0);
+      const openCents = Number(open[0].open_amount_cents);
+      let value;
+      let discount;
+      if (input.autoDiscount) {
+        // Automatic early-payment cash discount: full open balance is cleared, cash received is net of discount.
+        const percent = discountPercentFor(open[0].due_date, transactionDate);
+        const autoDiscountCents = percent > 0 ? Math.min(Math.max(0, openCents - 1), Math.round(openCents * percent / 100)) : 0;
+        discount = item.discount === undefined ? autoDiscountCents : amountCents(item.discount);
+        value = item.amount === undefined ? openCents - discount : amountCents(item.amount);
+      } else {
+        if (item.amount === undefined) fail(400, 'CASH_AMOUNT_INVALID', '核销金额不能为空');
+        value = amountCents(item.amount);
+        discount = amountCents(item.discount ?? 0);
+      }
       if (value <= 0) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额必须大于零');
       if (discount < 0) fail(400, 'CLEARING_AMOUNT_INVALID', '回款折让金额不能为负数');
-      if (value + discount > Number(open[0].open_amount_cents)) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额与折让之和不能超过未清金额');
+      if (value + discount > openCents) fail(400, 'CLEARING_AMOUNT_INVALID', '核销金额与折让之和不能超过未清金额');
       selected.push({ entry: open[0], amount: value, discount });
       allocated += value;
       discountTotal += discount;

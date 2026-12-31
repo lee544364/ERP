@@ -27,7 +27,7 @@ async function updateLedgerBalance(tx, { accountCode, periodCode, debitCents, cr
   }
 }
 
-export async function postJournal(tx, { eventType, sourceType, sourceId, amountCents, summary, date = utcDate(), itemId = null, warehouseId = null, journalLines = null, dimensions = [] }) {
+export async function postJournal(tx, { eventType, sourceType, sourceId, amountCents, summary, date = utcDate(), itemId = null, warehouseId = null, journalLines = null, dimensions = [], ledgerId = 1, companyId = 1 }) {
   if (!Number.isSafeInteger(amountCents) || amountCents < 0) fail(400, 'INVALID_AMOUNT', '凭证金额无效');
   await ensureOpenPeriod(tx, date);
   const existing = await tx.query('SELECT v.id, v.voucher_no FROM accounting_events e JOIN vouchers v ON v.event_id = e.id WHERE e.event_type = ? AND e.source_type = ? AND e.source_id = ?', [eventType, sourceType, sourceId]);
@@ -39,7 +39,7 @@ export async function postJournal(tx, { eventType, sourceType, sourceId, amountC
   const mappingResult = journalLines ? { rows: journalLines } : await tx.query('SELECT line_no, account_code, account_name, side FROM account_mappings WHERE event_type = ? ORDER BY line_no', [eventType]);
   if (mappingResult.rows.length < 2) fail(409, 'ACCOUNT_MAPPING_MISSING', `事件 ${eventType} 缺少完整科目映射`);
   const voucherNo = documentNo('JV');
-  const voucherResult = await tx.query('INSERT INTO vouchers (voucher_no, event_id, voucher_date, summary, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [voucherNo, eventId, date, summary, 'POSTED', now, now]);
+  const voucherResult = await tx.query('INSERT INTO vouchers (voucher_no, event_id, voucher_date, summary, status, ledger_id, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [voucherNo, eventId, date, summary, 'POSTED', ledgerId, companyId, now, now]);
   let debitTotal = 0;
   let creditTotal = 0;
   const periodCode = date.slice(0, 7);

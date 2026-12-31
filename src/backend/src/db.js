@@ -114,7 +114,7 @@ async function applyPendingMigrations() {
     const version = fileName.match(/^V\d+/)[0];
     if (appliedVersions.has(version)) continue;
     await executeScript(join(migrationDirectory, fileName));
-    if (!['V001', 'V002', 'V003', 'V004', 'V005', 'V006'].includes(version)) {
+    if (!['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007'].includes(version)) {
       await db.query('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', [version, new Date().toISOString().slice(0, 19).replace('T', ' ')]);
     }
   }

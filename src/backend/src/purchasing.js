@@ -3,6 +3,7 @@ import { fail } from './errors.js';
 import { assertIsoDate, assertNumberInRange } from './bounds.js';
 import { documentNo, moneyCents, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
 import { createPurchaseOrderInTx } from './operations.js';
+import { applyInventory, getStockBalance } from './inventory.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 const roundQuantity = (value) => Math.round(Number(value) * 1000) / 1000;
@@ -376,4 +377,77 @@ export async function createPurchaseOrderFromContract(contractId, input) {
     const orderNo = (await rows(tx, 'SELECT order_no FROM purchase_orders WHERE id=?', [orderId]))[0]?.order_no ?? null;
     return { contractId: Number(contract.id), contractNo: contract.contract_no, orderId, orderNo, amountCents, contractStatus: exhausted ? 'EXHAUSTED' : 'ACTIVE' };
   });
+}
+
+// ---- Supplier returns (quality rejection disposition) ---------------------------------------------------
+
+export async function createSupplierReturn(input) {
+  return db.transaction(async (tx) => {
+    const supplier = await rows(tx, 'SELECT id FROM suppliers WHERE id=? AND active_flag=1', [input.supplierId]);
+    if (!supplier.length) fail(400, 'SUPPLIER_NOT_FOUND', '供应商不存在或已停用');
+    const warehouse = await rows(tx, 'SELECT id FROM warehouses WHERE id=? AND active_flag=1', [input.warehouseId]);
+    if (!warehouse.length) fail(400, 'WAREHOUSE_NOT_FOUND', '仓库不存在或已停用');
+    if (!input.lines?.length) fail(400, 'INVALID_RETURN_LINES', '退供应商明细不能为空');
+    const returnDate = input.returnDate ?? utcDate();
+    assertIsoDate(returnDate, 'INVALID_RETURN_DATE', '退货日期');
+    const keys = input.lines.map((line) => `${line.itemId}:${line.batchNo ?? ''}`);
+    if (new Set(keys).size !== keys.length) fail(400, 'DUPLICATE_RETURN_LINE', '同一物料与批次不能在一次退供应商中重复填写');
+    let lot = null;
+    if (input.inspectionLotId) {
+      const lots = await rows(tx, `SELECT * FROM inspection_lots WHERE id=?${lockClause()}`, [input.inspectionLotId]);
+      if (!lots.length) fail(404, 'INSPECTION_LOT_NOT_FOUND', '检验批不存在');
+      lot = lots[0];
+      if (Number(lot.warehouse_id) !== Number(input.warehouseId)) fail(400, 'INSPECTION_LOT_WAREHOUSE_MISMATCH', '检验批所属仓库与退货仓库不一致');
+      if (lot.status !== 'REJECTED') fail(409, 'LOT_NOT_REJECTED', '只有检验判定为拒收的批次可以创建退供应商处置单');
+      const prior = await rows(tx, `SELECT COALESCE(SUM(l.quantity), 0) AS quantity FROM supplier_return_lines l JOIN supplier_returns r ON r.id=l.return_id WHERE r.inspection_lot_id=?`, [lot.id]);
+      const requested = input.lines.reduce((sum, line) => sum + Number(line.quantity || 0), 0);
+      if (Number(prior[0].quantity) + requested > Number(lot.quantity) + EPSILON) {
+        fail(409, 'SUPPLIER_RETURN_OVER_LOT', `退供应商数量超过拒收批次数量（可退 ${roundQuantity(Number(lot.quantity) - Number(prior[0].quantity))}）`);
+      }
+    }
+    const stockStatus = input.stockStatus ?? 'BLOCKED';
+    if (!['BLOCKED', 'QUALITY', 'UNRESTRICTED'].includes(stockStatus)) fail(400, 'INVALID_STOCK_STATUS', '退供应商库存状态无效');
+    const now = utcNow();
+    const returnNo = documentNo('SR');
+    const header = await tx.query(
+      `INSERT INTO supplier_returns (return_no, supplier_id, warehouse_id, inspection_lot_id, reason, return_date, status, total_cost_cents, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'POSTED', 0, ?, ?)`,
+      [returnNo, input.supplierId, input.warehouseId, input.inspectionLotId ?? null, input.reason, returnDate, now, now],
+    );
+    let totalCostCents = 0;
+    let voucherId = null;
+    const lines = [];
+    for (const requested of input.lines) {
+      const quantity = roundQuantity(requested.quantity);
+      if (!(quantity > 0)) fail(400, 'INVALID_QUANTITY', '退供应商数量必须大于零');
+      if (lot && Number(requested.itemId) !== Number(lot.item_id)) fail(400, 'ITEM_NOT_IN_LOT', '退供应商物料与检验批物料不一致');
+      const balance = await getStockBalance(tx, requested.itemId, input.warehouseId);
+      const available = stockStatus === 'BLOCKED' ? balance.blockedQuantity : stockStatus === 'QUALITY' ? balance.qualityQuantity : balance.quantity;
+      if (available + EPSILON < quantity) fail(409, 'INSUFFICIENT_STOCK', `物料 ${requested.itemId} 对应状态库存不足（可用 ${available}）`);
+      const unitCostCents = balance.averageCostCents;
+      const line = await tx.query(
+        `INSERT INTO supplier_return_lines (return_id, item_id, quantity, unit_cost_cents, batch_no, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        [header.insertId, requested.itemId, quantity, unitCostCents, requested.batchNo ?? null, now],
+      );
+      const result = await applyInventory(tx, {
+        eventType: 'PURCHASE_RETURN', itemId: requested.itemId, warehouseId: input.warehouseId, quantityDelta: -quantity,
+        unitCostCents, stockStatus, sourceType: 'SUPPLIER_RETURN_LINE', sourceId: line.insertId,
+        journalEventType: 'PURCHASE_RETURN', summary: `退供应商 ${returnNo}`,
+      });
+      if (!voucherId && result.journal?.id) voucherId = result.journal.id;
+      const cost = Math.round(quantity * unitCostCents);
+      totalCostCents += cost;
+      lines.push({ lineId: Number(line.insertId), itemId: Number(requested.itemId), quantity, unitCostCents, costCents: cost, batchNo: requested.batchNo ?? null });
+    }
+    await tx.query('UPDATE supplier_returns SET total_cost_cents=?, voucher_id=?, updated_at=? WHERE id=?', [totalCostCents, voucherId, now, header.insertId]);
+    return { id: Number(header.insertId), returnNo, supplierId: Number(input.supplierId), warehouseId: Number(input.warehouseId), inspectionLotId: input.inspectionLotId ?? null, returnDate, status: 'POSTED', totalCostCents, voucherId, lines };
+  });
+}
+
+export async function listSupplierReturns() {
+  const returns = (await db.query(`SELECT r.*, s.code AS supplier_code, s.name AS supplier_name, w.code AS warehouse_code, l.lot_no
+    FROM supplier_returns r JOIN suppliers s ON s.id=r.supplier_id JOIN warehouses w ON w.id=r.warehouse_id
+    LEFT JOIN inspection_lots l ON l.id=r.inspection_lot_id ORDER BY r.id DESC LIMIT 200`)).rows;
+  const lines = (await db.query(`SELECT sl.*, i.code AS item_code, i.name AS item_name FROM supplier_return_lines sl JOIN items i ON i.id=sl.item_id ORDER BY sl.id`)).rows;
+  return returns.map((item) => ({ ...item, lines: lines.filter((line) => Number(line.return_id) === Number(item.id)) }));
 }

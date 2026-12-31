@@ -10,16 +10,112 @@ import { adjustInventory, completeProductionOrder, confirmProductionActivity, cr
 import { applyUnappliedCash, closeAccountingPeriod, createManualVoucher, createCashDocument, createCostCenter, createInternalOrder, createWorkCenter, getAccountLedger, getCostAnalysis, getPeriodCloseRuns, getTrialBalance, listAccounts, listCostCenters, listSubledgerItems, listUnappliedCash, listWorkCenters, openNextPeriod, refundUnappliedCash, runPeriodClose } from './finance.js';
 import { masterSchemas, orderSchemas, parse } from './validation.js';
 import { createInspectionPlan, decideInspectionLot, getInspectionLot, listInspectionLots, listInspectionPlans, listNonconformances, recordInspectionResult, reviewInspectionResults, updateNonconformance, verifyNonconformance, closeNonconformance, createCapa, listCapas, addCapaAction, completeCapaAction, verifyCapa, closeCapa } from './quality.js';
-import { cancelPlannedIndependentRequirement, convertProposal, createPlannedIndependentRequirement, firmProposal, getMrpRun, listMrpProposals, listMrpRuns, listPlannedIndependentRequirements, runMrp, unfirmProposal } from './mrp.js';
+import { cancelDemandForecast, cancelPlannedIndependentRequirement, compareMrpRuns, convertProposal, createDemandForecast, createPlannedIndependentRequirement, firmProposal, getMrpRun, listDemandForecasts, listMrpProposals, listMrpRuns, listPlannedIndependentRequirements, listWorkCalendar, runMrp, setWorkCalendarDay, unfirmProposal } from './mrp.js';
 import { approveRequisition, convertRequisitionToPurchaseOrder, createPurchaseRequisition, listRequisitions, rejectRequisition } from './procurement.js';
-import { addQuote, approvePurchaseInvoiceHold, awardQuote, createContract, createPurchaseInvoice, createPurchaseOrderFromContract, createRfq, invoicePurchaseOrder, listContracts, listPurchaseInvoiceHolds, listPurchaseInvoices, listPurchaseOrderLines, listRfqs, rejectPurchaseInvoiceHold } from './purchasing.js';
-import { createSalesCreditMemo, createSalesPriceCondition, createSalesReturn, getAtp, getCreditOverview, listCreditMemos, listSalesOrderLines, listSalesPriceConditions, listSalesReturns, releaseCreditHold } from './sales.js';
+import { addQuote, approvePurchaseInvoiceHold, awardQuote, createContract, createPurchaseInvoice, createPurchaseOrderFromContract, createRfq, createSupplierReturn, invoicePurchaseOrder, listContracts, listPurchaseInvoiceHolds, listPurchaseInvoices, listPurchaseOrderLines, listRfqs, listSupplierReturns, rejectPurchaseInvoiceHold } from './purchasing.js';
+import { createSalesCreditMemo, createSalesPriceCondition, createSalesReturn, getAtp, getCreditOverview, listAtpReservations, listCreditMemos, listSalesOrderLines, listSalesPriceConditions, listSalesReturns, releaseCreditHold } from './sales.js';
+import {
+  completeWarehouseTask, createCycleCount, createInternalTransferTask, createLocation, createPickTask, createPutawayTask, createStockTransfer, createWave, getWarehouseTask,
+  listCycleCounts, listInventoryBatches, listLocations, listSerials, listStockTransfers, listWarehouseTasks, listWaves, postCycleCount, receiveStockTransfer, recordCycleCount,
+  registerSerial, releaseWave, shipStockTransfer, updateSerialStatus,
+} from './warehouse.js';
+import { backflushProductionOrder, confirmOperation, getCapacityLoad, issueProductionMaterials, listProductionOperations, listProductionScraps, reportProductionScrap, returnProductionMaterials } from './production.js';
+import {
+  autoApplyUnappliedCash, autoMatchBankStatement, autoSettleParty, calculateTax, cancelPaymentProposal, convertCurrency, createCurrency, createFixedAsset,
+  createPaymentProposal, createPeriodAdjustment, createTaxCode, disposeFixedAsset, executePaymentProposal, exportPaymentFile, getBalanceSheet,
+  getBankStatement, getCurrencyExposure, getExchangeRate, getIncomeStatement, getLedgerTrialBalance, getPaymentProposal, getStatutoryReports, getTaxSummary, importBankStatement,
+  listBankStatements, listCurrencies, listExchangeRates, listFixedAssets, listPaymentProposals, listTaxCodes, matchBankStatementLine, runDepreciation,
+  setExchangeRate, submitPaymentProposal,
+} from './finance-deep.js';
+import {
+  authenticateToken, createCompany, createLedger, createOrgUnit, createRole, createUser, decideApprovalRequest, deactivateUser, getApprovalRequest,
+  hasPermission, listApprovalRequests, listAuditLogs, listCompanies, listLedgers, listMasterVersions, listOrgUnits, listRoles, listUsers, recordMasterVersion,
+  resolveMasterVersion, submitApprovalRequest, SYSTEM_USER,
+} from './platform.js';
 
 await initializeDatabase();
 
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
+
+// ---- Authentication (API token) with default system user for local/backward-compatible usage ----
+app.use((request, response, next) => {
+  Promise.resolve().then(async () => {
+    if (request.path === '/api/health') { request.user = SYSTEM_USER; return; }
+    const authorization = request.get('authorization') ?? '';
+    const bearer = authorization.toLowerCase().startsWith('bearer ') ? authorization.slice(7).trim() : null;
+    const token = request.get('x-api-key') || bearer;
+    request.user = token ? await authenticateToken(token) : SYSTEM_USER;
+  }).then(() => next()).catch(next);
+});
+
+// ---- Audit trail for write operations (persisted before the response is sent) ----
+function sanitizeForAudit(value, depth = 0) {
+  if (depth > 4 || value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.slice(0, 20).map((entry) => sanitizeForAudit(entry, depth + 1));
+  if (typeof value === 'object') {
+    const result = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (/token|password|secret/i.test(key)) result[key] = '***';
+      else if (key === 'lines' && Array.isArray(entry)) result[key] = `[${entry.length} lines]`;
+      else result[key] = sanitizeForAudit(entry, depth + 1);
+    }
+    return result;
+  }
+  return value;
+}
+
+app.use((request, response, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) || !request.path.startsWith('/api/')) return next();
+  const originalJson = response.json.bind(response);
+  let audited = false;
+  response.json = (body) => {
+    if (audited) return originalJson(body);
+    audited = true;
+    const requestId = request.get('x-request-id') || null;
+    const path = request.originalUrl.split('?')[0];
+    const record = () => db.query(
+      `INSERT INTO audit_logs (request_id, actor, actor_role, method, path, action, entity_type, entity_id, status_code, detail_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [requestId, request.user?.username ?? 'anonymous', request.user?.roleCode ?? null, request.method, path, `${request.method} ${path}`,
+        null, null, response.statusCode, body && typeof body === 'object' ? JSON.stringify(sanitizeForAudit(body)).slice(0, 4000) : null, new Date().toISOString().replace('T', ' ').slice(0, 19)],
+    ).catch(() => {});
+    record().finally(() => originalJson(body));
+    return response;
+  };
+  next();
+});
+
+function requiredPermissionFor(method, path) {
+  const read = method === 'GET';
+  if (path.startsWith('/api/warehouse')) return read ? 'warehouse:read' : 'warehouse:write';
+  if (path.startsWith('/api/production')) return read ? 'production:read' : 'production:write';
+  if (path.startsWith('/api/quality')) return read ? 'quality:read' : 'quality:write';
+  if (path.startsWith('/api/mrp')) return read ? 'mrp:read' : 'mrp:write';
+  if (path.startsWith('/api/procurement') || path.startsWith('/api/purchasing')) return read ? 'purchasing:read' : 'purchasing:write';
+  if (path.startsWith('/api/sales') || path.startsWith('/api/orders/sales')) return read ? 'sales:read' : 'sales:write';
+  if (path.startsWith('/api/orders/purchase')) return read ? 'purchasing:read' : 'purchasing:write';
+  if (path.startsWith('/api/orders/production')) return read ? 'production:read' : 'production:write';
+  if (path.startsWith('/api/inventory')) return read ? 'inventory:read' : 'inventory:write';
+  if (path.startsWith('/api/finance') || path.startsWith('/api/vouchers')) return read ? 'finance:read' : 'finance:write';
+  if (path.startsWith('/api/platform/approvals')) return read ? 'platform:read' : 'finance:approve';
+  if (path.startsWith('/api/platform') || path.startsWith('/api/masters/versions')) return read ? 'platform:read' : 'platform:write';
+  if (path.startsWith('/api/audit')) return 'audit:read';
+  if (path.startsWith('/api/approvals')) return read ? 'platform:read' : 'finance:approve';
+  if (path.startsWith('/api/dashboard')) return 'report:read';
+  if (path.startsWith('/api/masters') && !read) return 'master:write';
+  return null;
+}
+
+app.use((request, response, next) => {
+  if (request.user?.system) return next();
+  const required = requiredPermissionFor(request.method, request.path);
+  if (required && !hasPermission(request.user?.permissions, required)) {
+    return next(new AppError(403, 'PERMISSION_DENIED', `当前角色 ${request.user?.roleCode ?? ''} 缺少权限：${required}`, { requiredPermission: required }));
+  }
+  return next();
+});
 
 function idParam(value) {
   const id = Number(value);
@@ -189,8 +285,14 @@ app.get('/api/mrp/runs', asyncRoute(async (_request, response) => response.json(
 app.post('/api/mrp/runs', asyncRoute(async (request, response) => {
   const input = parse(orderSchemas.mrpRun, request.body ?? {});
   const horizonDays = input.horizonDays ?? 30;
-  const data = await runMrp({ horizonDays, warehouseId: input.warehouseId ?? null, startDate: input.startDate ?? null });
+  const data = await runMrp({
+    horizonDays, warehouseId: input.warehouseId ?? null, startDate: input.startDate ?? null,
+    timeFenceDays: input.timeFenceDays ?? 0, forecastConsumptionDays: input.forecastConsumptionDays ?? 7, simulate: input.simulate ?? false,
+  });
   response.status(201).json({ code: 'CREATED', data });
+}));
+app.get('/api/mrp/runs/compare', asyncRoute(async (request, response) => {
+  response.json({ code: 'OK', data: await compareMrpRuns(idParam(request.query.baseRunId), idParam(request.query.compareRunId)) });
 }));
 app.get('/api/mrp/runs/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getMrpRun(idParam(request.params.id)) })));
 app.get('/api/mrp/proposals', asyncRoute(async (request, response) => {
@@ -245,6 +347,161 @@ app.get('/api/sales/returns', asyncRoute(async (_request, response) => response.
 app.post('/api/sales/returns', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createSalesReturn(parse(orderSchemas.salesReturn, request.body)) })));
 app.post('/api/sales/returns/:id/credit-memo', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createSalesCreditMemo(idParam(request.params.id), parse(orderSchemas.creditMemo, request.body ?? {}) ?? {}) })));
 app.get('/api/sales/credit-memos', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listCreditMemos() })));
+
+// ---- Warehouse execution (WM) ----
+app.get('/api/warehouse/locations', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listLocations({ warehouseId: request.query.warehouseId ? idParam(request.query.warehouseId) : undefined }) })));
+app.post('/api/warehouse/locations', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createLocation(parse(orderSchemas.location, request.body)) })));
+app.post('/api/warehouse/tasks/putaway', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createPutawayTask(parse(orderSchemas.putawayTask, request.body)) })));
+app.post('/api/warehouse/tasks/pick', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createPickTask(parse(orderSchemas.pickTask, request.body)) })));
+app.post('/api/warehouse/tasks/transfer-internal', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createInternalTransferTask(parse(orderSchemas.internalTransfer, request.body)) })));
+app.get('/api/warehouse/tasks', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listWarehouseTasks({
+  warehouseId: request.query.warehouseId ? idParam(request.query.warehouseId) : undefined,
+  status: request.query.status ? String(request.query.status) : undefined,
+  taskType: request.query.taskType ? String(request.query.taskType) : undefined,
+}) })));
+app.get('/api/warehouse/tasks/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getWarehouseTask(idParam(request.params.id)) })));
+app.post('/api/warehouse/tasks/:id/complete', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await completeWarehouseTask(idParam(request.params.id), parse(orderSchemas.taskComplete, request.body ?? {}) ?? {}) })));
+app.get('/api/warehouse/waves', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listWaves() })));
+app.post('/api/warehouse/waves', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createWave(parse(orderSchemas.waveCreate, request.body)) })));
+app.post('/api/warehouse/waves/:id/release', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await releaseWave(idParam(request.params.id)) })));
+app.get('/api/warehouse/transfers', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listStockTransfers({ status: request.query.status ? String(request.query.status) : undefined }) })));
+app.post('/api/warehouse/transfers', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createStockTransfer(parse(orderSchemas.stockTransfer, request.body)) })));
+app.post('/api/warehouse/transfers/:id/ship', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await shipStockTransfer(idParam(request.params.id)) })));
+app.post('/api/warehouse/transfers/:id/receive', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await receiveStockTransfer(idParam(request.params.id)) })));
+app.get('/api/warehouse/cycle-counts', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listCycleCounts({ status: request.query.status ? String(request.query.status) : undefined }) })));
+app.post('/api/warehouse/cycle-counts', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createCycleCount(parse(orderSchemas.cycleCount, request.body)) })));
+app.post('/api/warehouse/cycle-counts/:id/record', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await recordCycleCount(idParam(request.params.id), parse(orderSchemas.cycleCountRecord, request.body)) })));
+app.post('/api/warehouse/cycle-counts/:id/post', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await postCycleCount(idParam(request.params.id)) })));
+app.get('/api/warehouse/serials', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listSerials({
+  itemId: request.query.itemId ? idParam(request.query.itemId) : undefined,
+  warehouseId: request.query.warehouseId ? idParam(request.query.warehouseId) : undefined,
+  status: request.query.status ? String(request.query.status) : undefined,
+}) })));
+app.post('/api/warehouse/serials', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await registerSerial(parse(orderSchemas.serial, request.body)) })));
+app.post('/api/warehouse/serials/:id/status', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await updateSerialStatus(idParam(request.params.id), parse(orderSchemas.serialStatus, request.body).status) })));
+app.get('/api/warehouse/batches', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listInventoryBatches({
+  itemId: request.query.itemId ? idParam(request.query.itemId) : undefined,
+  warehouseId: request.query.warehouseId ? idParam(request.query.warehouseId) : undefined,
+}) })));
+
+// ---- Production shop floor control (PP) ----
+app.get('/api/production/orders/:id/operations', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listProductionOperations(idParam(request.params.id)) })));
+app.post('/api/production/operations/:id/confirm', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await confirmOperation(idParam(request.params.id), parse(orderSchemas.operationConfirm, request.body)) })));
+app.post('/api/production/orders/:id/material-issue', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await issueProductionMaterials(idParam(request.params.id), parse(orderSchemas.materialIssue, request.body)) })));
+app.post('/api/production/orders/:id/material-return', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await returnProductionMaterials(idParam(request.params.id), parse(orderSchemas.materialReturn, request.body)) })));
+app.post('/api/production/orders/:id/backflush', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await backflushProductionOrder(idParam(request.params.id), parse(orderSchemas.backflush, request.body)) })));
+app.post('/api/production/orders/:id/scrap', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await reportProductionScrap(idParam(request.params.id), parse(orderSchemas.productionScrap, request.body)) })));
+app.get('/api/production/orders/:id/scraps', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listProductionScraps(idParam(request.params.id)) })));
+app.get('/api/production/capacity', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getCapacityLoad({
+  startDate: request.query.startDate ? String(request.query.startDate) : undefined,
+  days: request.query.days ? Math.min(90, Math.max(1, idParam(request.query.days))) : 14,
+  warehouseId: request.query.warehouseId ? idParam(request.query.warehouseId) : null,
+  runId: request.query.runId ? idParam(request.query.runId) : null,
+}) })));
+
+// ---- Supplier returns from rejected inspection lots ----
+app.get('/api/quality/supplier-returns', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listSupplierReturns() })));
+app.post('/api/quality/supplier-returns', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createSupplierReturn(parse(orderSchemas.supplierReturn, request.body)) })));
+
+// ---- MRP deepening: factory calendar, forecasts, capacity load ----
+app.get('/api/mrp/calendar', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listWorkCalendar({ from: request.query.from ? String(request.query.from) : undefined, to: request.query.to ? String(request.query.to) : undefined }) })));
+app.post('/api/mrp/calendar', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await setWorkCalendarDay(parse(orderSchemas.workCalendar, request.body)) })));
+app.get('/api/mrp/forecasts', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listDemandForecasts({ status: request.query.status ? String(request.query.status) : undefined }) })));
+app.post('/api/mrp/forecasts', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createDemandForecast(parse(orderSchemas.demandForecast, request.body)) })));
+app.post('/api/mrp/forecasts/:id/cancel', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await cancelDemandForecast(idParam(request.params.id)) })));
+
+// ---- ATP per-order reservations ----
+app.get('/api/sales/atp-reservations', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listAtpReservations({
+  salesOrderId: request.query.salesOrderId ? idParam(request.query.salesOrderId) : undefined,
+  itemId: request.query.itemId ? idParam(request.query.itemId) : undefined,
+  warehouseId: request.query.warehouseId ? idParam(request.query.warehouseId) : undefined,
+  status: request.query.status ? String(request.query.status) : undefined,
+}) })));
+
+// ---- Finance deepening: multi-currency, tax, payment proposals, bank statements, fixed assets, reports ----
+app.get('/api/finance/currencies', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listCurrencies() })));
+app.post('/api/finance/currencies', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createCurrency(parse(orderSchemas.currency, request.body), request.user) })));
+app.get('/api/finance/exchange-rates', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listExchangeRates({ fromCurrency: request.query.from, toCurrency: request.query.to }) })));
+app.post('/api/finance/exchange-rates', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await setExchangeRate(parse(orderSchemas.exchangeRate, request.body), request.user) })));
+app.get('/api/finance/exchange-rate', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getExchangeRate({
+  fromCurrency: String(request.query.from ?? ''), toCurrency: String(request.query.to ?? ''), date: request.query.date ? String(request.query.date) : undefined,
+}) })));
+app.get('/api/finance/currency/convert', asyncRoute(async (request, response) => {
+  const amount = Number(request.query.amount);
+  if (!Number.isFinite(amount)) fail(400, 'INVALID_AMOUNT', '折算金额无效');
+  response.json({ code: 'OK', data: await convertCurrency({ amount, fromCurrency: String(request.query.from ?? ''), toCurrency: String(request.query.to ?? ''), date: request.query.date ? String(request.query.date) : undefined }) });
+}));
+app.get('/api/finance/currency-exposure', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getCurrencyExposure({
+  currencyCode: request.query.currencyCode ? String(request.query.currencyCode) : null, date: request.query.date ? String(request.query.date) : undefined,
+}) })));
+app.get('/api/finance/tax-codes', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listTaxCodes() })));
+app.post('/api/finance/tax-codes', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createTaxCode(parse(orderSchemas.taxCode, request.body)) })));
+app.post('/api/finance/tax/calculate', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await calculateTax(parse(orderSchemas.taxCalculation, request.body)) })));
+app.get('/api/finance/tax-summary', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getTaxSummary({
+  periodCode: request.query.period ? String(request.query.period) : null, from: request.query.from ? String(request.query.from) : null, to: request.query.to ? String(request.query.to) : null,
+}) })));
+app.get('/api/finance/payment-proposals', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listPaymentProposals({
+  status: request.query.status ? String(request.query.status) : undefined, supplierId: request.query.supplierId ? idParam(request.query.supplierId) : undefined,
+}) })));
+app.post('/api/finance/payment-proposals', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createPaymentProposal(parse(orderSchemas.paymentProposal, request.body), request.user) })));
+app.get('/api/finance/payment-proposals/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getPaymentProposal(idParam(request.params.id)) })));
+app.post('/api/finance/payment-proposals/:id/submit', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await submitPaymentProposal(idParam(request.params.id), request.user) })));
+app.post('/api/finance/payment-proposals/:id/cancel', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await cancelPaymentProposal(idParam(request.params.id)) })));
+app.post('/api/finance/payment-proposals/:id/export', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await exportPaymentFile(idParam(request.params.id)) })));
+app.post('/api/finance/payment-proposals/:id/execute', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await executePaymentProposal(idParam(request.params.id), parse(orderSchemas.paymentProposalExecute, request.body ?? {}) ?? {}, request.user) })));
+app.get('/api/finance/bank-statements', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listBankStatements() })));
+app.post('/api/finance/bank-statements', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await importBankStatement(parse(orderSchemas.bankStatement, request.body)) })));
+app.get('/api/finance/bank-statements/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getBankStatement(idParam(request.params.id)) })));
+app.post('/api/finance/bank-statements/:id/auto-match', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await autoMatchBankStatement(idParam(request.params.id)) })));
+app.post('/api/finance/bank-statements/lines/:lineId/match', asyncRoute(async (request, response) => {
+  const cashDocumentId = Number(request.body?.cashDocumentId);
+  if (!Number.isSafeInteger(cashDocumentId) || cashDocumentId <= 0) fail(400, 'VALIDATION_ERROR', 'cashDocumentId 无效');
+  response.json({ code: 'OK', data: await matchBankStatementLine(idParam(request.params.lineId), cashDocumentId) });
+}));
+app.get('/api/finance/fixed-assets', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listFixedAssets() })));
+app.post('/api/finance/fixed-assets', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createFixedAsset(parse(orderSchemas.fixedAsset, request.body)) })));
+app.post('/api/finance/fixed-assets/:id/dispose', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await disposeFixedAsset(idParam(request.params.id), { disposalDate: request.body?.disposalDate }) })));
+app.post('/api/finance/depreciation/run', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await runDepreciation({ periodCode: request.body?.periodCode }) })));
+app.get('/api/finance/reports/balance-sheet', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getBalanceSheet(String(request.query.period ?? utcDate().slice(0, 7)), { ledgerId: request.query.ledgerId ? idParam(request.query.ledgerId) : null }) })));
+app.get('/api/finance/reports/income-statement', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getIncomeStatement({ periodCode: String(request.query.period ?? utcDate().slice(0, 7)), ledgerId: request.query.ledgerId ? idParam(request.query.ledgerId) : null }) })));
+app.get('/api/finance/reports/trial-balance', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getLedgerTrialBalance({ periodCode: String(request.query.period ?? utcDate().slice(0, 7)), ledgerId: request.query.ledgerId ? idParam(request.query.ledgerId) : 1 }) })));
+app.get('/api/finance/reports/statutory', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getStatutoryReports({ periodCode: String(request.query.period ?? utcDate().slice(0, 7)), ledgerId: request.query.ledgerId ? idParam(request.query.ledgerId) : 1 }) })));
+app.post('/api/finance/period-adjustments', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createPeriodAdjustment(parse(orderSchemas.periodAdjustment, request.body), request.user) })));
+app.post('/api/finance/cash-documents/:id/auto-apply', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await autoApplyUnappliedCash(idParam(request.params.id)) })));
+app.post('/api/finance/auto-settle', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await autoSettleParty(parse(orderSchemas.autoSettle, request.body)) })));
+
+// ---- Platform governance: RBAC, approvals, audit, company/org/ledger, master data versions ----
+app.get('/api/platform/roles', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listRoles() })));
+app.post('/api/platform/roles', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createRole(parse(orderSchemas.role, request.body)) })));
+app.get('/api/platform/users', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listUsers() })));
+app.post('/api/platform/users', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createUser(parse(orderSchemas.user, request.body)) })));
+app.post('/api/platform/users/:id/deactivate', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await deactivateUser(idParam(request.params.id)) })));
+app.get('/api/audit/logs', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listAuditLogs({
+  actor: request.query.actor ? String(request.query.actor) : undefined, method: request.query.method ? String(request.query.method) : undefined,
+  pathPrefix: request.query.pathPrefix ? String(request.query.pathPrefix) : undefined, entityType: request.query.entityType ? String(request.query.entityType) : undefined,
+  limit: request.query.limit ? idParam(request.query.limit) : 100,
+}) })));
+app.get('/api/platform/approvals', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listApprovalRequests({
+  status: request.query.status ? String(request.query.status) : undefined,
+  referenceType: request.query.referenceType ? String(request.query.referenceType) : undefined,
+  referenceId: request.query.referenceId ? idParam(request.query.referenceId) : undefined,
+}) })));
+app.post('/api/platform/approvals', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await submitApprovalRequest(parse(orderSchemas.approvalSubmit, request.body), request.user) })));
+app.get('/api/platform/approvals/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getApprovalRequest(idParam(request.params.id)) })));
+app.post('/api/platform/approvals/:id/decision', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await decideApprovalRequest(idParam(request.params.id), parse(orderSchemas.approvalDecision, request.body), request.user) })));
+app.get('/api/platform/companies', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listCompanies() })));
+app.post('/api/platform/companies', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createCompany(parse(orderSchemas.company, request.body)) })));
+app.get('/api/platform/org-units', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listOrgUnits({ companyId: request.query.companyId ? idParam(request.query.companyId) : undefined }) })));
+app.post('/api/platform/org-units', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createOrgUnit(parse(orderSchemas.orgUnit, request.body)) })));
+app.get('/api/platform/ledgers', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listLedgers() })));
+app.post('/api/platform/ledgers', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createLedger(parse(orderSchemas.ledger, request.body)) })));
+app.get('/api/platform/master-versions', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listMasterVersions({
+  entityType: request.query.entityType ? String(request.query.entityType) : undefined, entityId: request.query.entityId ? idParam(request.query.entityId) : undefined,
+}) })));
+app.post('/api/platform/master-versions', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await recordMasterVersion(parse(orderSchemas.masterVersion, request.body), request.user) })));
+app.get('/api/platform/master-versions/resolve', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await resolveMasterVersion({
+  entityType: String(request.query.entityType ?? ''), entityId: idParam(request.query.entityId), date: String(request.query.date ?? utcDate()),
+}) })));
 
 const frontendDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../frontend/dist');
 if (existsSync(join(frontendDist, 'index.html'))) {

@@ -392,3 +392,11 @@ runMRP(scope, horizon, mode):
 - 当前工作流代码集中在 `src/backend/src/operations.js`, `finance.js`, `accounting.js`, `inventory.js`；新增模块应逐步拆分，保持既有 `/api` 兼容或给出明确版本迁移。
 - SAP 名词用于概念参照，不要求复刻 SAP 物理表、事务代码或特定 S/4HANA 版本行为；实际功能受版本、部署模式、激活内容和配置影响。
 - 高风险/当地政策：会计期间、收入确认、税、资产、实际成本、批次追踪与银行支付，需要实施组织正式决策和测试。
+
+## 附录 B · v0.6.0 模块与数据扩展（2026-12-31）
+
+- **模块拆分**：新增 `src/backend/src/warehouse.js`（仓储执行）、`production.js`（现场控制/能力负荷）、`finance-deep.js`（币种汇率、税务、付款建议、银行对账、固定资产、法定报表、期间调整、自动核销）、`platform.js`（RBAC、审批、审计、公司/组织/账簿、主数据版本）；`mrp.js` 扩展工厂日历、需求预测、时界、模拟、方案对比；`sales.js`/`operations.js`/`quality.js`/`purchasing.js`/`finance.js`/`accounting.js`/`validation.js`/`server.js` 增量扩展，保持既有 `/api` 路径兼容。
+- **认证与审计中间件**：`server.js` 统一鉴权（`X-API-Key` 或 `Authorization: Bearer`，无 Token 为系统管理员）、权限校验（403 `PERMISSION_DENIED`）与写操作审计（Token 脱敏）。角色权限点按 API 路由前缀映射（`warehouse:*`、`production:*`、`quality:*`、`mrp:*`、`purchasing:*`、`sales:*`、`inventory:*`、`finance:*`、`audit:read`、`report:read`、`platform:read`、`master:write`）。
+- **V007 迁移**：31 张新表 + 21 个既有表新增列 + 索引 + 科目/凭证类型/种子；双数据库方言（SQLite/MySQL）同步；`db.js` 迁移白名单加入 `V007`。`accounting.js` `postJournal` 写入 `ledger_id/company_id`（默认 1），`ensureOpenPeriod` 在非开放期间返回 409 `PERIOD_CLOSED`。
+- **前端**：`main.jsx` 新增 5 个工作台页面（仓储执行、生产现场、MRP 深化、财务深化、平台治理）与顶部 API Token 输入；`api()` 自动附加 `Authorization: Bearer`。
+- **未实现边界**：与 `doc/prd/v0.6.0/prd.md` 第 6 节一致（自动排程求解/外协、外币业务单据与账簿折算、平行账簿自动规则、完整税务引擎与申报、业务单据公司级数据域隔离、有限产能排程、多来源调拨、退供应商发票红冲/换货闭环等）。

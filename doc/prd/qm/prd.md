@@ -44,3 +44,9 @@
 - **退货检验**：启用检验的物料发生销售退货时，退货数量进入质检库存并生成来源 `SALES_RETURN_LINE` 的检验批；无有效检验计划则整笔退货回滚（`INSPECTION_PLAN_MISSING`）。
 - **检验批业务日期（v0.5.1）**：`createInspectionLot(tx, {..., date})` 必须接收实际业务日期并写入 `inspection_lots.business_date`，按该日期调用 `findEffectivePlan` 选择有效计划；采购收货（`receivePurchaseOrder(orderId, lines, {date})`，非法日期 400 `INVALID_RECEIPT_DATE`）、生产完工（`completeProductionOrder(orderId, {date})`，非法日期 400 `INVALID_COMPLETION_DATE`）、销售退货（`createSalesReturn({returnDate})`，非法日期 400 `INVALID_RETURN_DATE`）均传入各自业务日期，而非记录录入当日；计划版本切换日前后按业务日期落到对应版本，业务日期早于所有版本时 409 `INSPECTION_PLAN_MISSING` 并整笔回滚（消息包含业务日期）。
 - **质检/冻结库存不参与 ATP（v0.5.1）**：ATP 仅统计可用库存 `quantity`，`quality_quantity`（待检）与 `blocked_quantity`（冻结）不计入可承诺量。
+
+## v0.6.0 扩展（2026-12-31）
+
+- **工序检验**：工艺路线 `inspection_required=1` 的工序报工生成 `PRODUCTION_OPERATION` 检验批并挂起（`INSPECTION_PENDING`）；接受后按累计确认量/计划量更新工序完成状态，拒收/报废回退确认量、置 `REWORK` 并生成 NCR（详见 `doc/prd/v0.6.0/prd.md` §1.2）。
+- **退供应商处置单**：拒收检验批可创建供应商退货单（`supplier_returns/supplier_return_lines`），校验拒收状态、仓库一致、累计退量不超过拒收批次，按状态扣减库存并过账 `PURCHASE_RETURN` 凭证（`supplier-return.test.js` 2 项通过）。
+- 未实现：完工质检不合格的专门返工/让步接收/报废处置流程、退供应商与发票红冲/换货闭环、供应商绩效评分。

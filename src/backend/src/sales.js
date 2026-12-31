@@ -75,13 +75,18 @@ export async function atpAtDate(tx, { itemId, warehouseId, date }) {
     WHERE l.item_id=? AND o.warehouse_id=? AND o.status IN ('OPEN','PARTIAL') AND COALESCE(o.expected_date, o.order_date) <= ?`, [itemId, warehouseId, checkDate]);
   const production = await rows(tx, `SELECT COALESCE(SUM(planned_quantity - completed_quantity),0) AS quantity
     FROM production_orders WHERE output_item_id=? AND warehouse_id=? AND status IN ('OPEN','IN_PROGRESS') AND COALESCE(due_date, order_date) <= ?`, [itemId, warehouseId, checkDate]);
-  const demands = await rows(tx, `SELECT COALESCE(SUM(l.ordered_quantity - l.shipped_quantity),0) AS quantity
+  const demandBeforeRows = await rows(tx, `SELECT COALESCE(SUM(l.ordered_quantity - l.shipped_quantity),0) AS quantity
     FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id
     WHERE l.item_id=? AND o.warehouse_id=? AND o.status IN ('OPEN','PARTIAL') AND COALESCE(l.confirmed_date, l.requested_date, o.order_date) <= ?`, [itemId, warehouseId, checkDate]);
   const onHand = roundQuantity(balances[0].quantity ?? 0);
   const supplyBefore = roundQuantity(Number(purchase[0].quantity ?? 0) + Number(production[0].quantity ?? 0));
-  const demandBefore = roundQuantity(demands[0].quantity ?? 0);
-  return { itemId: Number(itemId), warehouseId: Number(warehouseId), date: checkDate, onHand, supplyBefore, demandBefore, atp: roundQuantity(onHand + supplyBefore - demandBefore) };
+  const demandBefore = roundQuantity(demandBeforeRows[0].quantity ?? 0);
+  // Per-order line reservations record what was actually promised by ATP. They are a subset of the open
+  // sales-order demand above, so they are exposed for visibility/traceability without being deducted twice.
+  const reservations = await rows(tx, `SELECT COALESCE(SUM(quantity),0) AS quantity, COUNT(*) AS count FROM atp_reservations
+    WHERE item_id=? AND warehouse_id=? AND status='ACTIVE' AND demand_date <= ?`, [itemId, warehouseId, checkDate]);
+  const reserved = roundQuantity(reservations[0].quantity ?? 0);
+  return { itemId: Number(itemId), warehouseId: Number(warehouseId), date: checkDate, onHand, supplyBefore, demandBefore, reserved, reservationCount: Number(reservations[0].count ?? 0), atp: roundQuantity(onHand + supplyBefore - demandBefore) };
 }
 
 export async function getAtp({ itemId, warehouseId, date = null, horizonDays = 30 }) {
@@ -95,11 +100,24 @@ export async function getAtp({ itemId, warehouseId, date = null, horizonDays = 3
     for (let offset = 0; offset < horizonDays; offset += 1) {
       const day = addDays(start, offset);
       const point = await atpAtDate(tx, { itemId, warehouseId, date: day });
-      byDate.push({ date: day, onHand: point.onHand, supplyBefore: point.supplyBefore, demandBefore: point.demandBefore, atp: point.atp });
+      byDate.push({ date: day, onHand: point.onHand, supplyBefore: point.supplyBefore, demandBefore: point.demandBefore, reserved: point.reserved, atp: point.atp });
     }
     const current = byDate[0];
-    return { item: item[0], warehouse: warehouse[0], date: start, onHand: current.onHand, supplyBefore: current.supplyBefore, demandBefore: current.demandBefore, atp: current.atp, byDate };
+    return { item: item[0], warehouse: warehouse[0], date: start, onHand: current.onHand, supplyBefore: current.supplyBefore, demandBefore: current.demandBefore, reserved: current.reserved, atp: current.atp, byDate };
   });
+}
+
+export async function listAtpReservations({ salesOrderId, itemId, warehouseId, status } = {}) {
+  const conditions = [];
+  const parameters = [];
+  if (salesOrderId) { conditions.push('r.sales_order_id=?'); parameters.push(salesOrderId); }
+  if (itemId) { conditions.push('r.item_id=?'); parameters.push(itemId); }
+  if (warehouseId) { conditions.push('r.warehouse_id=?'); parameters.push(warehouseId); }
+  if (status) { conditions.push('r.status=?'); parameters.push(status); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  return (await db.query(`SELECT r.*, o.order_no, l.ordered_quantity, l.shipped_quantity, i.code AS item_code, i.name AS item_name
+    FROM atp_reservations r JOIN sales_orders o ON o.id=r.sales_order_id JOIN sales_order_lines l ON l.id=r.sales_order_line_id
+    JOIN items i ON i.id=r.item_id ${where} ORDER BY r.id DESC LIMIT 500`, parameters)).rows;
 }
 
 // ---- Sales pricing conditions ---------------------------------------------------------------------------

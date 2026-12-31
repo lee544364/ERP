@@ -1,9 +1,10 @@
-import { db } from './db.js';
+import { db, lockClause } from './db.js';
 import { fail } from './errors.js';
 import { documentNo, utcDate, utcNow } from './accounting.js';
 import { applyInventory, getStockBalance, transferStockStatus } from './inventory.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
+const roundQuantity3 = (value) => Math.round(Number(value) * 1000) / 1000;
 
 function addDays(date, days) {
   const value = new Date(`${date}T00:00:00Z`);
@@ -131,7 +132,7 @@ export async function listInspectionLots({ status } = {}) {
   if (status) parameters.push(status);
   const lots = (await db.query(`SELECT l.*, i.code AS item_code, i.name AS item_name, i.unit, w.code AS warehouse_code, w.name AS warehouse_name,
     p.plan_code, p.plan_name, p.version AS plan_version, p.sampling_plan, p.sample_percent, p.review_required,
-    pr.receipt_no, po.order_no AS production_order_no, sr.return_no
+    pr.receipt_no, po.order_no AS production_order_no, sr.return_no, opro.operation_code, opro.operation_name
     FROM inspection_lots l JOIN items i ON i.id=l.item_id JOIN warehouses w ON w.id=l.warehouse_id
     JOIN inspection_plans p ON p.id=l.plan_id
     LEFT JOIN purchase_receipt_lines prl ON l.source_type='PURCHASE_RECEIPT_LINE' AND prl.id=l.source_id
@@ -139,6 +140,7 @@ export async function listInspectionLots({ status } = {}) {
     LEFT JOIN production_orders po ON l.source_type='PRODUCTION_ORDER' AND po.id=l.source_id
     LEFT JOIN sales_return_lines srl ON l.source_type='SALES_RETURN_LINE' AND srl.id=l.source_id
     LEFT JOIN sales_returns sr ON sr.id=srl.return_id
+    LEFT JOIN production_operations opro ON l.source_type='PRODUCTION_OPERATION' AND opro.id=l.source_id
     ${where} ORDER BY l.id DESC LIMIT 200`, parameters)).rows;
   if (!lots.length) return [];
   const planIds = [...new Set(lots.map((lot) => Number(lot.plan_id)))];
@@ -212,7 +214,7 @@ async function sampleProgress(tx, lotId, planId, lotQuantity) {
 export async function getInspectionLot(lotId) {
   const lots = await db.query(`SELECT l.*, i.code AS item_code, i.name AS item_name, i.unit, w.code AS warehouse_code, w.name AS warehouse_name,
     p.plan_code, p.plan_name, p.version AS plan_version, p.effective_from, p.effective_to, p.sampling_plan, p.sample_percent, p.review_required,
-    pr.receipt_no, po.order_no AS production_order_no, sr.return_no
+    pr.receipt_no, po.order_no AS production_order_no, sr.return_no, opro.operation_code, opro.operation_name
     FROM inspection_lots l JOIN items i ON i.id=l.item_id JOIN warehouses w ON w.id=l.warehouse_id
     JOIN inspection_plans p ON p.id=l.plan_id
     LEFT JOIN purchase_receipt_lines prl ON l.source_type='PURCHASE_RECEIPT_LINE' AND prl.id=l.source_id
@@ -220,6 +222,7 @@ export async function getInspectionLot(lotId) {
     LEFT JOIN production_orders po ON l.source_type='PRODUCTION_ORDER' AND po.id=l.source_id
     LEFT JOIN sales_return_lines srl ON l.source_type='SALES_RETURN_LINE' AND srl.id=l.source_id
     LEFT JOIN sales_returns sr ON sr.id=srl.return_id
+    LEFT JOIN production_operations opro ON l.source_type='PRODUCTION_OPERATION' AND opro.id=l.source_id
     WHERE l.id=?`, [lotId]);
   if (!lots.rows.length) fail(404, 'INSPECTION_LOT_NOT_FOUND', '检验批不存在');
   const lot = lots.rows[0];
@@ -329,7 +332,25 @@ export async function decideInspectionLot(lotId, input) {
       );
       return (await rows(tx, 'SELECT ncr_no FROM quality_nonconformances WHERE id=?', [ncr.insertId]))[0].ncr_no;
     };
-    if (input.decision === 'ACCEPT') {
+    if (lot.source_type === 'PRODUCTION_OPERATION') {
+      // Operation inspection does not move stock: the output is only received on production completion.
+      const operationRows = await rows(tx, `SELECT * FROM production_operations WHERE id=?${lockClause()}`, [lot.source_id]);
+      if (!operationRows.length) fail(404, 'OPERATION_NOT_FOUND', '工序检验对应的工序不存在');
+      const operation = operationRows[0];
+      if (input.decision === 'ACCEPT') {
+        const completedQuantity = roundQuantity3(Number(operation.completed_quantity) + Number(lot.quantity));
+        const operationStatus = completedQuantity >= Number(operation.planned_quantity) - 0.0001 ? 'COMPLETED' : 'IN_PROGRESS';
+        await tx.query('UPDATE production_operations SET completed_quantity=?, status=?, updated_at=? WHERE id=?', [completedQuantity, operationStatus, now, operation.id]);
+      } else if (input.decision === 'REJECT') {
+        const confirmedQuantity = roundQuantity3(Math.max(0, Number(operation.confirmed_quantity) - Number(lot.quantity)));
+        await tx.query("UPDATE production_operations SET confirmed_quantity=?, status='REWORK', updated_at=? WHERE id=?", [confirmedQuantity, now, operation.id]);
+        ncrNo = await createNcr({ severity: 'MAJOR', disposition: 'REWORK', supplierId: null });
+      } else if (input.decision === 'SCRAP') {
+        const confirmedQuantity = roundQuantity3(Math.max(0, Number(operation.confirmed_quantity) - Number(lot.quantity)));
+        await tx.query("UPDATE production_operations SET confirmed_quantity=?, status='REWORK', updated_at=? WHERE id=?", [confirmedQuantity, now, operation.id]);
+        ncrNo = await createNcr({ severity: 'CRITICAL', disposition: 'SCRAP', supplierId: null });
+      }
+    } else if (input.decision === 'ACCEPT') {
       await transferStockStatus(tx, { itemId: lot.item_id, warehouseId: lot.warehouse_id, quantity, fromStatus: 'QUALITY', toStatus: 'UNRESTRICTED', eventType: 'QUALITY_RELEASE', sourceType: 'INSPECTION_LOT', sourceId: lot.id });
     } else if (input.decision === 'REJECT') {
       await transferStockStatus(tx, { itemId: lot.item_id, warehouseId: lot.warehouse_id, quantity, fromStatus: 'QUALITY', toStatus: 'BLOCKED', eventType: 'QUALITY_REJECT', sourceType: 'INSPECTION_LOT', sourceId: lot.id });

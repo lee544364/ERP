@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-31 | v0.6.0 | 仓储执行、生产现场、财务深化、平台治理与 MRP 深化
+
+- **变更摘要**：
+  - **#6 仓储执行**：新增 `warehouse.js`。库位、上架/拣货/仓内移库任务、FEFO/FIFO 批次分配、波次创建/释放/完成、跨仓两步调拨（发货/收货并过账 `STOCK_TRANSFER_OUT/IN` 估值凭证）、循环盘点差异调整与凭证、批次库存查询、序列号唯一与生命周期。销售交付按 FEFO 消耗批次。
+  - **#10 生产现场控制**：新增 `production.js`。生产订单按工艺路线生成工序；工序先后约束、累计报工不超计划、班次记录与人工/制造费用归集；分批领退料（BOM 需求量校验）、反冲、生产报废（`PRODUCTION_SCRAP`）；工序检验（`PRODUCTION_OPERATION` 检验批挂起、接受完工、拒收置 `REWORK` 并生成 NCR）；粗能力负荷检查（工作中心日产能 × 工厂日历工作日）。
+  - **#11 财务与资金深化**：新增 `finance-deep.js`。币种/汇率（直接/反向/交叉）/折算/币种敞口；税码、含税/不含税税额计算、销售发票销项税（`sales_invoices` 税额字段 + 借 1122 / 贷 6001 / 贷 2222）与税汇总；付款建议（现金折扣、maker-checker 审批、银行付款 CSV、审批后执行）；银行对账单导入、手工/自动匹配与对账状态；固定资产直线法月折旧（`DEPRECIATION` 借 6602 / 贷 1602）与处置；期间调整凭证；法定报表（资产负债表/利润表/账簿试算平衡）按账簿隔离；未分配收款自动核销与往来结算；`createCashDocument` 支持 `autoDiscount` 自动现金折扣清账。
+  - **#12 平台治理**：新增 `platform.js`。角色权限点（通配/前缀通配）、用户与 API Token 认证（`X-API-Key`/`Bearer`，无 Token 兼容系统管理员）、403 权限校验（含 `requiredPermission`）、写操作审计日志（Token 脱敏 `"***"`）；通用审批请求与 maker-checker，付款建议审批状态联动；公司/组织/账簿主数据与账簿级报表隔离；主数据版本快照与按日期解析。
+  - **#13 MRP 深化**：`mrp.js` 新增工厂日历（跳过非工作日并记录 `calendarAdjustedCount`）、需求预测与销售订单冲减、调拨供应建议（`source_warehouse_id`）与转两步调拨、时界冻结（`INSIDE_TIME_FENCE`）、模拟运行不落库、运行方案对比 `compareMrpRuns`。
+  - **边界项**：跨订单 ATP 逐单预留（`atp_reservations`，ATP 查询展示 `reserved/reservationCount`，交付按行消耗）；工序检验；退供应商处置单（`supplier_returns/supplier_return_lines`，拒收批次退货、库存扣减与 `PURCHASE_RETURN` 凭证）；自动核销与现金折扣自动计算；多币种/多账簿基础；审批流/权限审计；法定报表。
+- **架构及数据**：追加 `V007__warehouse_shopfloor_mrp.sql`（SQLite/MySQL 双套，由 `schema/tables.js` 与生成器产出，不改写 V001–V006）：31 张新表 + 21 个既有表新增列 + 索引（含 `uniq_master_data_versions` 唯一索引）；新增科目 `1601/1602/2222/6602/6403`、凭证类型 `DP/AD`、公司/账簿/币种汇率/税码/角色/示例用户种子；`init.sql`/`seed-config.sql` 同步；`db.js` 迁移白名单加入 `V007`。
+  - 新增前端 5 个页面：仓储执行、生产现场、MRP 深化、财务深化、平台治理，顶部新增 API Token 输入（`localStorage` 保存并随请求发送 Bearer Token）。
+- **文档**：新增 `doc/prd/v0.6.0/prd.md`（范围、V007 数据模型、接口、验收标准与自动化测试结果、未实现边界）；`review-response.md` 追加第八节（逐项落地与未完整实现声明）；`doc/prd/erp-complete/prd.md`、`architecture.md`、`doc/prd/qm/prd.md`、`doc/prd/fi-co/prd.md`、`doc/prd/mrp/prd.md` 追加 v0.6.0 范围与边界；`README.md` 更新版本、功能、Token 与 MySQL 结果。
+- **测试结果**：
+  - SQLite：`npm test` 共 **85 项：84 通过、1 跳过（MySQL 集成测试按设计跳过）、0 失败**。新增：`warehouse.test.js`（4）、`production.test.js`（4）、`mrp-v060.test.js`（4）、`atp-reservations.test.js`（1）、`finance-deep.test.js`（7）、`platform.test.js`（5）、`server-rbac.test.js`（1，真实 HTTP 服务鉴权/权限/审计/审批）、`supplier-return.test.js`（2）；`migration.test.js` 扩展 V001–V007 及 V007 表/列/索引/种子断言。
+  - MySQL 8.0 实机：本机 MySQL 8.0.33，重建 `erp_agent_test` 后执行 `npm run test:mysql`，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 8.1s；覆盖 V001–V007 迁移、V007 31 表/21 列/唯一索引/种子、v0.4.x/v0.5.x 回归及 v0.6.0 全部主要流程。另在 `erp_agent_upgrade_test` 验证真实 MySQL 从 v0.5.1（V001–V006，72 表）升级至 V007：版本 V001–V007、总表 72 → 103、新增列 21、种子数据到位。
+  - 构建：`npm run build` 通过（`dist/assets/index-*.js` 约 412 kB，gzip 约 109 kB）。
+- **发布方式**：版本号 0.6.0，提交附 `v0.6.0` 标签并推送 `origin/master` 与标签。
+- **未实现/边界**：多工序/班次/能力**自动排程求解**、**外协**、独立返工工单/返工成本、完工质检不合格专门处置；外币业务单据与账簿折算/汇兑损益、平行账簿自动规则、完整多税率税务引擎/纳税申报、银行直连、固定资产重估/减值、现金流量表/权益变动表/合并报表；公司/法人全量业务数据域隔离、字段级权限、可配置多级审批矩阵、业务交易强制引用主数据版本；有限产能排程（CRP）、多来源调拨/运输提前期、预测消耗策略配置、物料级时界、多情景方案；退供应商与发票红冲/换货闭环；前端无登录页、审计同步写库无归档/防篡改。详见 `doc/prd/v0.6.0/prd.md` 第 6 节与 `review-response.md` 8.3。
+
 ## 2026-12-31 | v0.5.1 | v0.5.0 评审 10 项修复与 MySQL 8.0 实机集成验证
 
 - **变更摘要**：

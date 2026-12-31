@@ -54,6 +54,8 @@ const itemSchema = z.object({
   fixedOrderQty: nonNegativeNumber.optional(),
   maxOrderQty: nonNegativeNumber.optional(),
   inspectionRequired: z.boolean().optional(),
+  serialTracked: z.boolean().optional(),
+  sourceWarehouseId: positiveId.optional(),
 }).superRefine((value, context) => {
   const max = value.maxOrderQty ?? 0;
   const multiple = value.orderMultiple ?? 0;
@@ -73,8 +75,14 @@ const optionalText = (max = 255) => z.string().trim().max(max).optional();
 
 export const masterSchemas = {
   item: itemSchema,
-  customer: z.object({ code, name, creditLimit: nonNegativeNumber.optional(), paymentDays: z.number().int().min(0).max(365).optional() }),
-  supplier: z.object({ code, name, paymentDays: z.number().int().min(0).max(365).optional() }),
+  customer: z.object({
+    code, name, creditLimit: nonNegativeNumber.optional(), paymentDays: z.number().int().min(0).max(365).optional(),
+    taxCodeId: positiveId.optional(), discountPercent: z.number().finite().min(0).max(100).optional(), discountDays: z.number().int().min(0).max(365).optional(),
+  }),
+  supplier: z.object({
+    code, name, paymentDays: z.number().int().min(0).max(365).optional(),
+    taxCodeId: positiveId.optional(), discountPercent: z.number().finite().min(0).max(100).optional(), discountDays: z.number().int().min(0).max(365).optional(),
+  }),
   warehouse: z.object({ code, name }),
   bom: z.object({ code, outputItemId: positiveId, lines: z.array(z.object({ itemId: positiveId, quantityPerUnit: positiveQuantity })).min(1).max(100) }),
 };
@@ -86,15 +94,20 @@ export const orderSchemas = {
   execution: z.object({ lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity })).min(1).max(200).optional(), date: date.optional() }).optional(),
   productionComplete: z.object({ date: date.optional() }).optional(),
   confirmation: z.object({ routingId: positiveId, quantity: positiveQuantity, laborMinutes: z.number().finite().positive().max(1_000_000), confirmationDate: date.optional() }),
-  manualVoucher: z.object({ summary: z.string().trim().min(3).max(200), voucherDate: date.optional(), lines: z.array(z.object({ accountCode: code, debit: z.number().finite().min(0), credit: z.number().finite().min(0), costCenterId: positiveId.optional(), internalOrderId: positiveId.optional() })).min(2).max(100) }),
+  manualVoucher: z.object({ summary: z.string().trim().min(3).max(200), voucherDate: date.optional(), ledgerId: positiveId.optional(), lines: z.array(z.object({ accountCode: code, debit: z.number().finite().min(0), credit: z.number().finite().min(0), costCenterId: positiveId.optional(), internalOrderId: positiveId.optional() })).min(2).max(100) }),
   cashDocument: z.object({
     direction: z.enum(['RECEIPT','PAYMENT']), partyType: z.enum(['CUSTOMER','SUPPLIER']), partyId: positiveId, bankAccountCode: code,
     transactionDate: date.optional(), remark: z.string().trim().max(255).optional(),
-    items: z.array(z.object({ subledgerItemId: positiveId, amount: z.number().finite().positive(), discount: z.number().finite().min(0).optional() })).max(100).optional(),
+    autoDiscount: z.boolean().optional(),
+    items: z.array(z.object({ subledgerItemId: positiveId, amount: z.number().finite().positive().optional(), discount: z.number().finite().min(0).optional() })).max(100).optional(),
     unappliedAmount: nonNegativeNumber.optional(),
   }).superRefine((value, context) => {
-    const allocated = (value.items ?? []).reduce((sum, item) => sum + item.amount, 0);
-    if (allocated + (value.unappliedAmount ?? 0) <= 0) context.addIssue({ code: 'custom', message: '收付款必须填写核销明细或未分配金额', path: ['items'] });
+    const items = value.items ?? [];
+    const allocated = items.reduce((sum, item) => sum + (item.amount ?? 0), 0);
+    if (items.some((item) => item.amount === undefined && !value.autoDiscount)) context.addIssue({ code: 'custom', message: '核销明细必须填写核销金额', path: ['items'] });
+    if (value.autoDiscount && !items.length) context.addIssue({ code: 'custom', message: '自动现金折扣必须填写核销明细', path: ['items'] });
+    if (!value.autoDiscount && allocated + (value.unappliedAmount ?? 0) <= 0) context.addIssue({ code: 'custom', message: '收付款必须填写核销明细或未分配金额', path: ['items'] });
+    if (value.autoDiscount && value.unappliedAmount && allocated <= 0) context.addIssue({ code: 'custom', message: '自动现金折扣必须填写核销明细', path: ['items'] });
   }),
   cashApplication: z.object({ transactionDate: date.optional(), items: z.array(z.object({ subledgerItemId: positiveId, amount: z.number().finite().positive() })).min(1).max(100) }),
   cashRefund: z.object({ amount: z.number().finite().positive(), transactionDate: date.optional(), remark: z.string().trim().max(255).optional() }),
@@ -106,7 +119,10 @@ export const orderSchemas = {
   inspectionResult: z.object({ characteristicId: positiveId, sampleNo: z.number().int().positive().max(1000).optional(), measuredValue: z.number().finite(), remark: z.string().trim().max(200).optional() }),
   inspectionDecision: z.object({ decision: z.enum(['ACCEPT', 'REJECT', 'SCRAP']), reason: z.string().trim().min(2).max(200).optional() }),
   inspectionReview: z.object({ reviewer: z.string().trim().min(1).max(64), remark: z.string().trim().max(200).optional() }),
-  mrpRun: z.object({ horizonDays: z.number().int().min(1).max(365).optional(), warehouseId: positiveId.optional(), startDate: date.optional() }),
+  mrpRun: z.object({
+    horizonDays: z.number().int().min(1).max(365).optional(), warehouseId: positiveId.optional(), startDate: date.optional(),
+    timeFenceDays: z.number().int().min(0).max(365).optional(), forecastConsumptionDays: z.number().int().min(0).max(365).optional(), simulate: z.boolean().optional(),
+  }),
   plannedIndependentRequirement: z.object({ itemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, requirementDate: date, remark: z.string().trim().max(200).optional() }),
   purchaseRequisition: z.object({ itemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, requiredDate: date.optional(), estimatedPrice: z.number().finite().min(0).max(1_000_000).optional() }),
   requisitionConvert: z.object({ supplierId: positiveId, unitPrice: z.number().finite().min(0).max(1_000_000).optional(), quantity: positiveQuantity.optional() }),
@@ -170,6 +186,59 @@ export const orderSchemas = {
   capaActionDone: z.object({ evidence: z.string().trim().min(2).max(255) }),
   capaVerify: z.object({ effectivenessCheck: z.string().trim().min(2).max(255) }),
   capaClose: z.object({ note: optionalText(255) }).optional(),
+
+  // ---- v0.6.0 warehouse execution ----
+  location: z.object({ warehouseId: positiveId, code, name, locationType: z.enum(['STORAGE', 'RECEIVING', 'SHIPPING', 'QUARANTINE']).optional() }),
+  putawayTask: z.object({ warehouseId: positiveId, itemId: positiveId, quantity: positiveQuantity, locationId: positiveId.optional(), fromLocationId: positiveId.optional(), batchNo: optionalText(64), expiryDate: date.optional(), sourceType: optionalText(32), sourceId: positiveId.optional() }),
+  pickTask: z.object({ warehouseId: positiveId, itemId: positiveId, quantity: positiveQuantity, strategy: z.enum(['FEFO', 'FIFO']).optional(), batchNo: optionalText(64), sourceType: optionalText(32), sourceId: positiveId.optional() }),
+  waveCreate: z.object({ taskIds: z.array(positiveId).min(1).max(200), remark: optionalText(200) }),
+  taskComplete: z.object({ locationId: positiveId.optional(), toLocationId: positiveId.optional(), batchNo: optionalText(64), expiryDate: date.optional(), stockStatus: z.enum(['UNRESTRICTED', 'QUALITY', 'BLOCKED']).optional() }).optional(),
+  internalTransfer: z.object({ warehouseId: positiveId, itemId: positiveId, quantity: positiveQuantity, fromLocationId: positiveId.optional(), toLocationId: positiveId, batchNo: z.string().trim().min(1).max(64), expiryDate: date.optional() }),
+  stockTransfer: z.object({ itemId: positiveId, quantity: positiveQuantity, fromWarehouseId: positiveId, toWarehouseId: positiveId, fromLocationId: positiveId.optional(), toLocationId: positiveId.optional(), batchNo: optionalText(64), expiryDate: date.optional(), expectedDate: date.optional(), remark: optionalText(200) }),
+  cycleCount: z.object({ warehouseId: positiveId, itemId: positiveId, locationId: positiveId.optional(), batchNo: optionalText(64) }),
+  cycleCountRecord: z.object({ countedQuantity: nonNegativeNumber }),
+  serial: z.object({ itemId: positiveId, warehouseId: positiveId, serialNo: z.string().trim().min(1).max(64), batchNo: optionalText(64) }),
+  serialStatus: z.object({ status: z.enum(['IN_STOCK', 'SHIPPED', 'RETURNED', 'SCRAPPED']) }),
+
+  // ---- v0.6.0 production shop floor ----
+  operationConfirm: z.object({ quantity: positiveQuantity, laborMinutes: z.number().finite().positive().max(1_000_000).optional(), confirmationDate: date.optional(), shiftCode: z.string().trim().min(1).max(16).optional() }),
+  materialIssue: z.object({ lines: z.array(z.object({ itemId: positiveId, quantity: positiveQuantity })).min(1).max(100), issueDate: date.optional() }),
+  materialReturn: z.object({ lines: z.array(z.object({ itemId: positiveId, quantity: positiveQuantity })).min(1).max(100), returnDate: date.optional() }),
+  backflush: z.object({ quantity: positiveQuantity, date: date.optional() }),
+  productionScrap: z.object({ itemId: positiveId, quantity: positiveQuantity, reason: z.string().trim().min(2).max(255), operationId: positiveId.optional(), date: date.optional() }),
+  supplierReturn: z.object({ supplierId: positiveId, warehouseId: positiveId, inspectionLotId: positiveId.optional(), reason: z.string().trim().min(2).max(255), returnDate: date.optional(), stockStatus: z.enum(['BLOCKED', 'QUALITY', 'UNRESTRICTED']).optional(), lines: z.array(z.object({ itemId: positiveId, quantity: positiveQuantity, batchNo: optionalText(64) })).min(1).max(100) }),
+
+  // ---- v0.6.0 MRP deepening ----
+  workCalendar: z.object({ date, isWorkday: z.boolean().optional(), capacityMinutes: z.number().int().min(0).max(1440).optional(), remark: optionalText(200) }),
+  demandForecast: z.object({ itemId: positiveId, warehouseId: positiveId, forecastDate: date, quantity: positiveQuantity, remark: optionalText(200) }),
+
+  // ---- v0.6.0 finance deepening ----
+  currency: z.object({ code: z.string().trim().regex(/^[A-Za-z]{3}$/), name, symbol: optionalText(8), decimalPlaces: z.number().int().min(0).max(4).optional(), isBase: z.boolean().optional() }),
+  exchangeRate: z.object({ fromCurrency: z.string().trim().regex(/^[A-Za-z]{3}$/), toCurrency: z.string().trim().regex(/^[A-Za-z]{3}$/), rate: z.number().finite().positive(), effectiveDate: date.optional() }),
+  taxCode: z.object({ code, name, taxType: z.enum(['OUTPUT', 'INPUT']).optional(), ratePercent: z.number().finite().min(0).max(100), taxAccountCode: optionalText(16) }),
+  taxCalculation: z.object({ taxCodeCode: optionalText(32), taxCodeId: positiveId.optional(), amount: nonNegativeNumber, taxInclusive: z.boolean().optional() }).refine((value) => value.taxCodeCode || value.taxCodeId, { message: '必须指定税码编码或税码编号', path: ['taxCodeCode'] }),
+  paymentProposal: z.object({ supplierId: positiveId, proposalDate: date.optional(), includeNotDueDays: z.number().int().min(0).max(365).optional(), bankAccountCode: optionalText(32), currencyCode: z.string().trim().regex(/^[A-Za-z]{3}$/).optional(), remark: optionalText(200) }),
+  paymentProposalExecute: z.object({ bankAccountCode: optionalText(32), transactionDate: date.optional(), executedBy: optionalText(64) }).optional(),
+  bankStatement: z.object({
+    statementNo: optionalText(32), bankAccountCode: code, statementDate: date.optional(), openingBalance: z.number().finite().optional(), closingBalance: z.number().finite().optional(), remark: optionalText(200),
+    lines: z.array(z.object({ lineNo: z.number().int().positive().optional(), transactionDate: date.optional(), amount: z.number().finite().positive(), direction: z.enum(['CREDIT', 'DEBIT']), counterpartyName: optionalText(128), memo: optionalText(255) })).min(1).max(500),
+  }),
+  fixedAsset: z.object({ assetNo: optionalText(32), name, category: optionalText(32), companyId: positiveId.optional(), acquisitionDate: date, acquisitionCost: z.number().finite().positive(), residualValue: nonNegativeNumber.optional(), usefulLifeMonths: z.number().int().min(1).max(600) }),
+  periodAdjustment: z.object({
+    summary: optionalText(200), reason: reasonText, voucherDate: date.optional(), ledgerId: positiveId.optional(),
+    lines: z.array(z.object({ accountCode: code, debit: z.number().finite().min(0).optional(), credit: z.number().finite().min(0).optional() })).min(2).max(100),
+  }),
+  autoSettle: z.object({ partyType: z.enum(['CUSTOMER', 'SUPPLIER']), partyId: positiveId }),
+
+  // ---- v0.6.0 platform governance ----
+  approvalSubmit: z.object({ requestType: z.string().trim().min(2).max(32), referenceType: z.string().trim().min(2).max(32), referenceId: positiveId, title: z.string().trim().min(2).max(255), amountCents: z.number().int().min(0).optional(), payload: z.any().optional(), maker: optionalText(64) }),
+  approvalDecision: z.object({ decision: z.enum(['APPROVE', 'REJECT']), checker: optionalText(64), note: optionalText(255) }),
+  role: z.object({ code: z.string().trim().regex(/^[A-Za-z0-9_-]{2,32}$/), name, permissions: z.array(z.string().trim().min(1).max(64)).min(1).max(100) }),
+  user: z.object({ username: z.string().trim().regex(/^[A-Za-z0-9_.-]{2,64}$/), displayName: optionalText(64), roleCode: z.string().trim().min(2).max(32), apiToken: optionalText(128) }),
+  company: z.object({ code, name, taxNo: optionalText(64), baseCurrencyCode: z.string().trim().regex(/^[A-Za-z]{3}$/).optional() }),
+  orgUnit: z.object({ companyId: positiveId, code, name, parentId: positiveId.optional(), orgType: optionalText(16) }),
+  ledger: z.object({ code, name, companyId: positiveId, currencyCode: z.string().trim().regex(/^[A-Za-z]{3}$/).optional(), ledgerType: z.enum(['PRIMARY', 'SECONDARY']).optional() }),
+  masterVersion: z.object({ entityType: z.enum(['ITEM', 'CUSTOMER', 'SUPPLIER', 'WAREHOUSE', 'BOM']), entityId: positiveId, validFrom: date.optional(), validTo: date.optional(), createdBy: optionalText(64) }),
 };
 
 export function parse(schema, input) {

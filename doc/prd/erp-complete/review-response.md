@@ -2,7 +2,7 @@
 
 > 评审建议逐项对应处理结论。代码修复项均附带自动化测试；范围外能力不做“已完成”声明，明确归属版本。
 >
-> 后续记录：v0.5.1（2026-12-31）已按新一轮评审修复 10 项问题并完成 MySQL 8.0 实机集成测试，详见第五、六、七节；第四节 v0.5.0 交付范围与上述 6–13 路线归属保持不变。
+> 后续记录：v0.5.1（2026-12-31）已按新一轮评审修复 10 项问题并完成 MySQL 8.0 实机集成测试，详见第五、六、七节；v0.6.0（2026-12-31）已落地第六节路线项 #6/#10/#11/#12/#13 与各边界项（实现范围与未实现边界见第八节），第四节 v0.5.0 交付范围保持不变。
 
 ## 一、本次 v0.4.1 已修复（1–5、14）
 
@@ -75,7 +75,9 @@ v0.5.0 按上述归属交付“履约与质量闭环”，详见 `doc/prd/v0.5.0
 | 9 | 采购发票税率、价差容差、日期与销售价格条件数值/日期边界校验 | **已修复**。新增 `src/backend/src/bounds.js`：`isIsoDate`（真实日历日期校验）、`assertIsoDate`、`assertNumberInRange`（非数值/越界 400）。`purchasing.js`：`createPurchaseInvoice` 校验 `supplierInvoiceNo` 类型/≤64 (`INVALID_SUPPLIER_INVOICE_NO`)、`invoiceDate` 有效日期 (`INVALID_INVOICE_DATE`)、`taxRate` 0–100 (`INVALID_TAX_RATE`)、`tolerancePercent` 0–100 (`INVALID_TOLERANCE_PERCENT`)、发票单价 ≥0 (`INVALID_UNIT_PRICE`)，均在入库/过账前抛 400；`createContract` 起止日期、期间顺序与合同单价；`createRfq`/`addQuote` 日期。`sales.js`：`createSalesPriceCondition` 生效/失效日期、失效早于生效（`INVALID_PRICE_PERIOD`）、单价 0–1,000,000 (`INVALID_UNIT_PRICE`)、最小数量 ≥0 (`INVALID_MIN_QUANTITY`)。`finance.js`：交易/退款日期有效日期 (`INVALID_TRANSACTION_DATE`)。`validation.js`：全局 `date` schema 使用真实日历校验，新增 `productionComplete`、`execution.date`、`salesReturn.returnDate`、`creditMemo.allocations`；HTTP 路由经 `parse` 统一返回 400 `VALIDATION_ERROR`。 | `review-fixes.test.js`：`#9 numeric and date boundary validation rejects illegal values before persistence`（直接调用函数绕过 zod：税率 -1/100.01/NaN/字符串、容差 -1/101、日期 2026-02-30/2026-13-01、票号非文本/65 字符、负/NaN 单价、价格条件非法日期/倒置期间/负单价/负数量、RFQ/报价/合同日期与合同单价/期间、收付款/核销/退款非法日期均返回 400 且失败后发票/冻结/价格条件/合同/资金单据计数不变；边界合法值税率 100、容差 0 可过账、价格条件单价 0 与生效=失效日可保存；zod schema 对同类非法值抛 400 `VALIDATION_ERROR` 并按字段定位）通过；MySQL 集成测试验证非法税率 400 `INVALID_TAX_RATE` 未入库。 |
 | 10 | 执行 MySQL 8.0 集成测试并记录真实结果；默认跳过不能作为已验证依据 | **已完成实机验证**。`src/backend/src/db.js` MySQL 连接池增加 `dateStrings: true`，使 MySQL DATE/DATETIME 以字符串返回、与 SQLite 一致（修复 MRP 时间桶日期比较在 MySQL 上失败的问题）；`src/backend/test/mysql.integration.test.js` 扩展为校验 V001–V006 迁移、V006 新增 5 列与唯一索引、收货检验批 `business_date`、采购发票边界校验、并发重复发票/并发审批冻结发票/并发 RFQ 授标/并发合同调用/并发现金收款/并发退款、信用敞口、贷项单原发票优先分配、重复往来明细与退款关联，并检查试算平衡。 | 真实环境执行结果见第七节：`npm run test:mysql` 在 MySQL 8.0.33 上 **1/1 通过（0 失败，0 跳过）**，耗时约 6.1s；另验证真实 MySQL 从 V001 升级至 V006 成功。默认 `npm test` 中该文件仍按设计跳过（1 skipped），不作为已验证依据。 |
 
-## 六、仍未实现/未解决项（路线项，不得标记完成）
+## 六、v0.5.1 时点仍未实现/未解决项（路线项，不得标记完成）
+
+> 本节记录 2026-12-31 v0.5.1 时点的路线项状态；v0.6.0 的落地范围与仍未完整实现项见第八节。
 
 以下能力在本轮评审（v0.5.1）中**未实现**，维持原路线归属，不宣称已完成：
 
@@ -100,3 +102,43 @@ DB_NAME=erp_agent_test DB_USER=root DB_PASSWORD=<本地测试口令> npm run tes
 - **真实结果**：`MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency` **ok**；`# tests 1 / # pass 1 / # fail 0 / # skipped 0`，测试耗时 6061ms（npm 总耗时 6329ms）。覆盖内容：V001–V006 迁移与版本记录；V006 5 个新列与 `uniq_purchase_invoices_supplier_invoice` 唯一索引；收货检验批 `business_date` 与计划版本；质检接受放行；MRP 时间桶使用确认交货日；非法税率 400 未入库；并发重复采购发票仅 1 张成功（另一 409 `DUPLICATE_SUPPLIER_INVOICE`）；并发审批冻结发票仅 1 次过账（另一 409 `INVOICE_HOLD_NOT_FROZEN`）；并发 RFQ 授标仅生成 1 张采购订单（另一 409 `RFQ_NOT_OPEN`）；并发合同调用不超过合同上限（另一 409 `CONTRACT_QUANTITY_EXCEEDED`）；已发货未开票敞口与 HOLD；贷项单原发票优先分配；重复往来明细 400；并发现金收款仅一次清账；并发退款仅一次扣减未分配余额且生成 1 张 `refund_of_id` 关联退款单；试算平衡。
 - **MySQL 升级路径验证**：在 `erp_agent_upgrade_test` 导入 `src/database/mysql/migrations/V001__init.sql` 与 `seed-demo.sql`、写入 `schema_migrations` V001 后执行 `initializeDatabase()`，结果 `schema_migrations = V001,V002,V003,V004,V005,V006`，V006 新增列计数 5、唯一索引存在、原种子数据保留（`items=2`、`vouchers=1`）。注：用 mysql CLI 导入 UTF-8 SQL 需加 `--default-character-set=utf8mb4`；应用内连接池已配置 `charset: 'utf8mb4'`。
 - **SQLite 回归**：`npm test` 共 57 项测试，**56 通过、1 跳过（MySQL 集成测试）、0 失败**；其中新增 `review-fixes.test.js` 14 项、既有 42 项全部回归通过，`migration.test.js` 断言 V001→V006 及 V006 列/唯一索引。
+
+## 八、v0.6.0 落地情况（2026-12-31）：仓储执行、生产现场、财务深化、平台治理、MRP 深化
+
+> 本节逐项对应第六节路线项与边界项，按**实际已实现并有测试覆盖**与**仍未完整实现**分别列出。完整需求、接口、验收标准见 `doc/prd/v0.6.0/prd.md`。注意：下文“已实现”仅指所列范围，不等同于完整 ERP 目标能力的全部实现。
+
+### 8.1 已实现并验证（自动化测试覆盖）
+
+| 主题 | 已实现范围 | 代码位置 | 自动化测试 |
+| --- | --- | --- | --- |
+| #6 仓储执行 | 库位；上架/拣货/仓内移库任务；FEFO/FIFO 批次分配；波次创建与释放；跨仓两步调拨（发货/收货并过账估值凭证）；循环盘点差异调整与凭证；批次库存查询；序列号唯一与生命周期 | `src/backend/src/warehouse.js`；`src/backend/src/operations.js`（发货消耗批次）；`src/backend/src/server.js` `/api/warehouse/*` | `warehouse.test.js`（4 项）通过；MySQL 集成测试覆盖库位/上架/FEFO 拣货/盘点/序列号 |
+| #10 生产现场控制 | 工艺路线生成工序；工序先后约束与累计报工；班次记录；按 BOM 分批领退料；反冲；生产报废；工序检验（生成检验批、挂起、拒收返工、接受完工）；粗能力负荷检查 | `src/backend/src/production.js`；`src/backend/src/quality.js`（`PRODUCTION_OPERATION` 分支）；`src/backend/src/operations.js`（完工校验工序完成/检验） | `production.test.js`（4 项）通过；MySQL 集成测试覆盖工序顺序/领料/报工/完工/产能负荷 |
+| #11 财务与资金深化 | 币种/汇率（直接/反向/交叉）/折算/币种敞口；税码与含税/不含税计算、销售发票销项税（2222）与税汇总；付款建议（现金折扣、maker-checker、银行 CSV 文件、审批后执行）；银行对账单导入、手工/自动匹配与对账状态；固定资产及月度折旧/处置；期间调整；法定报表（资产负债表/利润表/试算平衡）与账簿隔离；自动核销（未分配款自动核销/往来自动结算）；现金折扣自动计算 | `src/backend/src/finance-deep.js`；`src/backend/src/finance.js`（`autoDiscount`/`discountPercentFor`）；`src/backend/src/operations.js`（销项税/应收含税）；`src/backend/src/accounting.js`（凭证写账簿/公司） | `finance-deep.test.js`（7 项）通过；MySQL 集成测试覆盖折算/税额/付款建议/银行流水匹配/折旧/期间调整/多账簿/法定报表 |
+| #12 平台治理 | 角色与权限点（含通配）；用户/API Token 认证与停用；API 鉴权/403 权限校验/写操作审计（Token 脱敏）；审批请求与 maker-checker，付款建议状态联动；公司/组织/账簿主数据及账簿隔离；主数据版本快照与按日期解析 | `src/backend/src/platform.js`；`src/backend/src/server.js`（鉴权/权限/审计中间件与 `/api/platform/*`、`/api/audit/logs`） | `platform.test.js`（5 项）、`server-rbac.test.js`（1 项）通过；MySQL 集成测试覆盖角色/Token/审批/审计/主数据版本 |
+| #13 MRP 深化 | 工厂日历（非工作日跳过并记录调整）；需求预测与销售订单冲减（剩余预测驱动需求）；调拨供应建议与转调拨单；时界冻结（`INSIDE_TIME_FENCE`）；模拟运行不落库；运行方案对比 | `src/backend/src/mrp.js`；`src/backend/src/server.js` `/api/mrp/*` | `mrp-v060.test.js`（4 项）通过；MySQL 集成测试覆盖日历/模拟/对比 |
+| 边界项：工序检验 | 工艺路线 `inspection_required` 工序报工生成工序检验批 | `src/backend/src/production.js`、`quality.js` | `production.test.js` 工序检验用例通过 |
+| 边界项：退供应商处置单 | 供应商退货单（仅拒收检验批可退、累计退量不超拒收批次、库存状态扣减、PURCHASE_RETURN 凭证、列表查询） | `src/backend/src/purchasing.js`（`createSupplierReturn/listSupplierReturns`）；`/api/quality/supplier-returns` | `supplier-return.test.js`（2 项）通过 |
+| 边界项：自动核销与现金折扣自动计算 | 未分配收款自动核销、往来自动结算、收付款按折扣期自动计算现金折扣 | `src/backend/src/finance-deep.js`（`autoApplyUnappliedCash/autoSettleParty`）；`finance.js`（`autoDiscount`） | `finance-deep.test.js` 自动核销与现金折扣用例通过 |
+| 边界项：多币种/多账簿 | 币种/汇率/折算/敞口；凭证 `ledger_id/company_id`；账簿主数据与账簿级报表隔离 | `finance-deep.js`、`accounting.js`、`platform.js` | `finance-deep.test.js`、`platform.test.js` 及 MySQL 集成测试通过 |
+| 边界项：审批流/权限审计 | 通用审批（maker-checker）、API 权限校验、写操作审计日志与脱敏 | `platform.js`、`server.js` | `platform.test.js`、`server-rbac.test.js` 通过 |
+| 边界项：法定报表 | 资产负债表、利润表、账簿试算平衡、法定报表汇总接口 | `finance-deep.js` | `finance-deep.test.js` 通过 |
+| 边界项：跨订单 ATP 逐单预留 | 销售订单行记录 `atp_reservations`；ATP 查询展示 `reserved/reservationCount`；交付按行消耗预留；预留查询接口 | `src/backend/src/operations.js`、`sales.js` | `atp-reservations.test.js` 通过；MySQL 集成测试覆盖 |
+
+### 8.2 数据与测试结果
+
+- **数据库**：V007 追加 31 张表 + 21 个既有表新增列 + 索引（含 `uniq_master_data_versions` 唯一索引）+ 5 个科目（`1601/1602/2222/6602/6403`）+ 凭证类型 `DP/AD` + 种子（公司/账簿/币种/税率/角色/用户）；`init.sql`、`seed-config.sql` 同步更新；V001–V006 未改写。
+- **SQLite 全量**：`npm test` 共 **85 项：84 通过、1 跳过（MySQL 集成测试按设计跳过）、0 失败**；新增测试文件：`warehouse.test.js`（4）、`production.test.js`（4）、`mrp-v060.test.js`（4）、`atp-reservations.test.js`（1）、`finance-deep.test.js`（7）、`platform.test.js`（5）、`server-rbac.test.js`（1）、`supplier-return.test.js`（2），`migration.test.js` 更新为 V001–V007 断言。
+- **MySQL 8.0 实机**：本机 MySQL 8.0.33，重建 `erp_agent_test` 后执行 `npm run test:mysql`，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 8.1s；覆盖 V001–V007 迁移、V007 表/列/唯一索引/种子、v0.4.x/v0.5.x 回归与 v0.6.0 全部主要流程。另在 `erp_agent_upgrade_test` 验证真实 MySQL 从 v0.5.1（V001–V006，72 张表）升级至 V007：迁移版本 V001–V007、总表数 72 → 103、新增列 21、种子数据到位。
+- **构建**：`npm run build` 通过。
+
+### 8.3 仍未完整实现（保留声明）
+
+第六节路线项在 v0.6.0 已按上表落地**所列范围**，但以下子能力仍**未实现或仅部分实现**，不得对外声明为完整交付：
+
+- **仓储执行**：独立包装发运工作站、由采购收货/销售订单自动生成上架/拣货任务、波次内任务排序/拣货策略优化、独立在途库存科目。
+- **生产现场控制**：多工序/班次/能力**自动排程求解**（当前为工序顺序约束 + 班次记录 + 粗能力负荷检查）；**外协**（委外发料/收货/结算）；独立返工工单与返工成本归集；完工质检不合格的专门返工/让步接收/报废处置流程（当前拒收阻止完工并生成 NCR）；并行/重叠工序与工序转移批量。
+- **财务与资金深化**：**外币业务单据与账簿折算/汇兑损益自动过账**（当前为币种/汇率/折算/敞口）；**平行账簿自动派生规则**（当前为凭证簿记归属与账簿级报表隔离）；多税行/多税率完整税务引擎、税码有效期与纳税申报；银行直连与余额调节表；固定资产重估/转移/减值；现金流量表/权益变动表/合并报表。
+- **平台治理**：按公司/法人的**全量数据域隔离**（当前为凭证/账簿归属与账簿报表隔离、主数据关系校验，业务单据与主数据未按公司隔离）；字段级/数据级权限；按单据类型/金额的多级可配置审批矩阵；审批路由与组织层级联动；业务交易强制引用主数据版本快照。
+- **MRP 深化**：有限产能排程（CRP）与能力约束自动排程；多来源仓优先级、运输提前期与调拨批量；预测消耗策略配置与多版本预测；按物料/物料组差异化时界与自动 firm/重排队列；多情景 what-if 方案管理。
+- **退供应商处置**：与采购发票红冲、换货补货、供应商绩效的完整闭环。
+- **其他**：前端无登录页（通过 Token 输入模拟身份）；审计日志同步写入、仅写操作、无归档/防篡改链；无备份/高可用/多租户。

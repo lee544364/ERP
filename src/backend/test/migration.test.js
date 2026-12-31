@@ -21,7 +21,7 @@ test('V001 database upgrades to latest schema without losing transactions and se
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -67,6 +67,30 @@ test('V001 database upgrades to latest schema without losing transactions and se
     const v6Indexes = (await db.query("SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN ('uniq_purchase_invoices_supplier_invoice','idx_cash_documents_refund_of','idx_credit_memo_allocations_memo') ORDER BY name")).rows;
     assert.equal(v6Indexes.length, 3);
     assert.match(v6Indexes.find((row) => row.name === 'uniq_purchase_invoices_supplier_invoice').sql, /UNIQUE/i);
+
+    const v7Tables = await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('warehouse_locations','warehouse_waves','warehouse_tasks','inventory_batches','stock_transfers','cycle_counts','stock_serials','production_operations','production_material_issues','production_scraps','work_calendar','demand_forecasts','atp_reservations','supplier_returns','supplier_return_lines','companies','org_units','ledgers','currencies','exchange_rates','tax_codes','payment_proposals','payment_proposal_lines','bank_statements','bank_statement_lines','fixed_assets','app_users','roles','approval_requests','audit_logs','master_data_versions') ORDER BY name");
+    assert.equal(v7Tables.rows.length, 31);
+    const v7ItemColumns = (await db.query('PRAGMA table_info(items)')).rows.map((row) => row.name);
+    for (const column of ['serial_tracked', 'source_warehouse_id']) assert.ok(v7ItemColumns.includes(column));
+    const v7VoucherColumns = (await db.query('PRAGMA table_info(vouchers)')).rows.map((row) => row.name);
+    for (const column of ['ledger_id', 'company_id']) assert.ok(v7VoucherColumns.includes(column));
+    const v7InvoiceColumns = (await db.query('PRAGMA table_info(sales_invoices)')).rows.map((row) => row.name);
+    for (const column of ['subtotal_cents', 'tax_rate', 'tax_amount_cents', 'tax_code_id']) assert.ok(v7InvoiceColumns.includes(column));
+    const v7PartyColumns = (await db.query('PRAGMA table_info(customers)')).rows.map((row) => row.name);
+    for (const column of ['tax_code_id', 'discount_percent', 'discount_days']) assert.ok(v7PartyColumns.includes(column));
+    const v7Indexes = (await db.query("SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN ('idx_exchange_rates_pair','idx_payment_proposals_status','uniq_master_data_versions','idx_audit_logs_created') ORDER BY name")).rows;
+    assert.equal(v7Indexes.length, 4);
+    assert.match(v7Indexes.find((row) => row.name === 'uniq_master_data_versions').sql, /UNIQUE/i);
+    const v7Accounts = await db.query("SELECT COUNT(*) AS count FROM gl_accounts WHERE account_code IN ('1601','1602','2222','6602','6403')");
+    assert.equal(Number(v7Accounts.rows[0].count), 5);
+    const v7DocTypes = await db.query("SELECT COUNT(*) AS count FROM finance_document_types WHERE document_type_code IN ('DP','AD')");
+    assert.equal(Number(v7DocTypes.rows[0].count), 2);
+    const v7Seeds = await db.query('SELECT (SELECT COUNT(*) FROM companies) AS companies, (SELECT COUNT(*) FROM ledgers) AS ledgers, (SELECT COUNT(*) FROM currencies) AS currencies, (SELECT COUNT(*) FROM roles) AS roles, (SELECT COUNT(*) FROM app_users) AS users');
+    assert.ok(Number(v7Seeds.rows[0].companies) >= 1);
+    assert.ok(Number(v7Seeds.rows[0].ledgers) >= 2);
+    assert.ok(Number(v7Seeds.rows[0].currencies) >= 3);
+    assert.ok(Number(v7Seeds.rows[0].roles) >= 5);
+    assert.ok(Number(v7Seeds.rows[0].users) >= 5);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });

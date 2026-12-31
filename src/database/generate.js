@@ -11,7 +11,7 @@ const monthStart = `${today.slice(0, 7)}-01`;
 const monthEndDate = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).toISOString().slice(0, 10);
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
-const CURRENT_VERSION = 'V006';
+const CURRENT_VERSION = 'V007';
 
 function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
   const statements = client === 'sqlite' ? ['PRAGMA foreign_keys = ON;'] : [];
@@ -56,6 +56,21 @@ function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
     ['V006', 'uniq_purchase_invoices_supplier_invoice', 'purchase_invoices(supplier_id, supplier_invoice_no)', true],
     ['V006', 'idx_cash_documents_refund_of', 'cash_documents(refund_of_id)'],
     ['V006', 'idx_credit_memo_allocations_memo', 'credit_memo_allocations(credit_memo_id)'],
+    ['V007', 'idx_warehouse_tasks_status', 'warehouse_tasks(warehouse_id, status, task_type)'],
+    ['V007', 'idx_inventory_batches_item', 'inventory_batches(item_id, warehouse_id, expiry_date)'],
+    ['V007', 'idx_stock_transfers_status', 'stock_transfers(from_warehouse_id, to_warehouse_id, status)'],
+    ['V007', 'uniq_atp_reservations_line', 'atp_reservations(sales_order_line_id)', true],
+    ['V007', 'idx_production_operations_order', 'production_operations(production_order_id, sequence_no)'],
+    ['V007', 'idx_production_material_issues_order', 'production_material_issues(production_order_id, item_id)'],
+    ['V007', 'idx_demand_forecasts_item', 'demand_forecasts(item_id, warehouse_id, forecast_date)'],
+    ['V007', 'idx_supplier_returns_supplier', 'supplier_returns(supplier_id, return_date)'],
+    ['V007', 'idx_exchange_rates_pair', 'exchange_rates(from_currency, to_currency, effective_date)'],
+    ['V007', 'idx_payment_proposals_status', 'payment_proposals(status, supplier_id)'],
+    ['V007', 'idx_payment_proposal_lines_proposal', 'payment_proposal_lines(proposal_id, subledger_item_id)'],
+    ['V007', 'idx_bank_statement_lines_statement', 'bank_statement_lines(statement_id, match_status)'],
+    ['V007', 'idx_approval_requests_status', 'approval_requests(status, reference_type, reference_id)'],
+    ['V007', 'idx_audit_logs_created', 'audit_logs(created_at, actor)'],
+    ['V007', 'uniq_master_data_versions', 'master_data_versions(entity_type, entity_id, version_no)', true],
   ];
   for (const [indexVersion, name, target, unique = false] of indexes) {
     if (indexVersion > version || indexVersion < minVersion) continue;
@@ -154,7 +169,102 @@ function configurationSql(client) {
   for (const [code, sender, receiver, percent] of allocationRules) {
     statements.push(`INSERT INTO cost_allocation_rules (rule_code, sender_cost_center_id, receiver_cost_center_id, allocation_basis, allocation_percent_basis_points, active_flag, created_at, updated_at) SELECT '${code}', s.id, r.id, 'AMOUNT', ${percent}, 1, '${utc}', '${utc}' FROM cost_centers s CROSS JOIN cost_centers r WHERE s.cost_center_code='${sender}' AND r.cost_center_code='${receiver}' ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE allocation_percent_basis_points=VALUES(allocation_percent_basis_points)' : 'ON CONFLICT(rule_code) DO NOTHING'};`);
   }
-  return [...statements, ...configurationSqlV3(client), ...configurationSqlV5(client)];
+  return [...statements, ...configurationSqlV3(client), ...configurationSqlV5(client), ...configurationSqlV7(client)];
+}
+
+function configurationSqlV7(client) {
+  const statements = [];
+  const accountConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE account_name=VALUES(account_name)' : 'ON CONFLICT(account_code) DO NOTHING';
+  statements.push(`INSERT INTO gl_accounts (account_code, account_name, account_type, normal_balance, control_type, open_item_flag, active_flag, created_at, updated_at) VALUES ('1406', '在途物资', 'ASSET', 'DEBIT', 'NONE', 0, 1, '${utc}', '${utc}') ${accountConflict};`);
+  const mappingConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE account_name=VALUES(account_name)' : 'ON CONFLICT(event_type, line_no) DO NOTHING';
+  const mappings = [
+    ['WAREHOUSE_ISSUE', 1, '5001', '主营业务成本', 'DEBIT'], ['WAREHOUSE_ISSUE', 2, '1405', '库存商品', 'CREDIT'],
+    ['STOCK_TRANSFER_OUT', 1, '1406', '在途物资', 'DEBIT'], ['STOCK_TRANSFER_OUT', 2, '1405', '库存商品', 'CREDIT'],
+    ['STOCK_TRANSFER_IN', 1, '1405', '库存商品', 'DEBIT'], ['STOCK_TRANSFER_IN', 2, '1406', '在途物资', 'CREDIT'],
+    ['PRODUCTION_RETURN', 1, '1405', '库存商品', 'DEBIT'], ['PRODUCTION_RETURN', 2, '5002', '生产订单在制成本', 'CREDIT'],
+    ['PRODUCTION_SCRAP', 1, '5303', '质量报废损失', 'DEBIT'], ['PRODUCTION_SCRAP', 2, '1405', '库存商品', 'CREDIT'],
+    ['PURCHASE_RETURN', 1, '2203', '应付账款', 'DEBIT'], ['PURCHASE_RETURN', 2, '1405', '库存商品', 'CREDIT'],
+  ];
+  for (const [event, line, code, name, side] of mappings) {
+    statements.push(`INSERT INTO account_mappings (event_type, line_no, account_code, account_name, side, created_at, updated_at) VALUES ('${event}', ${line}, '${code}', '${name}', '${side}', '${utc}', '${utc}') ${mappingConflict};`);
+  }
+  const docConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE document_type_name=VALUES(document_type_name)' : 'ON CONFLICT(event_type) DO NOTHING';
+  const documentTypes = [
+    ['WT', '仓储出库', 'WAREHOUSE_ISSUE'],
+    ['TO', '调拨出库', 'STOCK_TRANSFER_OUT'],
+    ['TI', '调拨入库', 'STOCK_TRANSFER_IN'],
+    ['PR', '生产退料', 'PRODUCTION_RETURN'],
+    ['PS', '生产报废', 'PRODUCTION_SCRAP'],
+    ['SR', '退供应商', 'PURCHASE_RETURN'],
+  ];
+  for (const [code, name, event] of documentTypes) {
+    statements.push(`INSERT INTO finance_document_types (document_type_code, document_type_name, event_type, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${event}', 1, '${utc}', '${utc}') ${docConflict};`);
+  }
+
+  // Finance deepening: fixed assets, output VAT, depreciation and period adjustments.
+  const extraAccounts = [
+    ['1601', '固定资产', 'ASSET', 'DEBIT', 'NONE', 0],
+    ['1602', '累计折旧', 'ASSET', 'CREDIT', 'NONE', 0],
+    ['2222', '应交税费-销项税额', 'LIABILITY', 'CREDIT', 'NONE', 0],
+    ['6602', '折旧费用', 'EXPENSE', 'DEBIT', 'NONE', 0],
+    ['6403', '税金及附加', 'EXPENSE', 'DEBIT', 'NONE', 0],
+  ];
+  for (const [account, name, type, normal, control, openItem] of extraAccounts) {
+    statements.push(`INSERT INTO gl_accounts (account_code, account_name, account_type, normal_balance, control_type, open_item_flag, active_flag, created_at, updated_at) VALUES ('${account}', '${name}', '${type}', '${normal}', '${control}', ${openItem}, 1, '${utc}', '${utc}') ${accountConflict};`);
+  }
+  for (const [code, name, event] of [['DP', '折旧计提', 'DEPRECIATION'], ['AD', '期间调整', 'PERIOD_ADJUSTMENT']]) {
+    statements.push(`INSERT INTO finance_document_types (document_type_code, document_type_name, event_type, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${event}', 1, '${utc}', '${utc}') ${docConflict};`);
+  }
+
+  // Master data: base company, ledgers, currencies and exchange rates.
+  const companyConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE name=VALUES(name)' : 'ON CONFLICT(id) DO NOTHING';
+  statements.push(`INSERT INTO companies (id, code, name, base_currency_code, active_flag, created_at, updated_at) VALUES (1, 'C001', '示例集团', 'CNY', 1, '${utc}', '${utc}') ${companyConflict};`);
+  const ledgerConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE name=VALUES(name)' : 'ON CONFLICT(id) DO NOTHING';
+  statements.push(`INSERT INTO ledgers (id, code, name, company_id, currency_code, ledger_type, active_flag, created_at, updated_at) VALUES (1, 'PRIMARY', '主账簿', 1, 'CNY', 'PRIMARY', 1, '${utc}', '${utc}') ${ledgerConflict};`);
+  statements.push(`INSERT INTO ledgers (id, code, name, company_id, currency_code, ledger_type, active_flag, created_at, updated_at) VALUES (2, 'TAX', '税务台账', 1, 'CNY', 'SECONDARY', 1, '${utc}', '${utc}') ${ledgerConflict};`);
+  const currencyConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE name=VALUES(name)' : 'ON CONFLICT(code) DO NOTHING';
+  for (const [code, name, symbol, decimals, isBase] of [['CNY', '人民币', '¥', 2, 1], ['USD', '美元', '$', 2, 0], ['EUR', '欧元', '€', 2, 0]]) {
+    statements.push(`INSERT INTO currencies (code, name, symbol, decimal_places, is_base, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${symbol}', ${decimals}, ${isBase}, 1, '${utc}', '${utc}') ${currencyConflict};`);
+  }
+  const rateConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE rate=VALUES(rate)' : 'ON CONFLICT(from_currency, to_currency, effective_date) DO NOTHING';
+  for (const [from, to, rate] of [['USD', 'CNY', '7.200000'], ['EUR', 'CNY', '7.800000']]) {
+    statements.push(`INSERT INTO exchange_rates (from_currency, to_currency, rate, effective_date, created_by, created_at) VALUES ('${from}', '${to}', ${rate}, '${today}', 'system', '${utc}') ${rateConflict};`);
+  }
+
+  // Tax codes (output VAT posts to 2222, input VAT to 2221).
+  const taxConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE rate_percent=VALUES(rate_percent)' : 'ON CONFLICT(code) DO NOTHING';
+  for (const [code, name, taxType, rate, account] of [
+    ['VAT13', '增值税销项 13%', 'OUTPUT', 13, '2222'],
+    ['VAT9', '增值税销项 9%', 'OUTPUT', 9, '2222'],
+    ['INPUT13', '增值税进项 13%', 'INPUT', 13, '2221'],
+    ['INPUT9', '增值税进项 9%', 'INPUT', 9, '2221'],
+  ]) {
+    statements.push(`INSERT INTO tax_codes (code, name, tax_type, rate_percent, tax_account_code, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${taxType}', ${rate}, '${account}', 1, '${utc}', '${utc}') ${taxConflict};`);
+  }
+
+  // Roles and demo API users for RBAC and maker-checker approval.
+  const roleConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE permissions_json=VALUES(permissions_json)' : 'ON CONFLICT(code) DO NOTHING';
+  const roles = [
+    ['ADMIN', '系统管理员', ['*']],
+    ['ACCOUNTANT', '财务会计', ['finance:*', 'report:*', 'cash:*', 'platform:read']],
+    ['WAREHOUSE', '仓储主管', ['warehouse:*', 'inventory:*', 'report:read']],
+    ['PLANNER', '计划与生产', ['mrp:*', 'production:*', 'warehouse:read', 'report:read']],
+    ['AUDITOR', '审计员', ['report:*', 'platform:read', 'audit:read']],
+  ];
+  for (const [code, name, permissions] of roles) {
+    statements.push(`INSERT INTO roles (code, name, permissions_json, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', ${quote(JSON.stringify(permissions))}, 1, '${utc}', '${utc}') ${roleConflict};`);
+  }
+  const userConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE role_code=VALUES(role_code)' : 'ON CONFLICT(username) DO NOTHING';
+  for (const [username, displayName, role, token] of [
+    ['admin', '系统管理员', 'ADMIN', 'adm-token-v060'],
+    ['accountant', '财务会计', 'ACCOUNTANT', 'acc-token-v060'],
+    ['warehouse', '仓储主管', 'WAREHOUSE', 'wh-token-v060'],
+    ['planner', '计划员', 'PLANNER', 'pln-token-v060'],
+    ['auditor', '审计员', 'AUDITOR', 'aud-token-v060'],
+  ]) {
+    statements.push(`INSERT INTO app_users (username, display_name, role_code, api_token, active_flag, created_at, updated_at) VALUES ('${username}', '${displayName}', '${role}', '${token}', 1, '${utc}', '${utc}') ${userConflict};`);
+  }
+  return statements;
 }
 
 function configurationSqlV5(client) {
@@ -206,19 +316,19 @@ async function output(client) {
   const dir = join(root, client);
   await mkdir(join(dir, 'migrations'), { recursive: true });
   const schema = schemaFor(client, CURRENT_VERSION);
-  const v6Schema = schemaFor(client, 'V006', 'V006').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
-  const v6Alter = columnAdditions.V006.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
+  const v7Schema = schemaFor(client, 'V007', 'V007').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
+  const v7Alter = columnAdditions.V007.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
   const seedDict = dictionarySql(client);
   const demo = demoSql(client);
   const config = configurationSql(client);
   const v3Defaults = v3ItemDefaultsSql();
   const insertVersion = (version) => `INSERT INTO schema_migrations (version, applied_at) VALUES ('${version}', '${utc}') ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE version=VALUES(version)' : 'ON CONFLICT(version) DO NOTHING'};`;
-  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n${insertVersion('V006')}\n`, 'utf8');
+  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n${insertVersion('V006')}\n${insertVersion('V007')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-dict.sql'), `${seedDict.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-demo.sql'), `${demo.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-config.sql'), `${config.join('\n')}\n`, 'utf8');
-  // Published migrations V001-V005 are immutable and intentionally not regenerated; only the new V006 is emitted.
-  await writeFile(join(dir, 'migrations', 'V006__review_fixes.sql'), `${v6Alter.join('\n')}\n${v6Schema.join('\n')}\n${insertVersion('V006')}\n`, 'utf8');
+  // Published migrations V001-V006 are immutable and intentionally not regenerated; only the new V007 is emitted.
+  await writeFile(join(dir, 'migrations', 'V007__warehouse_shopfloor_mrp.sql'), `${v7Alter.join('\n')}\n${v7Schema.join('\n')}\n${insertVersion('V007')}\n`, 'utf8');
 }
 
 await Promise.all(['sqlite', 'mysql'].map(output));

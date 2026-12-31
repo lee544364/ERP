@@ -5,6 +5,8 @@ import { utcNow, utcDate, documentNo, moneyCents, numericSourceId, postJournal }
 import { applyInventory } from './inventory.js';
 import { createInspectionLot } from './quality.js';
 import { resolveSalesPrice, atpAtDate, getCustomerCredit } from './sales.js';
+import { consumeInventoryBatches } from './warehouse.js';
+import { ensureProductionOperations } from './production.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 
@@ -27,11 +29,22 @@ export const listMasters = async (name) => {
   return (await db.query(queries[name])).rows;
 };
 
+async function assertTaxCode(taxCodeId) {
+  const found = await db.query('SELECT id FROM tax_codes WHERE id=? AND active_flag=1', [taxCodeId]);
+  if (!found.rows.length) fail(400, 'TAX_CODE_NOT_FOUND', '税码不存在或已停用');
+}
+
 export async function createMaster(name, input) {
   const now = utcNow();
-  if (name === 'items') return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, now, now]);
-  if (name === 'customers') return insertMaster('customers', ['code', 'name', 'credit_limit_cents', 'payment_days', 'created_at', 'updated_at'], [input.code, input.name, moneyCents(input.creditLimit ?? 0), input.paymentDays ?? 30, now, now]);
-  if (name === 'suppliers') return insertMaster('suppliers', ['code', 'name', 'payment_days', 'created_at', 'updated_at'], [input.code, input.name, input.paymentDays ?? 30, now, now]);
+  if (name === 'items') return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'serial_tracked', 'source_warehouse_id', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, input.serialTracked ? 1 : 0, input.sourceWarehouseId ?? null, now, now]);
+  if (name === 'customers') {
+    if (input.taxCodeId) await assertTaxCode(input.taxCodeId);
+    return insertMaster('customers', ['code', 'name', 'credit_limit_cents', 'payment_days', 'tax_code_id', 'discount_percent', 'discount_days', 'created_at', 'updated_at'], [input.code, input.name, moneyCents(input.creditLimit ?? 0), input.paymentDays ?? 30, input.taxCodeId ?? null, input.discountPercent ?? 0, input.discountDays ?? 0, now, now]);
+  }
+  if (name === 'suppliers') {
+    if (input.taxCodeId) await assertTaxCode(input.taxCodeId);
+    return insertMaster('suppliers', ['code', 'name', 'payment_days', 'tax_code_id', 'discount_percent', 'discount_days', 'created_at', 'updated_at'], [input.code, input.name, input.paymentDays ?? 30, input.taxCodeId ?? null, input.discountPercent ?? 0, input.discountDays ?? 0, now, now]);
+  }
   if (name === 'warehouses') return insertMaster('warehouses', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
   if (name === 'boms') {
     return db.transaction(async (tx) => {
@@ -143,12 +156,19 @@ export async function createSalesOrder(input) {
       [orderNo, input.customerId, input.warehouseId, 'OPEN', orderDate, creditStatus, creditReason, now, now],
     );
     for (const line of prepared) {
-      await tx.query(
+      const insertedLine = await tx.query(
         `INSERT INTO sales_order_lines
           (order_id, item_id, ordered_quantity, shipped_quantity, returned_quantity, unit_price_cents, requested_date, confirmed_date, atp_status, atp_confirmed_quantity, price_source, created_at, updated_at)
           VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [order.insertId, line.itemId, line.quantity, line.unitPriceCents, line.requestedDate ?? null, line.confirmedDate ?? null, line.atpStatus, line.atpConfirmedQuantity, line.priceSource, now, now],
       );
+      if (line.atpConfirmedQuantity > 0.0001) {
+        await tx.query(
+          `INSERT INTO atp_reservations (sales_order_id, sales_order_line_id, item_id, warehouse_id, quantity, demand_date, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+          [order.insertId, insertedLine.insertId, line.itemId, input.warehouseId, line.atpConfirmedQuantity, line.demandDate, now, now],
+        );
+      }
     }
     return order.insertId;
   });
@@ -173,6 +193,7 @@ export async function createProductionOrderInTx(tx, input) {
   const orderNo = documentNo('MO');
   const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, due_date, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), input.dueDate ?? null, now, now]);
   await tx.query('INSERT INTO production_order_costs (production_order_id, planned_material_cents, planned_labor_cents, planned_overhead_cents, updated_at) VALUES (?, ?, ?, ?, ?)', [order.insertId, plannedMaterial, plannedLabor, plannedOverhead, now]);
+  await ensureProductionOperations(tx, { id: order.insertId, output_item_id: input.outputItemId, planned_quantity: input.quantity });
   return order.insertId;
 }
 
@@ -223,7 +244,7 @@ export async function receivePurchaseOrder(orderId, requestedLines = null, optio
   });
 }
 
-export async function deliverSalesOrder(orderId, requestedLines = null) {
+export async function deliverSalesOrder(orderId, requestedLines = null, options = {}) {
   return db.transaction(async (tx) => {
     const orders = await rows(tx, 'SELECT * FROM sales_orders WHERE id=?', [orderId]);
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '销售订单不存在');
@@ -247,9 +268,17 @@ export async function deliverSalesOrder(orderId, requestedLines = null) {
       if (delivered > outstanding + 0.0001) fail(409, 'DELIVERY_OVER_ORDER', `物料 ${line.item_id} 发货数量超过订单未发数量`);
       const balance = await rows(tx, 'SELECT average_cost_cents FROM inventory_balances WHERE item_id=? AND warehouse_id=?', [line.item_id, order.warehouse_id]);
       if (!balance.length || Number(balance[0].average_cost_cents) <= 0) fail(409, 'COST_NOT_AVAILABLE', `物料 ${line.item_id} 没有可用库存成本`);
+      // When the warehouse has batch/location records, consume them by FEFO/FIFO alongside the aggregate balance.
+      await consumeInventoryBatches(tx, { itemId: line.item_id, warehouseId: order.warehouse_id, quantity: delivered, strategy: options.strategy ?? 'FEFO', sourceType: 'SALES_DELIVERY' });
       const deliveryLine = await tx.query('INSERT INTO sales_delivery_lines (delivery_id, sales_order_line_id, item_id, delivered_quantity, unit_cost_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [delivery.insertId, line.id, line.item_id, delivered, balance[0].average_cost_cents, now]);
       await applyInventory(tx, { eventType: 'SALES_SHIPMENT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: -delivered, unitCostCents: Number(balance[0].average_cost_cents), sourceType: 'SALES_LINE', sourceId: deliveryLine.insertId, journalEventType: 'SALES_SHIPMENT', summary: `销售交付结转成本 ${order.order_no}` });
       await tx.query('UPDATE sales_order_lines SET shipped_quantity=shipped_quantity+?, updated_at=? WHERE id=?', [delivered, now, line.id]);
+      const reservation = await rows(tx, "SELECT * FROM atp_reservations WHERE sales_order_line_id=? AND status='ACTIVE'", [line.id]);
+      if (reservation.length) {
+        const remainingReserved = Math.max(0, Math.round((Number(reservation[0].quantity) - delivered) * 1000) / 1000);
+        await tx.query('UPDATE atp_reservations SET quantity=?, status=?, updated_at=? WHERE id=?',
+          [remainingReserved, remainingReserved <= 0.0001 ? 'CONSUMED' : 'ACTIVE', now, reservation[0].id]);
+      }
       deliveredQty += delivered;
     }
     const updated = await rows(tx, 'SELECT ordered_quantity, shipped_quantity FROM sales_order_lines WHERE order_id=?', [orderId]);
@@ -281,11 +310,23 @@ export async function invoiceSalesOrder(orderId, requestedLines = null) {
     const invoiceNo = documentNo('SI');
     const sourceId = numericSourceId();
     const date = utcDate();
-    const voucher = await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId, amountCents, summary: `销售发票 ${invoiceNo} / ${order.order_no}`, date, journalLines: [
-      { line_no: 1, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents },
+    const customerTax = await rows(tx, `SELECT t.id AS tax_code_id, t.rate_percent, t.tax_account_code, c.tax_code_id AS customer_tax_code_id
+      FROM customers c LEFT JOIN tax_codes t ON t.id=c.tax_code_id AND t.active_flag=1
+      WHERE c.id=?`, [order.customer_id]);
+    const taxCodeId = customerTax[0]?.tax_code_id ?? null;
+    const taxAmountCents = taxCodeId ? Math.round(amountCents * Number(customerTax[0].rate_percent ?? 0) / 100) : 0;
+    const totalCents = amountCents + taxAmountCents;
+    const journalLines = taxAmountCents > 0 ? [
+      { line_no: 1, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents: totalCents },
       { line_no: 2, account_code: '6001', account_name: '主营业务收入', side: 'CREDIT', amountCents },
-    ] });
-    const invoice = await tx.query('INSERT INTO sales_invoices (invoice_no, customer_id, sales_order_id, invoice_date, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [invoiceNo, order.customer_id, orderId, date, amountCents, voucher.id, 'POSTED', utcNow()]);
+      { line_no: 3, account_code: customerTax[0].tax_account_code || '2222', account_name: '应交税费-销项税额', side: 'CREDIT', amountCents: taxAmountCents },
+    ] : [
+      { line_no: 1, account_code: '1122', account_name: '应收账款', side: 'DEBIT', amountCents: totalCents },
+      { line_no: 2, account_code: '6001', account_name: '主营业务收入', side: 'CREDIT', amountCents: totalCents },
+    ];
+    const voucher = await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId, amountCents: totalCents, summary: `销售发票 ${invoiceNo} / ${order.order_no}`, date, journalLines });
+    const invoice = await tx.query('INSERT INTO sales_invoices (invoice_no, customer_id, sales_order_id, invoice_date, subtotal_cents, tax_rate, tax_amount_cents, tax_code_id, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [invoiceNo, order.customer_id, orderId, date, amountCents, taxCodeId ? Number(customerTax[0].rate_percent ?? 0) : 0, taxAmountCents, taxCodeId, totalCents, voucher.id, 'POSTED', utcNow()]);
     for (const requested of quantities) {
       const line = lineById.get(Number(requested.lineId));
       await tx.query('INSERT INTO sales_invoice_lines (invoice_id, sales_order_line_id, invoiced_quantity, unit_price_cents, created_at) VALUES (?, ?, ?, ?, ?)', [invoice.insertId, line.id, requested.quantity, line.unit_price_cents, utcNow()]);
@@ -293,8 +334,8 @@ export async function invoiceSalesOrder(orderId, requestedLines = null) {
     const customerRow = await rows(tx, 'SELECT payment_days FROM customers WHERE id=?', [order.customer_id]);
     const customerPaymentDays = Number(customerRow[0]?.payment_days ?? 30);
     const dueDate = new Date(`${date}T00:00:00Z`); dueDate.setUTCDate(dueDate.getUTCDate() + customerPaymentDays);
-    await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['CUSTOMER', order.customer_id, 'DR', invoice.insertId, voucher.id, 'CNY', amountCents, amountCents, dueDate.toISOString().slice(0, 10), 'OPEN', utcNow(), utcNow()]);
-    return { invoiceNo, amountCents, voucherNo: voucher.voucher_no };
+    await tx.query('INSERT INTO subledger_items (party_type, party_id, document_type_code, document_id, voucher_id, currency_code, original_amount_cents, open_amount_cents, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ['CUSTOMER', order.customer_id, 'DR', invoice.insertId, voucher.id, 'CNY', totalCents, totalCents, dueDate.toISOString().slice(0, 10), 'OPEN', utcNow(), utcNow()]);
+    return { invoiceNo, subtotalCents: amountCents, taxCents: taxAmountCents, amountCents: totalCents, voucherNo: voucher.voucher_no };
   });
 }
 
@@ -370,6 +411,13 @@ export async function completeProductionOrder(orderId, options = {}) {
     if (order.status !== 'IN_PROGRESS') fail(409, 'ORDER_NOT_EXECUTABLE', '生产订单必须先完成领料');
     const completionDate = options.date ?? utcDate();
     assertIsoDate(completionDate, 'INVALID_COMPLETION_DATE', '完工日期');
+    const operations = await rows(tx, 'SELECT * FROM production_operations WHERE production_order_id=?', [orderId]);
+    if (operations.some((operation) => operation.status === 'INSPECTION_PENDING')) {
+      fail(409, 'OPERATION_INSPECTION_PENDING', '存在待检验工序，工序检验完成前不能完工入库');
+    }
+    if (operations.some((operation) => operation.status !== 'COMPLETED' && (Number(operation.confirmed_quantity) > 0 || ['IN_PROGRESS', 'REWORK'].includes(operation.status)))) {
+      fail(409, 'OPERATIONS_INCOMPLETE', '已开始报工的工序尚未全部完成，不能完工入库');
+    }
     const costRows = await rows(tx, 'SELECT * FROM production_order_costs WHERE production_order_id=?', [orderId]);
     const costs = costRows[0];
     const outputItem = await rows(tx, 'SELECT standard_cost_cents, inspection_required FROM items WHERE id=?', [order.output_item_id]);
