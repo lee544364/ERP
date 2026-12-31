@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-31 | v0.8.0 | 仓储波次与发运跟踪、排程换型/并行机/锁定与外协结算、财务税费/折算/合并/重估减值、平台组织数据域/并行审批/字段权限、MRP 物料组/调拨批量/what-if
+
+- **变更摘要**（逐项落地 `doc/prd/v0.7.0/prd.md` 第 6 节边界条目）：
+  - **仓储**：波次创建按库位编码/有效期/批次排序写 `warehouse_tasks.pick_sequence`，释放与列表按序返回；上架任务未指定库位自动选同仓启用 `STORAGE` 库位并校验容量；包装发运生成 `shipments`（`SHP-*`、承运商、运单号），新增标记送达（404/409 校验）与运输单列表。
+  - **生产**：排程读取工艺路线 `setup_minutes`（换型时间）与 `parallel_machines`（并行机日产能），跳过 `schedule_locked` 锁定工序并提供 `lockProductionOperation`；外协收货对需检物料生成 `SUBCONTRACT_RECEIPT` 检验批入质检库存；新增外协组件退料 `SRT-*`（借 1405 / 贷 1408，冲减已发成本）、短关 `closeSubcontractOrder` 与差异结算 `settleSubcontractOrder`（借 5101 / 贷 1408 或反向）。
+  - **财务**：固定资产重估 `revalueFixedAsset`（增值 借 1601 / 贷 4001，减少先冲储备超出计 6701）与减值 `impairFixedAsset`（借 6701 / 贷 1603），折旧基数按重估原值扣减减值在剩余年限计提；`postJournal` 按公司路由 PRIMARY 账簿、`createCompany` 自动建 PRIMARY 账簿，主数据/库存/订单/报表按公司归属过滤；`getTaxReturn` 增加附加税（默认 7/3/2%）与所得税（默认 25%），`accruePeriodTaxes` 幂等计提（6403/2224、6801/2225）；`postTranslationReserve` 折算净差额入 4001（幂等）；`getCashFlowIndirect` 间接法调节表并与直接法勾稽；`getConsolidationReport` 合并报表汇总与参数化内部交易抵消。
+  - **平台**：主数据（物料/客户/供应商/仓库/BOM）增加 `company_id` 并按公司过滤；`app_users.org_unit_id` 与 `dataScope='ORG'`（继承组织公司，越权 403 `DATA_SCOPE_VIOLATION`）；字段级权限掩码（客户信用额度 `field:customers.creditLimit`、供应商税码 `field:suppliers.taxCode`）；审批并行会签/或签（`parallel_group`、`approval_mode`）、条件 JSON（`all/any` + 比较运算）、委托代理 `createApprovalDelegation/listApprovalDelegations`、超时升级 `escalateOverdueApprovals`；采购/销售订单接入审批矩阵（`approval_status`，收货/交付拦截 `ORDER_APPROVAL_PENDING/REJECTED`）。
+  - **MRP**：`item_groups` 物料组时界（优先级 物料 > 组 > 运行）；`items.forecast_consumption_days` 按物料预测消耗窗口；`item_sources` 最小发运量/发运倍数与计划外来源仓可用量截断；`STOCK_TRANSFER_DEMAND` 递归多级调拨链；`autoFirmDays` 自动 firm 与 `levelCapacity` 能力均衡；`getForecastAccuracy`（按物料月度 MAPE/准确率）；`runWhatIfScenarios`（≤10 情景 simulate 对比）。
+  - **退供应商与采购发票**：采购发票行级进项税码（税种类型与有效期校验、行税率/税额落库）；部分红冲按退供应商明细行与原发票行税率计算并写 `purchase_invoice_reversal_lines`、`red_invoice_no`、`reversal_date`；换货收货累计 `replacement_status/replacement_received_quantity`；新增供应商绩效 `getSupplierPerformance`。
+- **架构及数据**：追加 `V009__deepening_v080.sql`（SQLite/MySQL 双套，由 `schema/tables.js` 与生成器产出，不改写 V001–V008）：5 张新表（`item_groups/approval_delegations/purchase_invoice_reversal_lines/subcontract_returns/shipments`）+ 42 个既有表新增列 + 8 个索引 + 科目 `1603/2224/2225/4001/6701/6801` + 凭证类型 `CR/SV/IM/RV/ST/IT` + 映射 `SUBCONTRACT_RETURN/SUBCONTRACT_SETTLEMENT/ASSET_IMPAIRMENT` + 物料组种子 `GRP-STD/GRP-FAST`；`init.sql`/`seed-config.sql` 同步；`db.js` 迁移白名单加入 `V009`。修复 `generate.js`：`schemaFor` 生成 `CREATE TABLE` 时合并所有 `<= version` 的 `columnAdditions`（`tableBodyWithAdditions`），空库初始化即包含 V009 列。
+  - 前端：新增「深化 III（v0.8）」页面（财务与资产 / 发运·排程·外协 / MRP 组与模拟 / 审批与数据范围）；采购发票增加行税码与默认税码，退供应商红冲支持红字发票号与按行部分红冲；物料表单增加物料组与预测消耗天数，用户支持 `ORG` 数据范围，MRP 运行增加自动 firm 与能力均衡参数。
+- **文档**：新增 `doc/prd/v0.8.0/prd.md`；`doc/prd/v0.7.0/prd.md` 第 6 节添加 v0.8.0 落地更新说明（原文保留）；`review-response.md` 追加第十节；`doc/prd/erp-complete/{prd,architecture}.md`、`doc/prd/{qm,fi-co,mrp}/prd.md` 追加 v0.8.0 范围与边界；`README.md` 更新版本、功能与测试结果。
+- **测试结果**：
+  - SQLite：`npm test` 共 **116 项：115 通过、1 跳过（MySQL 集成测试默认跳过）、0 失败**。新增：`v080-workflow.test.js`（3）、`v080-purchasing.test.js`（2）、`v080-finance.test.js`（3）、`v080-platform.test.js`（3）、`v080-mrp.test.js`（3）、`v080-server.test.js`（2，真实 HTTP 服务运营/治理路由与权限/数据域/掩码）；`migration.test.js` 扩展 V001–V009 及 V009 表/列/索引/种子断言。
+  - MySQL 8.0 实机：本机 MySQL 8.0.33，重建 `erp_agent_test` 后执行 `npm run test:mysql`，`mysql.integration.test.js` **1/1 通过（0 失败，0 跳过）**，约 9.8s；覆盖 V001–V009 迁移、V009 5 表/42 列/8 索引/种子、v0.4.x–v0.7.x 回归及 v0.8.0 全部主要流程。另在 `erp_agent_upgrade_test` 验证真实 MySQL 从 v0.7.0（V001–V008，114 表、科目 32，含自定义物料）升级至 V009：版本 V001–V009、表 114 → 119（+5 新表）、科目 32 → 38（+6）、凭证类型 6、映射 3、物料组 2、8 个索引到位，自定义物料保留且 `company_id` 默认 1。
+  - 构建：`npm run build` 通过（`dist/assets/index-*.js` 约 488 kB，gzip 约 125 kB）。
+- **发布方式**：版本号 0.8.0，提交附 `v0.8.0` 标签并推送 `origin/master` 与标签。
+- **未实现/边界**：波次排序为确定性排序而非路径最优、上架自动库位仅取首个启用 `STORAGE` 库位、无装车计划/运费结算/物流轨迹接口；换型时间为固定值且无换型矩阵与任务级并行机分配、能力均衡为贪心、无委外价格条件与损耗定额；附加税/所得税无完整法定申报表/纳税调整/递延所得税、外币折算差额仅未清往来入 4001、合并报表无跨账簿/权益/未实现内部损益抵消与少数股东权益、固资无重估增值折旧追溯与减值转回、间接法营运资本按科目类型近似；`ORG` 数据域无单据级组织过滤、字段级权限仅 2 字段读取掩码、审批条件无脚本/公式引擎、订单审批仅覆盖采购/销售订单收货/交付拦截；调拨无运输能力约束与在途分桶、多级调拨无优先级冲突消解、自动 firm 无计划队列自动重排、what-if 无差异明细与敏感性分析；部分红冲无税额尾差手工调整与红字发票作废流转、换货无逐行核销与超换货拦截、供应商绩效无索赔单与授标联动；前端无登录页、审计同步写库无归档/防篡改、无备份/高可用/多租户。详见 `doc/prd/v0.8.0/prd.md` 第 6 节与 `review-response.md` 10.3。
+
 ## 2026-12-31 | v0.7.0 | 仓储自动任务与包装发运、有限产能排程与外协、外币与平行账簿、审批矩阵与公司数据域、MRP 有限产能与多来源
 
 - **变更摘要**（逐项落地 `doc/prd/v0.6.0/prd.md` 第 6 节边界条目）：

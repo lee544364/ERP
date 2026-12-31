@@ -219,8 +219,27 @@ export async function createWave(input) {
     const now = utcNow();
     const waveNo = documentNo('WAVE');
     const wave = await tx.query('INSERT INTO warehouse_waves (wave_no, status, remark, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', [waveNo, 'OPEN', input.remark ?? null, now, now]);
-    await tx.query(`UPDATE warehouse_tasks SET wave_id=?, updated_at=? WHERE id IN (${taskIds.map(() => '?').join(',')})`, [wave.insertId, now, ...taskIds]);
-    return { id: wave.insertId, waveNo, status: 'OPEN', taskCount: taskIds.length };
+    // Wave pick-sequence optimisation: tasks are ordered by the pick-path key (location code, then batch/expiry)
+    // so pickers walk the warehouse in location order instead of task creation order.
+    const locationRows = await rows(tx, `SELECT t.id,
+      COALESCE(l.code, 'ZZZ') AS location_code,
+      CASE WHEN t.expiry_date IS NULL THEN '9999-12-31' ELSE t.expiry_date END AS expiry_key,
+      COALESCE(t.batch_no, 'ZZZ') AS batch_key
+      FROM warehouse_tasks t LEFT JOIN warehouse_locations l ON l.id=COALESCE(t.from_location_id, t.to_location_id)
+      WHERE t.id IN (${taskIds.map(() => '?').join(',')})`, taskIds);
+    const keyById = new Map(locationRows.map((row) => [Number(row.id), row]));
+    const orderedTaskIds = [...taskIds].sort((left, right) => {
+      const a = keyById.get(left);
+      const b = keyById.get(right);
+      return String(a?.location_code).localeCompare(String(b?.location_code))
+        || String(a?.expiry_key).localeCompare(String(b?.expiry_key))
+        || String(a?.batch_key).localeCompare(String(b?.batch_key))
+        || left - right;
+    });
+    for (const [index, taskId] of orderedTaskIds.entries()) {
+      await tx.query('UPDATE warehouse_tasks SET wave_id=?, pick_sequence=?, updated_at=? WHERE id=?', [wave.insertId, index + 1, now, taskId]);
+    }
+    return { id: wave.insertId, waveNo, status: 'OPEN', taskCount: taskIds.length, pickSequence: orderedTaskIds };
   });
 }
 
@@ -232,13 +251,14 @@ export async function releaseWave(waveId) {
     const now = utcNow();
     const updated = await tx.query("UPDATE warehouse_waves SET status='RELEASED', updated_at=? WHERE id=? AND status='OPEN'", [now, waveId]);
     if (updated.affectedRows !== 1) fail(409, 'WAVE_NOT_OPEN', '波次状态已变化');
-    return { id: Number(waveId), waveNo: waves[0].wave_no, status: 'RELEASED' };
+    const pickList = await rows(tx, 'SELECT id, task_no, item_id, quantity, pick_sequence FROM warehouse_tasks WHERE wave_id=? ORDER BY pick_sequence, id', [waveId]);
+    return { id: Number(waveId), waveNo: waves[0].wave_no, status: 'RELEASED', pickSequence: pickList.map((task) => Number(task.id)), tasks: pickList };
   });
 }
 
 export async function listWaves() {
   const waves = (await db.query('SELECT * FROM warehouse_waves ORDER BY id DESC LIMIT 100')).rows;
-  const tasks = (await db.query(`SELECT t.*, i.code AS item_code, i.name AS item_name FROM warehouse_tasks t JOIN items i ON i.id=t.item_id WHERE t.wave_id IS NOT NULL ORDER BY t.id`)).rows;
+  const tasks = (await db.query(`SELECT t.*, i.code AS item_code, i.name AS item_name FROM warehouse_tasks t JOIN items i ON i.id=t.item_id WHERE t.wave_id IS NOT NULL ORDER BY t.pick_sequence, t.id`)).rows;
   return waves.map((wave) => {
     const own = tasks.filter((task) => Number(task.wave_id) === Number(wave.id));
     return { ...wave, task_count: own.length, completed_task_count: own.filter((task) => task.status === 'COMPLETED').length, tasks: own };
@@ -254,7 +274,13 @@ export async function completeWarehouseTask(taskId, input = {}) {
     const now = utcNow();
     let batchResult = null;
     if (task.task_type === 'PUTAWAY') {
-      const locationId = input.locationId ?? task.to_location_id;
+      let locationId = input.locationId ?? task.to_location_id;
+      if (!locationId) {
+        // Putaway strategy fallback: when no explicit target location is given pick the first active STORAGE
+        // location of the warehouse (ordered by location code) so the task stays executable.
+        const fallback = await rows(tx, "SELECT id FROM warehouse_locations WHERE warehouse_id=? AND location_type='STORAGE' AND active_flag=1 ORDER BY code, id LIMIT 1", [task.warehouse_id]);
+        locationId = fallback[0]?.id ?? null;
+      }
       if (!locationId) fail(400, 'LOCATION_REQUIRED', '上架任务必须指定目标库位');
       await assertLocation(tx, task.warehouse_id, locationId);
       const batchNo = input.batchNo ?? task.batch_no ?? documentNo('BATCH');

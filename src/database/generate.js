@@ -11,7 +11,24 @@ const monthStart = `${today.slice(0, 7)}-01`;
 const monthEndDate = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).toISOString().slice(0, 10);
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
-const CURRENT_VERSION = 'V008';
+const CURRENT_VERSION = 'V009';
+
+function tableBodyWithAdditions(name, definition, client, version) {
+  let body = client === 'sqlite' ? definition.sqlite : definition.sql;
+  for (const [columnVersion, additions] of Object.entries(columnAdditions)) {
+    if (columnVersion > version) continue;
+    for (const addition of additions) {
+      if (addition.table !== name) continue;
+      const present = new RegExp(`(?:^|[(,\\s])${addition.column}(?:\\s|,|$)`).test(body);
+      if (present) continue;
+      const columnSql = client === 'sqlite' ? addition.sqlite : addition.sql;
+      const constraintIndex = body.search(/,\s*(?:UNIQUE\s*\(|FOREIGN KEY\s*\(|PRIMARY KEY\s*\()/i);
+      if (constraintIndex === -1) body = `${body}, ${addition.column} ${columnSql}`;
+      else body = `${body.slice(0, constraintIndex)}, ${addition.column} ${columnSql}${body.slice(constraintIndex)}`;
+    }
+  }
+  return body;
+}
 
 function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
   const statements = client === 'sqlite' ? ['PRAGMA foreign_keys = ON;'] : [];
@@ -21,7 +38,7 @@ function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
   for (const [name, definition] of Object.entries(tables)) {
     const since = definition.since ?? 'V001';
     if (since > version || since < minVersion) continue;
-    const body = client === 'sqlite' ? definition.sqlite : definition.sql;
+    const body = tableBodyWithAdditions(name, definition, client, version);
     const suffix = client === 'mysql' ? ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4' : '';
     statements.push(`CREATE TABLE IF NOT EXISTS ${name} (${body})${suffix};`);
   }
@@ -79,6 +96,14 @@ function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
     ['V008', 'uniq_fx_revaluations_period', 'fx_revaluations(period_code, currency_code)', true],
     ['V008', 'idx_packages_order', 'packages(sales_order_id, status)'],
     ['V008', 'idx_purchase_invoice_reversals_invoice', 'purchase_invoice_reversals(invoice_id)'],
+    ['V009', 'idx_approval_delegations_delegate', 'approval_delegations(delegate_username, active_flag)'],
+    ['V009', 'idx_purchase_invoice_reversal_lines_reversal', 'purchase_invoice_reversal_lines(reversal_id)'],
+    ['V009', 'idx_subcontract_returns_order', 'subcontract_returns(order_id)'],
+    ['V009', 'idx_shipments_package', 'shipments(package_id)'],
+    ['V009', 'idx_vouchers_company_date', 'vouchers(company_id, voucher_date)'],
+    ['V009', 'idx_items_company', 'items(company_id)'],
+    ['V009', 'idx_purchase_orders_company', 'purchase_orders(company_id)'],
+    ['V009', 'idx_sales_orders_company', 'sales_orders(company_id)'],
   ];
   for (const [indexVersion, name, target, unique = false] of indexes) {
     if (indexVersion > version || indexVersion < minVersion) continue;
@@ -177,7 +202,7 @@ function configurationSql(client) {
   for (const [code, sender, receiver, percent] of allocationRules) {
     statements.push(`INSERT INTO cost_allocation_rules (rule_code, sender_cost_center_id, receiver_cost_center_id, allocation_basis, allocation_percent_basis_points, active_flag, created_at, updated_at) SELECT '${code}', s.id, r.id, 'AMOUNT', ${percent}, 1, '${utc}', '${utc}' FROM cost_centers s CROSS JOIN cost_centers r WHERE s.cost_center_code='${sender}' AND r.cost_center_code='${receiver}' ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE allocation_percent_basis_points=VALUES(allocation_percent_basis_points)' : 'ON CONFLICT(rule_code) DO NOTHING'};`);
   }
-  return [...statements, ...configurationSqlV3(client), ...configurationSqlV5(client), ...configurationSqlV7(client), ...configurationSqlV8(client)];
+  return [...statements, ...configurationSqlV3(client), ...configurationSqlV5(client), ...configurationSqlV7(client), ...configurationSqlV8(client), ...configurationSqlV9(client)];
 }
 
 function configurationSqlV7(client) {
@@ -305,6 +330,48 @@ function configurationSqlV8(client) {
   return statements;
 }
 
+function configurationSqlV9(client) {
+  const statements = [];
+  const accountConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE account_name=VALUES(account_name)' : 'ON CONFLICT(account_code) DO NOTHING';
+  const accounts = [
+    ['1603', '固定资产减值准备', 'ASSET', 'CREDIT', 'NONE', 0],
+    ['2224', '应交税费-附加税费', 'LIABILITY', 'CREDIT', 'NONE', 0],
+    ['4001', '资本公积-其他资本公积', 'EQUITY', 'CREDIT', 'NONE', 0],
+    ['6701', '资产减值损失', 'EXPENSE', 'DEBIT', 'NONE', 0],
+    ['2225', '应交税费-应交企业所得税', 'LIABILITY', 'CREDIT', 'NONE', 0],
+    ['6801', '所得税费用', 'EXPENSE', 'DEBIT', 'NONE', 0],
+  ];
+  for (const [account, name, type, normal, control, openItem] of accounts) {
+    statements.push(`INSERT INTO gl_accounts (account_code, account_name, account_type, normal_balance, control_type, open_item_flag, active_flag, created_at, updated_at) VALUES ('${account}', '${name}', '${type}', '${normal}', '${control}', ${openItem}, 1, '${utc}', '${utc}') ${accountConflict};`);
+  }
+  const mappingConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE account_name=VALUES(account_name)' : 'ON CONFLICT(event_type, line_no) DO NOTHING';
+  const mappings = [
+    ['SUBCONTRACT_RETURN', 1, '1405', '库存商品', 'DEBIT'], ['SUBCONTRACT_RETURN', 2, '1408', '生产成本-WIP资产', 'CREDIT'],
+    ['SUBCONTRACT_SETTLEMENT', 1, '5101', '生产订单差异', 'DEBIT'], ['SUBCONTRACT_SETTLEMENT', 2, '1408', '生产成本-WIP资产', 'CREDIT'],
+    ['ASSET_IMPAIRMENT', 1, '6701', '资产减值损失', 'DEBIT'], ['ASSET_IMPAIRMENT', 2, '1603', '固定资产减值准备', 'CREDIT'],
+  ];
+  for (const [event, line, code, name, side] of mappings) {
+    statements.push(`INSERT INTO account_mappings (event_type, line_no, account_code, account_name, side, created_at, updated_at) VALUES ('${event}', ${line}, '${code}', '${name}', '${side}', '${utc}', '${utc}') ${mappingConflict};`);
+  }
+  const docConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE document_type_name=VALUES(document_type_name)' : 'ON CONFLICT(event_type) DO NOTHING';
+  const documentTypes = [
+    ['CR', '外协退料', 'SUBCONTRACT_RETURN'],
+    ['SV', '外协差异结算', 'SUBCONTRACT_SETTLEMENT'],
+    ['IM', '资产减值', 'ASSET_IMPAIRMENT'],
+    ['RV', '资产重估', 'ASSET_REVALUATION'],
+    ['ST', '附加税计提', 'SURTAX_ACCRUAL'],
+    ['IT', '所得税计提', 'INCOME_TAX_ACCRUAL'],
+  ];
+  for (const [code, name, event] of documentTypes) {
+    statements.push(`INSERT INTO finance_document_types (document_type_code, document_type_name, event_type, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${event}', 1, '${utc}', '${utc}') ${docConflict};`);
+  }
+  for (const [code, name] of [['GRP-STD', '标准物料组'], ['GRP-FAST', '快周转物料组']]) {
+    const groupConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE name=VALUES(name)' : 'ON CONFLICT(code) DO NOTHING';
+    statements.push(`INSERT INTO item_groups (code, name, time_fence_days, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', 0, 1, '${utc}', '${utc}') ${groupConflict};`);
+  }
+  return statements;
+}
+
 function configurationSqlV5(client) {
   const statements = [];
   const accountConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE account_name=VALUES(account_name)' : 'ON CONFLICT(account_code) DO NOTHING';
@@ -358,18 +425,21 @@ async function output(client) {
   const v7Alter = columnAdditions.V007.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
   const v8Schema = schemaFor(client, 'V008', 'V008').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
   const v8Alter = columnAdditions.V008.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
+  const v9Schema = schemaFor(client, 'V009', 'V009').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
+  const v9Alter = columnAdditions.V009.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
   const seedDict = dictionarySql(client);
   const demo = demoSql(client);
   const config = configurationSql(client);
   const v3Defaults = v3ItemDefaultsSql();
   const insertVersion = (version) => `INSERT INTO schema_migrations (version, applied_at) VALUES ('${version}', '${utc}') ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE version=VALUES(version)' : 'ON CONFLICT(version) DO NOTHING'};`;
-  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n${insertVersion('V006')}\n${insertVersion('V007')}\n${insertVersion('V008')}\n`, 'utf8');
+  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n${insertVersion('V006')}\n${insertVersion('V007')}\n${insertVersion('V008')}\n${insertVersion('V009')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-dict.sql'), `${seedDict.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-demo.sql'), `${demo.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-config.sql'), `${config.join('\n')}\n`, 'utf8');
   // Published migrations V001-V007 are immutable and intentionally not regenerated; only V008 is emitted.
   await writeFile(join(dir, 'migrations', 'V007__warehouse_shopfloor_mrp.sql'), `${v7Alter.join('\n')}\n${v7Schema.join('\n')}\n${insertVersion('V007')}\n`, 'utf8');
   await writeFile(join(dir, 'migrations', 'V008__deepening_v070.sql'), `${v8Alter.join('\n')}\n${v8Schema.join('\n')}\n${insertVersion('V008')}\n`, 'utf8');
+  await writeFile(join(dir, 'migrations', 'V009__deepening_v080.sql'), `${v9Alter.join('\n')}\n${v9Schema.join('\n')}\n${insertVersion('V009')}\n`, 'utf8');
 }
 
 await Promise.all(['sqlite', 'mysql'].map(output));

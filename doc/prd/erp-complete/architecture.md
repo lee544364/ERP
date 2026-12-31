@@ -407,3 +407,10 @@ runMRP(scope, horizon, mode):
 - **V008 迁移**：11 张新表（`item_sources/approval_policies/approval_steps/ledger_rules/subcontract_orders/subcontract_order_components/subcontract_receipts/fx_revaluations/purchase_invoice_reversals/packages/package_lines`）+ 34 个既有表新增列 + 8 个索引（2 个唯一索引）+ 种子科目 `6604/2223` 与凭证类型 `FX/SU/SF/RE`、`SUBCONTRACT_ISSUE` 映射；双数据库方言同步；`db.js` 迁移白名单加入 `V008`。
 - **前端**：`main.jsx` 新增“财务深化 II”（`FinanceAdvancedPage`）与“业财深化 II”（`OperationsAdvancedPage`）页面；增强销售订单（外币/开票税码）、MRP 深化（预测版本/消耗策略/有限产能）、平台治理（用户数据域、审批策略与步骤）；`mrpTypeLabels/mrpExceptionLabels` 补充 `STOCK_TRANSFER/INSIDE_TIME_FENCE/CAPACITY_DELAYED`。
 - **未实现边界**：与 `doc/prd/v0.7.0/prd.md` 第 6 节一致（波次排序优化、CRP 优化求解、外协退货质检、外币库存/报表折算、采购多税率、并行会签、全量公司隔离、按行部分红冲等）。
+
+## 附录 D · v0.8.0 模块与数据扩展（2026-12-31）
+
+- **模块扩展**：`warehouse.js` 波次 `pick_sequence` 排序与上架自动库位；`packing.js` 运输单生成/送达/列表；`production-advanced.js` 换型时间/并行机/锁定工序、外协收货检验批、组件退料、短关与差异结算；`finance-deep.js` 固定资产重估/减值与折旧基数调整；`finance-advanced.js` 附加税/所得税申报与幂等计提、外币折算差额、间接法现金流量表、合并报表；`platform.js` `ORG` 数据域、字段级权限掩码、审批并行组/条件/委托/超时升级、`createCompany` 自动建 PRIMARY 账簿；`mrp.js` 物料组时界、按物料预测窗口、调拨批量与来源可用量、多级调拨链、自动 firm、能力均衡、预测准确度、多情景 what-if；`purchasing.js` 采购行级进项税与税码校验、部分红冲/红字发票号、换货收货状态、供应商绩效；`operations.js` 订单审批矩阵接入与主数据公司归属；`accounting.js` 按公司路由 PRIMARY 账簿。
+- **V009 迁移**：5 张新表（`item_groups/approval_delegations/purchase_invoice_reversal_lines/subcontract_returns/shipments`）+ 42 个既有表新增列 + 8 个索引 + 种子科目 `1603/2224/2225/4001/6701/6801` 与凭证类型 `CR/SV/IM/RV/ST/IT`、映射 `SUBCONTRACT_RETURN/SUBCONTRACT_SETTLEMENT/ASSET_IMPAIRMENT`、物料组 `GRP-STD/GRP-FAST`；双数据库方言同步；`db.js` 迁移白名单加入 `V009`；`generate.js` 修复 `schemaFor` 合并 `columnAdditions` 进 `CREATE TABLE`。
+- **前端**：`main.jsx` 新增「深化 III（v0.8）」（`Deepening3Page`：财务与资产 / 发运·排程·外协 / MRP 组与模拟 / 审批与数据范围）；采购发票增加行税码与默认税码，退供应商红冲支持红字发票号与按行部分红冲；物料表单增加物料组与预测消耗天数，用户支持 `ORG` 数据范围，MRP 运行增加自动 firm 与能力均衡参数。
+- **未实现边界**：与 `doc/prd/v0.8.0/prd.md` 第 6 节一致（波次路径最优、换型矩阵与任务级并行机、能力均衡优化、完整法定申报表、外币报表折算与合并折算差额、跨账簿/权益/未实现内部损益抵消、`ORG` 单据级过滤、可配置字段权限、调拨运输能力约束、what-if 敏感性分析等）。

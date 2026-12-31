@@ -40,3 +40,12 @@
 - **税码有效期与多税行**：税码 `effectiveFrom/effectiveTo` 校验与有效期检查（409 `TAX_CODE_NOT_EFFECTIVE`、400 `TAX_TYPE_MISMATCH`）；销售开票行级税码（`invoiceSalesOrder(orderId, [{lineId, quantity, taxCode}])`）支持多税率行税额与凭证；`getTaxReturn` 汇总销项（按行税码/税率）、进项（按采购发票税率）、进项转出与应纳税额。
 - **报表**：`getCashFlowStatement`（直接法，经营/投资/筹资按对方科目归集，期初期末衔接校验，账簿隔离）；`getEquityStatement`（权益科目期初/变动/期末、净利润与含损益权益合计）。测试：`finance-v070.test.js`（3 项）、`supplier-return-v070.test.js` 通过；MySQL 集成测试覆盖。
 - 仍未实现：外币库存/固定资产/报表折算与折算差额、平行账簿准则差异规则引擎与合并抵消、采购发票行级多税率、纳税申报表格式/附加税/所得税、现金流量表间接法、固定资产重估/减值、合并报表。详见 `doc/prd/v0.7.0/prd.md` §6。
+
+## v0.8.0 扩展（2026-12-31）
+
+- **固定资产重估与减值**：`revalueFixedAsset`（增值 借 1601 / 贷 4001，减少先冲 4001 储备超出计 6701）、`impairFixedAsset`（借 6701 / 贷 1603，超账面 409），折旧基数按 `revalued_cost_cents - impairment_cents` 在剩余年限计提；路由 `POST /api/finance/fixed-assets/:id/revalue|impair`。
+- **公司账簿路由**：`postJournal` 按 `companyId` 路由 PRIMARY 账簿；`createCompany` 自动建 PRIMARY 账簿；主数据/库存/订单/报表按公司归属过滤。
+- **附加税与所得税**：`getTaxReturn` 增加 `surtax`（默认 7/3/2%）与 `incomeTax`（默认 25%）；`accruePeriodTaxes` 幂等计提 借 6403 / 贷 2224 与 借 6801 / 贷 2225。
+- **外币折算差额与间接法现金流**：`postTranslationReserve` 将未清外币往来折算净差额过账 4001（幂等）；`getCashFlowIndirect` 从净利润调节营运资本变动并与直接法勾稽（`reconciles`）。
+- **合并报表**：`getConsolidationReport` 按公司汇总并支持内部应收/应付/收入/费用参数化抵消。
+- 测试：`v080-finance.test.js`（3 项）、`v080-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：完整法定申报表/纳税调整/递延所得税、外币报表折算与合并折算差额、跨账簿/权益/未实现内部损益抵消与少数股东权益、重估增值折旧追溯与减值转回、间接法 EQC 细分。详见 `doc/prd/v0.8.0/prd.md` §6。

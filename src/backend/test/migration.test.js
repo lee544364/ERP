@@ -21,7 +21,7 @@ test('V001 database upgrades to latest schema without losing transactions and se
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -130,6 +130,48 @@ test('V001 database upgrades to latest schema without losing transactions and se
     assert.ok(Number(v8Mapping.rows[0].count) >= 2);
     const v8Ledgers = await db.query('SELECT COUNT(*) AS count FROM ledgers');
     assert.ok(Number(v8Ledgers.rows[0].count) >= 2);
+
+    // ---- V009 (v0.8.0): 5 new tables, 42 new columns, 8 indexes, accounts, voucher types and mappings ----
+    const v9Tables = await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('item_groups','approval_delegations','purchase_invoice_reversal_lines','subcontract_returns','shipments') ORDER BY name");
+    assert.equal(v9Tables.rows.length, 5);
+    const v9Columns = [
+      ['warehouse_tasks', ['pick_sequence']],
+      ['items', ['item_group_id', 'forecast_consumption_days', 'company_id']],
+      ['customers', ['company_id']],
+      ['suppliers', ['company_id']],
+      ['warehouses', ['company_id']],
+      ['bills_of_material', ['company_id']],
+      ['product_routings', ['setup_minutes', 'parallel_machines']],
+      ['production_operations', ['schedule_locked']],
+      ['subcontract_orders', ['settled_flag', 'settled_variance_cents', 'short_closed']],
+      ['subcontract_order_components', ['returned_quantity']],
+      ['subcontract_receipts', ['inspection_lot_id']],
+      ['purchase_invoice_lines', ['tax_code_id', 'tax_rate', 'tax_amount_cents', 'subtotal_cents']],
+      ['purchase_invoice_reversals', ['reversal_date', 'red_invoice_no']],
+      ['supplier_return_lines', ['reversed_quantity']],
+      ['supplier_returns', ['replacement_status', 'replacement_received_quantity']],
+      ['approval_policies', ['parallel_group', 'approval_mode', 'condition_json', 'escalate_after_hours', 'escalate_role_code']],
+      ['approval_steps', ['parallel_group', 'approval_mode', 'delegated_from', 'escalated_flag']],
+      ['app_users', ['org_unit_id']],
+      ['item_sources', ['min_transfer_quantity', 'transfer_multiple']],
+      ['purchase_orders', ['approval_status']],
+      ['sales_orders', ['approval_status']],
+      ['fixed_assets', ['impairment_cents', 'revaluation_reserve_cents', 'revalued_cost_cents']],
+    ];
+    for (const [table, columns] of v9Columns) {
+      const actual = (await db.query(`PRAGMA table_info(${table})`)).rows.map((row) => row.name);
+      for (const column of columns) assert.ok(actual.includes(column), `缺少 V009 列 ${table}.${column}`);
+    }
+    const v9Indexes = await db.query("SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN ('idx_approval_delegations_delegate','idx_purchase_invoice_reversal_lines_reversal','idx_subcontract_returns_order','idx_shipments_package','idx_vouchers_company_date','idx_items_company','idx_purchase_orders_company','idx_sales_orders_company') ORDER BY name");
+    assert.equal(v9Indexes.rows.length, 8);
+    const v9Accounts = await db.query("SELECT COUNT(*) AS count FROM gl_accounts WHERE account_code IN ('1603','2224','4001','6701','2225','6801')");
+    assert.equal(Number(v9Accounts.rows[0].count), 6);
+    const v9DocTypes = await db.query("SELECT COUNT(*) AS count FROM finance_document_types WHERE document_type_code IN ('CR','SV','IM','RV','ST','IT')");
+    assert.equal(Number(v9DocTypes.rows[0].count), 6);
+    const v9Mappings = await db.query("SELECT COUNT(DISTINCT event_type) AS count FROM account_mappings WHERE event_type IN ('SUBCONTRACT_RETURN','SUBCONTRACT_SETTLEMENT','ASSET_IMPAIRMENT')");
+    assert.equal(Number(v9Mappings.rows[0].count), 3);
+    const v9Groups = await db.query('SELECT COUNT(*) AS count FROM item_groups');
+    assert.ok(Number(v9Groups.rows[0].count) >= 2);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });

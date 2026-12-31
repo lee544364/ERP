@@ -4,7 +4,7 @@ import { assertIsoDate, assertNumberInRange } from './bounds.js';
 import { documentNo, moneyCents, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
 import { createPurchaseOrderInTx } from './operations.js';
 import { applyInventory, getStockBalance } from './inventory.js';
-import { resolveCurrencyRate } from './finance-deep.js';
+import { loadEffectiveTaxCode, resolveCurrencyRate } from './finance-deep.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 const roundQuantity = (value) => Math.round(Number(value) * 1000) / 1000;
@@ -17,7 +17,7 @@ function addDays(date, days) {
   return value.toISOString().slice(0, 10);
 }
 
-async function computeInvoiceDraft(tx, { purchaseOrderId, lines }) {
+async function computeInvoiceDraft(tx, { purchaseOrderId, lines, taxCode = null, invoiceDate = utcDate() }) {
   const orders = await rows(tx, 'SELECT * FROM purchase_orders WHERE id=?', [purchaseOrderId]);
   if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
   const order = orders[0];
@@ -47,9 +47,25 @@ async function computeInvoiceDraft(tx, { purchaseOrderId, lines }) {
     }
     const lineSubtotal = Math.round(quantity * unitPriceCents);
     const lineReceived = Math.round(quantity * poUnitPriceCents);
+    // Line-level input VAT tax code: validated for tax type (INPUT) and effective date on the invoice date.
+    const lineTaxCodeValue = item.taxCode ?? taxCode ?? null;
+    let lineTaxCodeId = null;
+    let lineTaxCode = null;
+    let lineTaxRate = null;
+    if (lineTaxCodeValue !== null && lineTaxCodeValue !== undefined && lineTaxCodeValue !== '') {
+      const loaded = await loadEffectiveTaxCode(tx, { taxCodeCode: String(lineTaxCodeValue), date: invoiceDate, taxType: 'INPUT', label: '进项税码' });
+      lineTaxCodeId = Number(loaded.id);
+      lineTaxCode = loaded.code;
+      lineTaxRate = Number(loaded.rate_percent);
+    }
     subtotalCents += lineSubtotal;
     receivedValueCents += lineReceived;
-    computed.push({ lineId: Number(line.id), itemId: Number(line.item_id), quantity, unitPriceCents, poUnitPriceCents, subtotalCents: lineSubtotal, receivedValueCents: lineReceived, varianceCents: lineSubtotal - lineReceived });
+    computed.push({
+      lineId: Number(line.id), itemId: Number(line.item_id), quantity, unitPriceCents, poUnitPriceCents,
+      subtotalCents: lineSubtotal, receivedValueCents: lineReceived, varianceCents: lineSubtotal - lineReceived,
+      taxCodeId: lineTaxCodeId, taxCode: lineTaxCode, taxRate: lineTaxRate,
+      taxAmountCents: lineTaxRate === null ? null : Math.round(lineSubtotal * lineTaxRate / 100),
+    });
   }
   return { order, lines: computed, subtotalCents, receivedValueCents, varianceCents: subtotalCents - receivedValueCents };
 }
@@ -67,7 +83,7 @@ async function postPurchaseInvoiceInTx(tx, { order, lines, subtotalCents, receiv
   const foreignAmountCents = currency.currencyCode === 'CNY' ? amountCents : Math.round(amountCents / currency.exchangeRate);
   const voucher = await postJournal(tx, {
     eventType: 'PURCHASE_INVOICE', sourceType: 'PURCHASE_INVOICE', sourceId: numericSourceId(), amountCents,
-    summary: `采购发票 ${invoiceNo} / ${order.order_no}`, date: invoiceDate, journalLines,
+    summary: `采购发票 ${invoiceNo} / ${order.order_no}`, date: invoiceDate, journalLines, companyId: order.company_id ?? 1,
   });
   const now = utcNow();
   const invoice = await tx.query(
@@ -77,7 +93,10 @@ async function postPurchaseInvoiceInTx(tx, { order, lines, subtotalCents, receiv
     [invoiceNo, order.supplier_id, order.id, supplierInvoiceNo, invoiceDate, subtotalCents, taxRate, taxAmountCents, varianceCents, currency.currencyCode, currency.exchangeRate, foreignAmountCents, amountCents, voucher.id, 'POSTED', now],
   );
   for (const line of lines) {
-    await tx.query('INSERT INTO purchase_invoice_lines (invoice_id, purchase_order_line_id, invoiced_quantity, unit_price_cents, receipt_value_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [invoice.insertId, line.lineId, line.quantity, line.unitPriceCents, line.receivedValueCents, now]);
+    await tx.query(
+      'INSERT INTO purchase_invoice_lines (invoice_id, purchase_order_line_id, invoiced_quantity, unit_price_cents, receipt_value_cents, tax_code_id, tax_rate, tax_amount_cents, subtotal_cents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [invoice.insertId, line.lineId, line.quantity, line.unitPriceCents, line.receivedValueCents, line.taxCodeId ?? null, line.effectiveTaxRate ?? line.taxRate ?? 0, line.effectiveTaxAmountCents ?? line.taxAmountCents ?? 0, line.subtotalCents ?? Math.round(line.quantity * line.unitPriceCents), now],
+    );
   }
   const supplier = await rows(tx, 'SELECT payment_days FROM suppliers WHERE id=?', [order.supplier_id]);
   const dueDate = addDays(invoiceDate, Number(supplier[0]?.payment_days ?? 30));
@@ -98,7 +117,9 @@ export async function createPurchaseInvoice(input) {
     const supplierInvoiceNo = trimmedInvoiceNo || documentNo('SINV');
     const invoiceDate = input.invoiceDate ?? utcDate();
     assertIsoDate(invoiceDate, 'INVALID_INVOICE_DATE', '发票日期');
-    const taxRate = assertNumberInRange(input.taxRate === undefined ? 0 : input.taxRate, { min: 0, max: 100, code: 'INVALID_TAX_RATE', label: '发票税率' });
+    if (input.taxCode !== undefined && input.taxCode !== null && typeof input.taxCode !== 'string') fail(400, 'INVALID_TAX_CODE', '税码必须是文本');
+    const taxCode = typeof input.taxCode === 'string' && input.taxCode.trim() ? input.taxCode.trim() : null;
+    const numericTaxRate = assertNumberInRange(input.taxRate === undefined ? 0 : input.taxRate, { min: 0, max: 100, code: 'INVALID_TAX_RATE', label: '发票税率' });
     const tolerancePercent = assertNumberInRange(
       input.tolerancePercent === undefined ? DEFAULT_PRICE_TOLERANCE_PERCENT : input.tolerancePercent,
       { min: 0, max: 100, code: 'INVALID_TOLERANCE_PERCENT', label: '价差容差百分比' },
@@ -113,8 +134,28 @@ export async function createPurchaseInvoice(input) {
     if (duplicate.length) fail(409, 'DUPLICATE_SUPPLIER_INVOICE', `供应商发票号 ${supplierInvoiceNo} 已过账，不能重复入账`);
     const holdDuplicate = await rows(tx, `SELECT id FROM purchase_invoice_holds WHERE supplier_id=? AND supplier_invoice_no=? AND status='FROZEN'${lockClause()}`, [orderRows[0].supplier_id, supplierInvoiceNo]);
     if (holdDuplicate.length) fail(409, 'DUPLICATE_SUPPLIER_INVOICE', `供应商发票号 ${supplierInvoiceNo} 已在冻结待审批队列中`);
-    const draft = await computeInvoiceDraft(tx, { purchaseOrderId: input.purchaseOrderId, lines: input.lines });
-    const taxAmountCents = Math.round(draft.subtotalCents * taxRate / 100);
+    const draft = await computeInvoiceDraft(tx, { purchaseOrderId: input.purchaseOrderId, lines: input.lines, taxCode, invoiceDate });
+    const usesTaxCode = Boolean(taxCode) || draft.lines.some((line) => line.taxCode !== null);
+    let taxAmountCents;
+    let taxRate;
+    if (usesTaxCode) {
+      const rates = new Set();
+      for (const line of draft.lines) {
+        const rate = line.taxRate === null ? numericTaxRate : line.taxRate;
+        line.effectiveTaxRate = rate;
+        line.effectiveTaxAmountCents = line.taxAmountCents === null ? Math.round(line.subtotalCents * rate / 100) : line.taxAmountCents;
+        rates.add(Number(rate));
+      }
+      taxAmountCents = draft.lines.reduce((sum, line) => sum + line.effectiveTaxAmountCents, 0);
+      taxRate = rates.size === 1 ? [...rates][0] : 0;
+    } else {
+      taxRate = numericTaxRate;
+      taxAmountCents = Math.round(draft.subtotalCents * taxRate / 100);
+      for (const line of draft.lines) {
+        line.effectiveTaxRate = taxRate;
+        line.effectiveTaxAmountCents = 0;
+      }
+    }
     const amountCents = draft.subtotalCents + taxAmountCents;
     const overTolerance = draft.lines.filter((line) => {
       if (line.varianceCents === 0) return false;
@@ -466,7 +507,7 @@ export async function createSupplierReturn(input) {
       });
       const replacementOrder = (await rows(tx, 'SELECT order_no FROM purchase_orders WHERE id=?', [replacementOrderId]))[0];
       replacementOrderNo = replacementOrder?.order_no ?? null;
-      await tx.query('UPDATE supplier_returns SET replacement_order_id=? WHERE id=?', [replacementOrderId, header.insertId]);
+      await tx.query("UPDATE supplier_returns SET replacement_order_id=?, replacement_status='PENDING' WHERE id=?", [replacementOrderId, header.insertId]);
     }
     return { id: Number(header.insertId), returnNo, supplierId: Number(input.supplierId), warehouseId: Number(input.warehouseId), inspectionLotId: input.inspectionLotId ?? null, returnDate, status: 'POSTED', totalCostCents, voucherId, purchaseInvoiceId, replacementOrderId, replacementOrderNo, lines };
   });
@@ -482,8 +523,12 @@ export async function reverseSupplierReturnInvoice(returnId, input = {}) {
     if (!returns.length) fail(404, 'SUPPLIER_RETURN_NOT_FOUND', '退供应商单不存在');
     const record = returns[0];
     if (record.status !== 'POSTED') fail(409, 'SUPPLIER_RETURN_NOT_POSTED', '只有已过账的退供应商单可以红冲');
-    const existing = await rows(tx, 'SELECT id, reversal_no FROM purchase_invoice_reversals WHERE return_id=?', [returnId]);
-    if (existing.length) fail(409, 'SUPPLIER_RETURN_ALREADY_REVERSED', `退供应商单已红冲（红字发票 ${existing[0].reversal_no}）`);
+    const returnLines = await rows(tx, 'SELECT * FROM supplier_return_lines WHERE return_id=? ORDER BY id', [returnId]);
+    if (!returnLines.length) fail(409, 'RETURN_AMOUNT_ZERO', '退供应商单没有明细');
+    const remainingOf = (line) => roundQuantity(Number(line.quantity) - Number(line.reversed_quantity ?? 0));
+    const existing = await rows(tx, 'SELECT id, reversal_no FROM purchase_invoice_reversals WHERE return_id=? ORDER BY id', [returnId]);
+    const remainingTotal = roundQuantity(returnLines.reduce((sum, line) => sum + remainingOf(line), 0));
+    if (!(remainingTotal > EPSILON)) fail(409, 'SUPPLIER_RETURN_ALREADY_REVERSED', `退供应商单已全额红冲（红字发票 ${existing[0]?.reversal_no ?? ''}）`);
     const invoiceId = input.purchaseInvoiceId ?? record.purchase_invoice_id;
     if (!invoiceId) fail(400, 'PURCHASE_INVOICE_REQUIRED', '红冲必须指定采购发票');
     const invoices = await rows(tx, `SELECT * FROM purchase_invoices WHERE id=?${lockClause()}`, [invoiceId]);
@@ -492,14 +537,61 @@ export async function reverseSupplierReturnInvoice(returnId, input = {}) {
     if (Number(invoice.supplier_id) !== Number(record.supplier_id)) fail(400, 'INVOICE_SUPPLIER_MISMATCH', '采购发票供应商与退货供应商不一致');
     if (invoice.status !== 'POSTED') fail(409, 'PURCHASE_INVOICE_NOT_POSTED', '采购发票未过账，不能红冲');
     const prior = await rows(tx, 'SELECT COALESCE(SUM(amount_cents),0) AS amount FROM purchase_invoice_reversals WHERE invoice_id=?', [invoice.id]);
-    const subtotalCents = Number(record.total_cost_cents);
+    const headerTaxRate = Number(invoice.tax_rate ?? 0);
+    // Multi-rate invoices carry the rate on each invoice line while the header tax_rate is 0; resolve the
+    // original line rate per item so red-letter reversals reproduce the exact input VAT to transfer out.
+    const invoiceLineRates = new Map();
+    for (const invoiceLine of await rows(tx, `SELECT pol.item_id, pil.tax_rate FROM purchase_invoice_lines pil
+      JOIN purchase_order_lines pol ON pol.id=pil.purchase_order_line_id WHERE pil.invoice_id=? ORDER BY pil.id`, [invoice.id])) {
+      const rate = Number(invoiceLine.tax_rate ?? 0);
+      const itemKey = Number(invoiceLine.item_id);
+      if (rate > 0 && !invoiceLineRates.has(itemKey)) invoiceLineRates.set(itemKey, rate);
+    }
+    const requestedLines = Array.isArray(input.lines) && input.lines.length ? input.lines : null;
+    const lineById = new Map(returnLines.map((line) => [Number(line.id), line]));
+    const plan = [];
+    if (requestedLines) {
+      for (const requested of requestedLines) {
+        const requestedLineId = requested.supplierReturnLineId ?? requested.lineId;
+        let target = null;
+        if (requestedLineId !== undefined && requestedLineId !== null) {
+          target = lineById.get(Number(requestedLineId));
+          if (!target) fail(400, 'RETURN_LINE_NOT_FOUND', '退供应商明细行不存在或不属于该退货单');
+        } else if (requested.itemId !== undefined && requested.itemId !== null) {
+          target = returnLines.find((line) => Number(line.item_id) === Number(requested.itemId)
+            && roundQuantity(remainingOf(line) - plan.filter((entry) => Number(entry.line.id) === Number(line.id)).reduce((sum, entry) => sum + entry.quantity, 0)) > EPSILON);
+          if (!target) fail(400, 'RETURN_LINE_NOT_FOUND', '退供应商明细行不存在或不属于该退货单');
+        } else {
+          fail(400, 'RETURN_LINE_REQUIRED', '部分红冲必须指定退供应商明细行');
+        }
+        const alreadyPlanned = plan.filter((entry) => Number(entry.line.id) === Number(target.id)).reduce((sum, entry) => sum + entry.quantity, 0);
+        const available = roundQuantity(remainingOf(target) - alreadyPlanned);
+        const quantity = roundQuantity(requested.quantity);
+        if (!(quantity > 0)) fail(400, 'INVALID_QUANTITY', '红冲数量必须大于零');
+        if (quantity > available + EPSILON) fail(409, 'REVERSAL_OVER_RETURN_LINE', `红冲数量超过该退货行可红冲数量（剩余 ${available}）`);
+        plan.push({ line: target, quantity });
+      }
+    } else {
+      for (const line of returnLines) {
+        const quantity = remainingOf(line);
+        if (quantity > EPSILON) plan.push({ line, quantity });
+      }
+    }
+    const computed = plan.map(({ line, quantity }) => {
+      const lineSubtotal = Math.round(quantity * Number(line.unit_cost_cents));
+      const lineTaxRate = invoiceLineRates.get(Number(line.item_id)) ?? headerTaxRate;
+      const lineTax = Math.round(lineSubtotal * lineTaxRate / 100);
+      return { line, quantity, subtotalCents: lineSubtotal, taxCents: lineTax, amountCents: lineSubtotal + lineTax };
+    });
+    const subtotalCents = computed.reduce((sum, entry) => sum + entry.subtotalCents, 0);
     if (!(subtotalCents > 0)) fail(409, 'RETURN_AMOUNT_ZERO', '退供应商金额为零，无需红冲');
-    const taxRate = Number(invoice.tax_rate ?? 0);
-    const taxCents = Math.round(subtotalCents * taxRate / 100);
+    const taxCents = computed.reduce((sum, entry) => sum + entry.taxCents, 0);
     const amountCents = subtotalCents + taxCents;
     if (Number(prior[0].amount) + amountCents > Number(invoice.amount_cents) + 0.0001) {
       fail(409, 'REVERSAL_OVER_INVOICE', '红冲金额超过采购发票金额');
     }
+    const redInvoiceNo = input.redInvoiceNo === undefined || input.redInvoiceNo === null ? null : String(input.redInvoiceNo).trim();
+    if (redInvoiceNo && redInvoiceNo.length > 64) fail(400, 'INVALID_RED_INVOICE_NO', '红字发票号长度不能超过 64 个字符');
     const reversalNo = documentNo('PR');
     const reversalDate = input.reversalDate ?? utcDate();
     assertIsoDate(reversalDate, 'INVALID_REVERSAL_DATE', '红冲日期');
@@ -510,13 +602,20 @@ export async function reverseSupplierReturnInvoice(returnId, input = {}) {
     if (taxCents > 0) journalLines.push({ line_no: 3, account_code: '2223', account_name: '应交税费-进项税额转出', side: 'CREDIT', amountCents: taxCents });
     const voucher = await postJournal(tx, {
       eventType: 'PURCHASE_RETURN_TAX', sourceType: 'PURCHASE_INVOICE_REVERSAL', sourceId: numericSourceId(), amountCents,
-      summary: `退供应商红冲 ${reversalNo} / 发票 ${invoice.invoice_no}`, date: reversalDate, journalLines,
+      summary: `退供应商红冲 ${reversalNo} / 发票 ${invoice.invoice_no}${redInvoiceNo ? ` / 红字发票 ${redInvoiceNo}` : ''}`, date: reversalDate, journalLines,
     });
     const now = utcNow();
     const insertion = await tx.query(
-      'INSERT INTO purchase_invoice_reversals (reversal_no, invoice_id, return_id, subtotal_cents, tax_cents, amount_cents, voucher_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [reversalNo, invoice.id, record.id, subtotalCents, taxCents, amountCents, voucher.id, now],
+      'INSERT INTO purchase_invoice_reversals (reversal_no, invoice_id, return_id, subtotal_cents, tax_cents, amount_cents, voucher_id, reversal_date, red_invoice_no, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [reversalNo, invoice.id, record.id, subtotalCents, taxCents, amountCents, voucher.id, reversalDate, redInvoiceNo, now],
     );
+    for (const entry of computed) {
+      await tx.query(
+        'INSERT INTO purchase_invoice_reversal_lines (reversal_id, supplier_return_line_id, quantity, subtotal_cents, tax_cents, amount_cents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [insertion.insertId, entry.line.id, entry.quantity, entry.subtotalCents, entry.taxCents, entry.amountCents, now],
+      );
+      await tx.query('UPDATE supplier_return_lines SET reversed_quantity=reversed_quantity+? WHERE id=?', [entry.quantity, entry.line.id]);
+    }
     const subledgers = await rows(tx, `SELECT * FROM subledger_items WHERE party_type='SUPPLIER' AND document_type_code='KR' AND document_id=?${lockClause()}`, [invoice.id]);
     let subledgerOpenCents = null;
     if (subledgers.length) {
@@ -526,7 +625,15 @@ export async function reverseSupplierReturnInvoice(returnId, input = {}) {
       subledgerOpenCents = nextOpen;
     }
     await tx.query('UPDATE supplier_returns SET purchase_invoice_id=? WHERE id=?', [invoice.id, record.id]);
-    return { reversalId: Number(insertion.insertId), reversalNo, invoiceId: Number(invoice.id), invoiceNo: invoice.invoice_no, returnId: Number(record.id), returnNo: record.return_no, subtotalCents, taxCents, amountCents, voucherNo: voucher.voucher_no, subledgerOpenCents, reversalDate };
+    const reversedQuantity = computed.reduce((sum, entry) => sum + entry.quantity, 0);
+    return {
+      reversalId: Number(insertion.insertId), reversalNo, invoiceId: Number(invoice.id), invoiceNo: invoice.invoice_no,
+      returnId: Number(record.id), returnNo: record.return_no, subtotalCents, taxCents, amountCents,
+      voucherNo: voucher.voucher_no, subledgerOpenCents, reversalDate, redInvoiceNo,
+      lines: computed.map((entry) => ({ returnLineId: Number(entry.line.id), itemId: Number(entry.line.item_id), quantity: entry.quantity, subtotalCents: entry.subtotalCents, taxCents: entry.taxCents, amountCents: entry.amountCents })),
+      fullyReversed: roundQuantity(remainingTotal - reversedQuantity) <= EPSILON,
+      remainingQuantity: roundQuantity(remainingTotal - reversedQuantity),
+    };
   });
 }
 
@@ -542,4 +649,64 @@ export async function listSupplierReturns() {
     LEFT JOIN inspection_lots l ON l.id=r.inspection_lot_id ORDER BY r.id DESC LIMIT 200`)).rows;
   const lines = (await db.query(`SELECT sl.*, i.code AS item_code, i.name AS item_name FROM supplier_return_lines sl JOIN items i ON i.id=sl.item_id ORDER BY sl.id`)).rows;
   return returns.map((item) => ({ ...item, lines: lines.filter((line) => Number(line.return_id) === Number(item.id)) }));
+}
+
+/**
+ * Supplier performance scorecard (V009): aggregates receipts, returns, invoice price holds, inspection rejections
+ * and invoice reversals within a date range and derives a 0-100 score plus a letter grade per supplier.
+ */
+export async function getSupplierPerformance({ from = null, to = null } = {}) {
+  const toDate = to ?? utcDate();
+  const fromDate = from ?? `${toDate.slice(0, 4)}-01-01`;
+  assertIsoDate(fromDate, 'INVALID_PERFORMANCE_RANGE', '绩效统计起始日期');
+  assertIsoDate(toDate, 'INVALID_PERFORMANCE_RANGE', '绩效统计结束日期');
+  const suppliers = (await db.query('SELECT id, code, name, active_flag FROM suppliers ORDER BY code')).rows;
+  const receipts = (await db.query(`SELECT po.supplier_id, COUNT(DISTINCT pr.id) AS receipt_count, COALESCE(SUM(prl.received_quantity * prl.unit_cost_cents), 0) AS receipt_value_cents
+    FROM purchase_receipts pr JOIN purchase_receipt_lines prl ON prl.receipt_id=pr.id JOIN purchase_orders po ON po.id=pr.purchase_order_id
+    WHERE pr.receipt_date>=? AND pr.receipt_date<=? GROUP BY po.supplier_id`, [fromDate, toDate])).rows;
+  const returns = (await db.query(`SELECT supplier_id, COUNT(*) AS return_count, COALESCE(SUM(total_cost_cents), 0) AS return_value_cents
+    FROM supplier_returns WHERE return_date>=? AND return_date<=? GROUP BY supplier_id`, [fromDate, toDate])).rows;
+  const holds = (await db.query(`SELECT supplier_id, COUNT(*) AS hold_count FROM purchase_invoice_holds
+    WHERE invoice_date>=? AND invoice_date<=? GROUP BY supplier_id`, [fromDate, toDate])).rows;
+  const rejections = (await db.query(`SELECT supplier_id, COUNT(*) AS rejection_count FROM quality_nonconformances
+    WHERE supplier_id IS NOT NULL AND disposition='RETURN_SUPPLIER' AND substr(created_at, 1, 10)>=? AND substr(created_at, 1, 10)<=? GROUP BY supplier_id`, [fromDate, toDate])).rows;
+  const invoices = (await db.query(`SELECT supplier_id, COUNT(*) AS invoice_count, COALESCE(SUM(amount_cents), 0) AS invoice_amount_cents,
+    COALESCE(SUM(CASE WHEN price_variance_cents<>0 THEN 1 ELSE 0 END), 0) AS variance_invoice_count
+    FROM purchase_invoices WHERE status='POSTED' AND invoice_date>=? AND invoice_date<=? GROUP BY supplier_id`, [fromDate, toDate])).rows;
+  const reversals = (await db.query(`SELECT s.supplier_id, COUNT(*) AS reversal_count, COALESCE(SUM(r.amount_cents), 0) AS reversal_amount_cents
+    FROM purchase_invoice_reversals r JOIN supplier_returns s ON s.id=r.return_id WHERE r.created_at>=? AND r.created_at<=? GROUP BY s.supplier_id`, [fromDate, `${toDate} 23:59:59`])).rows;
+  const bySupplier = (list) => new Map(list.map((row) => [Number(row.supplier_id), row]));
+  const receiptMap = bySupplier(receipts);
+  const returnMap = bySupplier(returns);
+  const holdMap = bySupplier(holds);
+  const rejectionMap = bySupplier(rejections);
+  const invoiceMap = bySupplier(invoices);
+  const reversalMap = bySupplier(reversals);
+  const result = suppliers.map((supplier) => {
+    const receiptValueCents = Number(receiptMap.get(Number(supplier.id))?.receipt_value_cents ?? 0);
+    const returnValueCents = Number(returnMap.get(Number(supplier.id))?.return_value_cents ?? 0);
+    const returnCount = Number(returnMap.get(Number(supplier.id))?.return_count ?? 0);
+    const holdCount = Number(holdMap.get(Number(supplier.id))?.hold_count ?? 0);
+    const rejectionCount = Number(rejectionMap.get(Number(supplier.id))?.rejection_count ?? 0);
+    const invoiceCount = Number(invoiceMap.get(Number(supplier.id))?.invoice_count ?? 0);
+    const varianceCount = Number(invoiceMap.get(Number(supplier.id))?.variance_invoice_count ?? 0);
+    const reversalCount = Number(reversalMap.get(Number(supplier.id))?.reversal_count ?? 0);
+    const returnRate = receiptValueCents > 0 ? returnValueCents / receiptValueCents : 0;
+    const qualityPenalty = Math.min(40, returnRate * 100 * 4);
+    const rejectionPenalty = Math.min(20, rejectionCount * 5);
+    const holdPenalty = Math.min(15, holdCount * 3);
+    const variancePenalty = Math.min(10, varianceCount * 2);
+    const score = Math.max(0, Math.round((100 - qualityPenalty - rejectionPenalty - holdPenalty - variancePenalty) * 10) / 10);
+    const grade = score >= 90 ? 'A' : score >= 75 ? 'B' : score >= 60 ? 'C' : 'D';
+    return {
+      supplierId: Number(supplier.id), supplierCode: supplier.code, supplierName: supplier.name, activeFlag: Number(supplier.active_flag),
+      receiptCount: Number(receiptMap.get(Number(supplier.id))?.receipt_count ?? 0), receiptValueCents,
+      returnCount, returnValueCents, returnRatePercent: Math.round(returnRate * 10000) / 100,
+      holdCount, rejectionCount, invoiceCount,
+      invoiceAmountCents: Number(invoiceMap.get(Number(supplier.id))?.invoice_amount_cents ?? 0),
+      varianceInvoiceCount: varianceCount, reversalCount,
+      score, grade,
+    };
+  }).sort((left, right) => right.score - left.score || left.supplierCode.localeCompare(right.supplierCode));
+  return { from: fromDate, to: toDate, supplierCount: result.length, suppliers: result };
 }

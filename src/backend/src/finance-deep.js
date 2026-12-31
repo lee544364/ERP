@@ -567,7 +567,8 @@ export async function runDepreciation({ periodCode = utcDate().slice(0, 7) } = {
     const entries = [];
     let totalDepreciationCents = 0;
     for (const asset of assets) {
-      const depreciable = Number(asset.acquisition_cost_cents) - Number(asset.residual_value_cents);
+      const assetCost = Number(asset.revalued_cost_cents ?? 0) > 0 ? Number(asset.revalued_cost_cents) : Number(asset.acquisition_cost_cents);
+      const depreciable = assetCost - Number(asset.residual_value_cents) - Number(asset.impairment_cents ?? 0);
       const accumulated = Number(asset.accumulated_depreciation_cents);
       const remaining = depreciable - accumulated;
       if (!(remaining > 0)) continue;
@@ -606,6 +607,91 @@ export async function disposeFixedAsset(id, input = {}) {
   });
 }
 
+/**
+ * Fixed asset revaluation (V009): restates the asset cost. Increases are credited to 4001 revaluation
+ * reserve (equity); decreases first reverse existing reserve and the excess is expensed to 6701.
+ */
+export async function revalueFixedAsset(id, input) {
+  return db.transaction(async (tx) => {
+    const assets = await rows(tx, `SELECT * FROM fixed_assets WHERE id=?${lockClause()}`, [id]);
+    if (!assets.length) fail(404, 'ASSET_NOT_FOUND', '固定资产不存在');
+    const asset = assets[0];
+    if (asset.status === 'DISPOSED') fail(409, 'ASSET_DISPOSED', '固定资产已处置，不能重估');
+    const revaluationDate = input.revaluationDate ?? utcDate();
+    assertIsoDate(revaluationDate, 'INVALID_REVALUATION_DATE', '重估日期');
+    const newCostCents = amountCents(input.revaluedCost);
+    if (!(newCostCents > 0)) fail(400, 'INVALID_REVALUED_COST', '重估后原值必须大于零');
+    const previousCostCents = Number(asset.revalued_cost_cents ?? 0) > 0 ? Number(asset.revalued_cost_cents) : Number(asset.acquisition_cost_cents);
+    const diff = newCostCents - previousCostCents;
+    if (diff === 0) fail(400, 'REVALUATION_NO_CHANGE', '重估后原值与原值相同，无需重估');
+    const existingReserve = Number(asset.revaluation_reserve_cents ?? 0);
+    let reservePartCents = 0;
+    let gainCents = 0;
+    let lossCents = 0;
+    let journalLines;
+    if (diff > 0) {
+      gainCents = diff;
+      journalLines = [
+        { line_no: 1, account_code: '1601', account_name: '固定资产', side: 'DEBIT', amountCents: diff },
+        { line_no: 2, account_code: '4001', account_name: '资本公积-其他资本公积', side: 'CREDIT', amountCents: diff },
+      ];
+    } else {
+      const decrease = -diff;
+      reservePartCents = Math.min(existingReserve, decrease);
+      lossCents = decrease - reservePartCents;
+      journalLines = [{ line_no: 1, account_code: '1601', account_name: '固定资产', side: 'CREDIT', amountCents: decrease }];
+      let lineNo = 2;
+      if (reservePartCents > 0) journalLines.push({ line_no: lineNo++, account_code: '4001', account_name: '资本公积-其他资本公积', side: 'DEBIT', amountCents: reservePartCents });
+      if (lossCents > 0) journalLines.push({ line_no: lineNo++, account_code: '6701', account_name: '资产减值损失', side: 'DEBIT', amountCents: lossCents });
+    }
+    const voucher = await postJournal(tx, {
+      eventType: 'ASSET_REVALUATION', sourceType: 'FIXED_ASSET_REVALUATION', sourceId: numericSourceId(), amountCents: Math.abs(diff),
+      summary: `固定资产重估 ${asset.asset_no}`, date: revaluationDate, journalLines, companyId: asset.company_id ?? 1,
+    });
+    const nextReserve = Math.max(0, existingReserve + diff);
+    await tx.query('UPDATE fixed_assets SET revalued_cost_cents=?, revaluation_reserve_cents=?, updated_at=? WHERE id=?',
+      [newCostCents, nextReserve, utcNow(), asset.id]);
+    return {
+      assetId: Number(asset.id), assetNo: asset.asset_no, previousCostCents, revaluedCostCents: newCostCents,
+      revaluationReserveCents: nextReserve, gainCents, lossCents, voucherId: voucher.id, voucherNo: voucher.voucher_no, revaluationDate,
+    };
+  });
+}
+
+/**
+ * Fixed asset impairment (V009): writes the carrying value down through 6701 资产减值损失 / 1603 固定资产减值准备.
+ */
+export async function impairFixedAsset(id, input) {
+  return db.transaction(async (tx) => {
+    const assets = await rows(tx, `SELECT * FROM fixed_assets WHERE id=?${lockClause()}`, [id]);
+    if (!assets.length) fail(404, 'ASSET_NOT_FOUND', '固定资产不存在');
+    const asset = assets[0];
+    if (asset.status === 'DISPOSED') fail(409, 'ASSET_DISPOSED', '固定资产已处置，不能计提减值');
+    const impairmentDate = input.impairmentDate ?? utcDate();
+    assertIsoDate(impairmentDate, 'INVALID_IMPAIRMENT_DATE', '减值日期');
+    const amount = amountCents(input.impairmentAmount);
+    if (!(amount > 0)) fail(400, 'INVALID_IMPAIRMENT_AMOUNT', '减值金额必须大于零');
+    const assetCost = Number(asset.revalued_cost_cents ?? 0) > 0 ? Number(asset.revalued_cost_cents) : Number(asset.acquisition_cost_cents);
+    const carryingCents = assetCost - Number(asset.accumulated_depreciation_cents) - Number(asset.impairment_cents ?? 0);
+    if (amount > carryingCents) fail(409, 'IMPAIRMENT_OVER_CARRYING', `减值金额不能超过资产账面价值（${(carryingCents / 100).toFixed(2)}）`);
+    const voucher = await postJournal(tx, {
+      eventType: 'ASSET_IMPAIRMENT', sourceType: 'FIXED_ASSET_IMPAIRMENT', sourceId: numericSourceId(), amountCents: amount,
+      summary: `固定资产减值 ${asset.asset_no}`, date: impairmentDate,
+      journalLines: [
+        { line_no: 1, account_code: '6701', account_name: '资产减值损失', side: 'DEBIT', amountCents: amount },
+        { line_no: 2, account_code: '1603', account_name: '固定资产减值准备', side: 'CREDIT', amountCents: amount },
+      ],
+      companyId: asset.company_id ?? 1,
+    });
+    const nextImpairment = Number(asset.impairment_cents ?? 0) + amount;
+    await tx.query('UPDATE fixed_assets SET impairment_cents=?, updated_at=? WHERE id=?', [nextImpairment, utcNow(), asset.id]);
+    return {
+      assetId: Number(asset.id), assetNo: asset.asset_no, impairmentCents: nextImpairment, impairmentChargeCents: amount,
+      carryingCents: carryingCents - amount, voucherId: voucher.id, voucherNo: voucher.voucher_no, impairmentDate,
+    };
+  });
+}
+
 // ---- Statutory reports ----------------------------------------------------------------------------------------
 
 async function periodRange(periodCode) {
@@ -614,14 +700,16 @@ async function periodRange(periodCode) {
   return { ...period[0], startDate: String(period[0].start_date).slice(0, 10), endDate: String(period[0].end_date).slice(0, 10) };
 }
 
-export async function getBalanceSheet(periodCode = utcDate().slice(0, 7), { ledgerId = null } = {}) {
+export async function getBalanceSheet(periodCode = utcDate().slice(0, 7), { ledgerId = null, companyId = null } = {}) {
   const period = await periodRange(periodCode);
-  const ledgerFilter = ledgerId ? 'AND v.ledger_id=?' : '';
-  const parameters = ledgerId ? [period.endDate, ledgerId] : [period.endDate];
+  let filter = '';
+  const parameters = [period.endDate];
+  if (ledgerId) { filter += ' AND v.ledger_id=?'; parameters.push(ledgerId); }
+  if (companyId) { filter += ' AND v.company_id=?'; parameters.push(Number(companyId)); }
   const lines = await rows(db, `SELECT vl.account_code, ga.account_name, ga.account_type, ga.normal_balance,
     SUM(vl.debit_cents) AS debit_cents, SUM(vl.credit_cents) AS credit_cents
     FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id JOIN gl_accounts ga ON ga.account_code=vl.account_code
-    WHERE v.status='POSTED' AND v.voucher_date<=? ${ledgerFilter}
+    WHERE v.status='POSTED' AND v.voucher_date<=? ${filter}
     GROUP BY vl.account_code, ga.account_name, ga.account_type, ga.normal_balance ORDER BY vl.account_code`, parameters);
   const sections = { ASSET: [], LIABILITY: [], EQUITY: [], REVENUE: [], EXPENSE: [] };
   for (const line of lines) {
@@ -644,7 +732,7 @@ export async function getBalanceSheet(periodCode = utcDate().slice(0, 7), { ledg
   const netIncomeCents = revenueTotal - expenseTotal;
   const liabilitiesAndEquityTotal = liabilityTotal + equityTotal + netIncomeCents;
   return {
-    periodCode, asOfDate: period.endDate, ledgerId: ledgerId ? Number(ledgerId) : null,
+    periodCode, asOfDate: period.endDate, ledgerId: ledgerId ? Number(ledgerId) : null, companyId: companyId ? Number(companyId) : null,
     assets: { accounts: sections.ASSET, totalCents: assetTotal },
     liabilities: { accounts: sections.LIABILITY, totalCents: liabilityTotal },
     equity: { accounts: sections.EQUITY, totalCents: equityTotal, retainedEarningsCents: netIncomeCents, totalWithNetIncomeCents: equityTotal + netIncomeCents },
@@ -654,14 +742,16 @@ export async function getBalanceSheet(periodCode = utcDate().slice(0, 7), { ledg
   };
 }
 
-export async function getIncomeStatement({ periodCode = utcDate().slice(0, 7), ledgerId = null } = {}) {
+export async function getIncomeStatement({ periodCode = utcDate().slice(0, 7), ledgerId = null, companyId = null } = {}) {
   const period = await periodRange(periodCode);
-  const ledgerFilter = ledgerId ? 'AND v.ledger_id=?' : '';
-  const parameters = ledgerId ? [period.startDate, period.endDate, ledgerId] : [period.startDate, period.endDate];
+  let filter = '';
+  const parameters = [period.startDate, period.endDate];
+  if (ledgerId) { filter += ' AND v.ledger_id=?'; parameters.push(ledgerId); }
+  if (companyId) { filter += ' AND v.company_id=?'; parameters.push(Number(companyId)); }
   const lines = await rows(db, `SELECT vl.account_code, ga.account_name, ga.account_type,
     SUM(vl.debit_cents) AS debit_cents, SUM(vl.credit_cents) AS credit_cents
     FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id JOIN gl_accounts ga ON ga.account_code=vl.account_code
-    WHERE v.status='POSTED' AND v.voucher_date>=? AND v.voucher_date<=? AND ga.account_type IN ('REVENUE','EXPENSE') ${ledgerFilter}
+    WHERE v.status='POSTED' AND v.voucher_date>=? AND v.voucher_date<=? AND ga.account_type IN ('REVENUE','EXPENSE') ${filter}
     GROUP BY vl.account_code, ga.account_name, ga.account_type ORDER BY vl.account_code`, parameters);
   const revenue = [];
   const expenses = [];
@@ -673,18 +763,21 @@ export async function getIncomeStatement({ periodCode = utcDate().slice(0, 7), l
   }
   const revenueCents = revenue.reduce((total, item) => total + item.amountCents, 0);
   const expenseCents = expenses.reduce((total, item) => total + item.amountCents, 0);
-  return { periodCode, fromDate: period.startDate, toDate: period.endDate, ledgerId: ledgerId ? Number(ledgerId) : null, revenue: { accounts: revenue, totalCents: revenueCents }, expenses: { accounts: expenses, totalCents: expenseCents }, netIncomeCents: revenueCents - expenseCents };
+  return { periodCode, fromDate: period.startDate, toDate: period.endDate, ledgerId: ledgerId ? Number(ledgerId) : null, companyId: companyId ? Number(companyId) : null, revenue: { accounts: revenue, totalCents: revenueCents }, expenses: { accounts: expenses, totalCents: expenseCents }, netIncomeCents: revenueCents - expenseCents };
 }
 
-export async function getLedgerTrialBalance({ periodCode = utcDate().slice(0, 7), ledgerId = 1 } = {}) {
+export async function getLedgerTrialBalance({ periodCode = utcDate().slice(0, 7), ledgerId = 1, companyId = null } = {}) {
   const period = await periodRange(periodCode);
   const ledgers = await rows(db, 'SELECT id, code, name FROM ledgers WHERE id=? AND active_flag=1', [ledgerId]);
   if (!ledgers.length) fail(404, 'LEDGER_NOT_FOUND', '账簿不存在或已停用');
+  let filter = '';
+  const parameters = [ledgerId, period.startDate, period.endDate];
+  if (companyId) { filter += ' AND v.company_id=?'; parameters.push(Number(companyId)); }
   const lines = await rows(db, `SELECT vl.account_code, ga.account_name, ga.normal_balance,
     SUM(vl.debit_cents) AS debit_cents, SUM(vl.credit_cents) AS credit_cents
     FROM voucher_lines vl JOIN vouchers v ON v.id=vl.voucher_id JOIN gl_accounts ga ON ga.account_code=vl.account_code
-    WHERE v.status='POSTED' AND v.ledger_id=? AND v.voucher_date>=? AND v.voucher_date<=?
-    GROUP BY vl.account_code, ga.account_name, ga.normal_balance ORDER BY vl.account_code`, [ledgerId, period.startDate, period.endDate]);
+    WHERE v.status='POSTED' AND v.ledger_id=? AND v.voucher_date>=? AND v.voucher_date<=?${filter}
+    GROUP BY vl.account_code, ga.account_name, ga.normal_balance ORDER BY vl.account_code`, parameters);
   const accounts = lines.map((line) => {
     const debit = Number(line.debit_cents ?? 0);
     const credit = Number(line.credit_cents ?? 0);
@@ -693,16 +786,16 @@ export async function getLedgerTrialBalance({ periodCode = utcDate().slice(0, 7)
   });
   const debitCents = accounts.reduce((total, account) => total + account.debitCents, 0);
   const creditCents = accounts.reduce((total, account) => total + account.creditCents, 0);
-  return { periodCode, ledgerId: Number(ledgerId), ledgerCode: ledgers[0].code, ledgerName: ledgers[0].name, accounts, debitCents, creditCents, balanced: debitCents === creditCents };
+  return { periodCode, ledgerId: Number(ledgerId), companyId: companyId ? Number(companyId) : null, ledgerCode: ledgers[0].code, ledgerName: ledgers[0].name, accounts, debitCents, creditCents, balanced: debitCents === creditCents };
 }
 
-export async function getStatutoryReports({ periodCode = utcDate().slice(0, 7), ledgerId = 1 } = {}) {
+export async function getStatutoryReports({ periodCode = utcDate().slice(0, 7), ledgerId = 1, companyId = null } = {}) {
   const [balanceSheet, incomeStatement, trialBalance] = await Promise.all([
-    getBalanceSheet(periodCode, { ledgerId }),
-    getIncomeStatement({ periodCode, ledgerId }),
-    getLedgerTrialBalance({ periodCode, ledgerId }),
+    getBalanceSheet(periodCode, { ledgerId, companyId }),
+    getIncomeStatement({ periodCode, ledgerId, companyId }),
+    getLedgerTrialBalance({ periodCode, ledgerId, companyId }),
   ]);
-  return { periodCode, ledgerId: Number(ledgerId), balanceSheet, incomeStatement, trialBalance };
+  return { periodCode, ledgerId: Number(ledgerId), companyId: companyId ? Number(companyId) : null, balanceSheet, incomeStatement, trialBalance };
 }
 
 // ---- Period adjustment ----------------------------------------------------------------------------------------

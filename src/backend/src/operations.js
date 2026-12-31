@@ -8,6 +8,7 @@ import { resolveSalesPrice, atpAtDate, getCustomerCredit } from './sales.js';
 import { consumeInventoryBatches } from './warehouse.js';
 import { ensureProductionOperations } from './production.js';
 import { loadEffectiveTaxCode, resolveCurrencyRate } from './finance-deep.js';
+import { createApprovalInTx, findMatchingApprovalPolicies } from './platform.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 
@@ -16,18 +17,20 @@ async function insertMaster(table, fields, values) {
   return result.insertId;
 }
 
-export const listMasters = async (name) => {
+export const listMasters = async (name, { companyId = null } = {}) => {
   const queries = {
-    items: 'SELECT * FROM items ORDER BY code',
-    customers: 'SELECT * FROM customers ORDER BY code',
-    suppliers: 'SELECT * FROM suppliers ORDER BY code',
-    warehouses: 'SELECT * FROM warehouses ORDER BY code',
-    boms: `SELECT b.id, b.code, b.output_item_id, i.code AS output_item_code, i.name AS output_item_name, b.active_flag,
+    items: 'SELECT * FROM items',
+    customers: 'SELECT * FROM customers',
+    suppliers: 'SELECT * FROM suppliers',
+    warehouses: 'SELECT * FROM warehouses',
+    boms: `SELECT b.id, b.code, b.output_item_id, i.code AS output_item_code, i.name AS output_item_name, b.active_flag, b.company_id,
       (SELECT COUNT(*) FROM bill_of_material_lines bl WHERE bl.bom_id=b.id) AS component_count
-      FROM bills_of_material b JOIN items i ON i.id=b.output_item_id ORDER BY b.code`,
+      FROM bills_of_material b JOIN items i ON i.id=b.output_item_id`,
   };
   if (!queries[name]) fail(404, 'RESOURCE_NOT_FOUND', '主数据类型不存在');
-  return (await db.query(queries[name])).rows;
+  const filter = companyId ? ' WHERE company_id=?' : '';
+  const suffix = name === 'boms' ? ' ORDER BY b.code' : name === 'items' ? ' ORDER BY code' : ' ORDER BY code';
+  return (await db.query(`${queries[name]}${filter}${suffix}`, companyId ? [Number(companyId)] : [])).rows;
 };
 
 async function assertTaxCode(taxCodeId) {
@@ -37,16 +40,27 @@ async function assertTaxCode(taxCodeId) {
 
 export async function createMaster(name, input) {
   const now = utcNow();
-  if (name === 'items') return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'serial_tracked', 'source_warehouse_id', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, input.serialTracked ? 1 : 0, input.sourceWarehouseId ?? null, now, now]);
+  const companyId = input.companyId ? Number(input.companyId) : 1;
+  if (input.companyId) {
+    const company = await db.query('SELECT id FROM companies WHERE id=? AND active_flag=1', [companyId]);
+    if (!company.rows.length) fail(400, 'COMPANY_NOT_FOUND', '公司不存在或已停用');
+  }
+  if (name === 'items') {
+    if (input.itemGroupId) {
+      const group = await db.query('SELECT id FROM item_groups WHERE id=? AND active_flag=1', [input.itemGroupId]);
+      if (!group.rows.length) fail(400, 'ITEM_GROUP_NOT_FOUND', '物料组不存在或已停用');
+    }
+    return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'serial_tracked', 'source_warehouse_id', 'item_group_id', 'forecast_consumption_days', 'company_id', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, input.serialTracked ? 1 : 0, input.sourceWarehouseId ?? null, input.itemGroupId ?? null, input.forecastConsumptionDays ?? 0, companyId, now, now]);
+  }
   if (name === 'customers') {
     if (input.taxCodeId) await assertTaxCode(input.taxCodeId);
-    return insertMaster('customers', ['code', 'name', 'credit_limit_cents', 'payment_days', 'tax_code_id', 'discount_percent', 'discount_days', 'created_at', 'updated_at'], [input.code, input.name, moneyCents(input.creditLimit ?? 0), input.paymentDays ?? 30, input.taxCodeId ?? null, input.discountPercent ?? 0, input.discountDays ?? 0, now, now]);
+    return insertMaster('customers', ['code', 'name', 'credit_limit_cents', 'payment_days', 'tax_code_id', 'discount_percent', 'discount_days', 'company_id', 'created_at', 'updated_at'], [input.code, input.name, moneyCents(input.creditLimit ?? 0), input.paymentDays ?? 30, input.taxCodeId ?? null, input.discountPercent ?? 0, input.discountDays ?? 0, companyId, now, now]);
   }
   if (name === 'suppliers') {
     if (input.taxCodeId) await assertTaxCode(input.taxCodeId);
-    return insertMaster('suppliers', ['code', 'name', 'payment_days', 'tax_code_id', 'discount_percent', 'discount_days', 'created_at', 'updated_at'], [input.code, input.name, input.paymentDays ?? 30, input.taxCodeId ?? null, input.discountPercent ?? 0, input.discountDays ?? 0, now, now]);
+    return insertMaster('suppliers', ['code', 'name', 'payment_days', 'tax_code_id', 'discount_percent', 'discount_days', 'company_id', 'created_at', 'updated_at'], [input.code, input.name, input.paymentDays ?? 30, input.taxCodeId ?? null, input.discountPercent ?? 0, input.discountDays ?? 0, companyId, now, now]);
   }
-  if (name === 'warehouses') return insertMaster('warehouses', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
+  if (name === 'warehouses') return insertMaster('warehouses', ['code', 'name', 'company_id', 'created_at', 'updated_at'], [input.code, input.name, companyId, now, now]);
   if (name === 'boms') {
     return db.transaction(async (tx) => {
       const output = await rows(tx, 'SELECT id, item_type FROM items WHERE id=? AND active_flag=1', [input.outputItemId]);
@@ -61,7 +75,7 @@ export async function createMaster(name, input) {
       for (const itemId of componentIds) {
         if (await bomReaches(tx, itemId, input.outputItemId, new Set())) fail(400, 'BOM_CYCLE', 'BOM 不能形成循环引用');
       }
-      const bom = await tx.query('INSERT INTO bills_of_material (code, output_item_id, active_flag, created_at, updated_at) VALUES (?, ?, 1, ?, ?)', [input.code, input.outputItemId, now, now]);
+      const bom = await tx.query('INSERT INTO bills_of_material (code, output_item_id, company_id, active_flag, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)', [input.code, input.outputItemId, companyId, now, now]);
       for (const line of input.lines) await tx.query('INSERT INTO bill_of_material_lines (bom_id, component_item_id, quantity_per_unit, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', [bom.insertId, line.itemId, line.quantityPerUnit, now, now]);
       return bom.insertId;
     });
@@ -108,8 +122,30 @@ export async function createPurchaseOrderInTx(tx, input) {
   return order.insertId;
 }
 
+async function applyOrderApproval(tx, { table, requestType, orderId, orderNo, amountCents, payload = {} }) {
+  const policies = await findMatchingApprovalPolicies(tx, { requestType, amountCents, payload: { orderNo, ...payload } });
+  if (!policies.length) return null;
+  const approval = await createApprovalInTx(tx, {
+    requestType, referenceType: requestType, referenceId: orderId,
+    title: `${requestType === 'PURCHASE_ORDER' ? '采购订单' : '销售订单'} ${orderNo} 审批`,
+    amountCents, payload: { orderNo, ...payload },
+  });
+  await tx.query(`UPDATE ${table} SET approval_status='PENDING', updated_at=? WHERE id=?`, [utcNow(), orderId]);
+  return Number(approval.id);
+}
+
 export async function createPurchaseOrder(input) {
-  return db.transaction((tx) => createPurchaseOrderInTx(tx, input));
+  return db.transaction(async (tx) => {
+    const orderId = await createPurchaseOrderInTx(tx, input);
+    const order = (await rows(tx, 'SELECT order_no, company_id FROM purchase_orders WHERE id=?', [orderId]))[0];
+    const totals = await rows(tx, 'SELECT COALESCE(SUM(ordered_quantity * unit_price_cents), 1) AS amount FROM purchase_order_lines WHERE order_id=?', [orderId]);
+    await applyOrderApproval(tx, {
+      table: 'purchase_orders', requestType: 'PURCHASE_ORDER', orderId, orderNo: order?.order_no,
+      amountCents: Math.round(Number(totals[0]?.amount ?? 0)),
+      payload: { supplierId: Number(input.supplierId), warehouseId: Number(input.warehouseId), companyId: Number(order?.company_id ?? 1) },
+    });
+    return orderId;
+  });
 }
 
 export async function createSalesOrder(input) {
@@ -182,6 +218,11 @@ export async function createSalesOrder(input) {
         [documentNo('TASK'), input.warehouseId, line.itemId, line.quantity, insertedLine.insertId, now, now],
       );
     }
+    await applyOrderApproval(tx, {
+      table: 'sales_orders', requestType: 'SALES_ORDER', orderId: order.insertId, orderNo,
+      amountCents: Math.round(orderTotalCents),
+      payload: { customerId: Number(input.customerId), warehouseId: Number(input.warehouseId), companyId: Number(companyId), creditStatus },
+    });
     return order.insertId;
   });
 }
@@ -219,6 +260,8 @@ export async function receivePurchaseOrder(orderId, requestedLines = null, optio
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '采购订单不存在');
     const order = orders[0];
     if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '采购订单已完成或取消');
+    if (order.approval_status === 'PENDING') fail(409, 'ORDER_APPROVAL_PENDING', '采购订单尚未完成审批，不能收货');
+    if (order.approval_status === 'REJECTED') fail(409, 'ORDER_APPROVAL_REJECTED', '采购订单审批被驳回，不能收货');
     const receiptDate = options.date ?? utcDate();
     assertIsoDate(receiptDate, 'INVALID_RECEIPT_DATE', '收货日期');
     const lines = await rows(tx, 'SELECT * FROM purchase_order_lines WHERE order_id=? ORDER BY id', [orderId]);
@@ -258,7 +301,20 @@ export async function receivePurchaseOrder(orderId, requestedLines = null, optio
     const updatedLines = await rows(tx, 'SELECT ordered_quantity, received_quantity FROM purchase_order_lines WHERE order_id=?', [orderId]);
     const completed = updatedLines.every((line) => Number(line.received_quantity) >= Number(line.ordered_quantity) - 0.0001);
     await tx.query('UPDATE purchase_orders SET status=?, updated_at=? WHERE id=?', [completed ? 'COMPLETED' : 'PARTIAL', now, orderId]);
-    return { orderNo: order.order_no, receiptNo, amountCents: total, status: completed ? 'COMPLETED' : 'PARTIAL', inspectionLots };
+    // Replacement (换货) tracking: when this PO is a supplier-return replacement order, book the received
+    // quantity back onto the originating supplier return so the exchange can be closed and audited.
+    const replacementReturns = await rows(tx, 'SELECT id FROM supplier_returns WHERE replacement_order_id=?', [orderId]);
+    let replacementStatus = null;
+    if (replacementReturns.length) {
+      const returnId = replacementReturns[0].id;
+      const returned = await rows(tx, 'SELECT COALESCE(SUM(quantity), 0) AS quantity FROM supplier_return_lines WHERE return_id=?', [returnId]);
+      const receivedRows = await rows(tx, 'SELECT COALESCE(SUM(received_quantity), 0) AS quantity FROM purchase_order_lines WHERE order_id=?', [orderId]);
+      const returnedQuantity = Number(returned[0]?.quantity ?? 0);
+      const receivedQuantity = roundQuantity3(Number(receivedRows[0]?.quantity ?? 0));
+      replacementStatus = receivedQuantity >= returnedQuantity - 0.0001 ? 'RECEIVED' : receivedQuantity > 0 ? 'PARTIAL' : 'PENDING';
+      await tx.query('UPDATE supplier_returns SET replacement_status=?, replacement_received_quantity=?, updated_at=? WHERE id=?', [replacementStatus, receivedQuantity, now, returnId]);
+    }
+    return { orderNo: order.order_no, receiptNo, amountCents: total, status: completed ? 'COMPLETED' : 'PARTIAL', inspectionLots, replacementStatus };
   });
 }
 
@@ -268,6 +324,8 @@ export async function deliverSalesOrder(orderId, requestedLines = null, options 
     if (!orders.length) fail(404, 'ORDER_NOT_FOUND', '销售订单不存在');
     const order = orders[0];
     if (order.status !== 'OPEN' && order.status !== 'PARTIAL') fail(409, 'ORDER_NOT_EXECUTABLE', '销售订单已完成或取消');
+    if (order.approval_status === 'PENDING') fail(409, 'ORDER_APPROVAL_PENDING', '销售订单尚未完成审批，不能发货');
+    if (order.approval_status === 'REJECTED') fail(409, 'ORDER_APPROVAL_REJECTED', '销售订单审批被驳回，不能发货');
     if (order.credit_status === 'HOLD') fail(409, 'CREDIT_HOLD', '销售订单处于信用冻结状态，需先由信用主管释放后才能交货');
     const lines = await rows(tx, 'SELECT * FROM sales_order_lines WHERE order_id=? ORDER BY id', [orderId]);
     const lineById = new Map(lines.map((line) => [Number(line.id), line]));
@@ -376,7 +434,7 @@ export async function invoiceSalesOrder(orderId, requestedLines = null) {
     const foreignAmountCents = currency.currencyCode === 'CNY' ? totalCents : Math.round(totalCents / currency.exchangeRate);
     const invoiceNo = documentNo('SI');
     const sourceId = numericSourceId();
-    const voucher = await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId, amountCents: totalCents, summary: `销售发票 ${invoiceNo} / ${order.order_no}`, date: invoiceDate, journalLines });
+    const voucher = await postJournal(tx, { eventType: 'SALES_INVOICE', sourceType: 'SALES_LINE', sourceId, amountCents: totalCents, summary: `销售发票 ${invoiceNo} / ${order.order_no}`, date: invoiceDate, journalLines, companyId: order.company_id ?? 1 });
     const now = utcNow();
     const invoice = await tx.query('INSERT INTO sales_invoices (invoice_no, customer_id, sales_order_id, invoice_date, subtotal_cents, tax_rate, tax_amount_cents, tax_code_id, currency_code, exchange_rate, foreign_amount_cents, amount_cents, voucher_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [invoiceNo, order.customer_id, orderId, invoiceDate, amountCents, taxRate, taxAmountCents, taxCodeId, currency.currencyCode, currency.exchangeRate, foreignAmountCents, totalCents, voucher.id, 'POSTED', now]);

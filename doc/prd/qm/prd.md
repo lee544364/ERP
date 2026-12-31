@@ -55,3 +55,11 @@
 
 - **退供应商换货与红冲**：`createSupplierReturn` 支持 `purchaseInvoiceId`（校验发票存在与供应商一致）与 `replacement`（自动生成同价补货采购订单）；`reverseSupplierReturnInvoice` 对已过账退供应商单生成红字发票（`purchase_invoice_reversals`、`PR-*`）并过账 借 2203 / 贷 1405 / 贷 2223（进项税额转出），同步减少原发票未清应付；重复红冲 409 `SUPPLIER_RETURN_ALREADY_REVERSED`、累计超额 409 `REVERSAL_OVER_INVOICE`、未关联发票 400 `PURCHASE_INVOICE_REQUIRED`；`listPurchaseInvoiceReversals` 查询红冲记录；红冲税额进入纳税申报 `reversedInputTaxCents`。测试：`supplier-return-v070.test.js` 通过；MySQL 集成测试覆盖。
 - **未实现**：换货收货核销跟踪、按行/按税额明细部分红冲、红字发票号管理、供应商绩效评分、委外质检。
+
+## v0.8.0 扩展（2026-12-31）
+
+- **采购发票行级进项税**：`createPurchaseInvoice` 行级 `taxCode` 校验税码类型（INPUT）与有效期，落库 `purchase_invoice_lines.tax_code_id/tax_rate/tax_amount_cents/subtotal_cents`，支持不同行不同进项税率。
+- **部分红冲与红字发票号**：`reverseSupplierReturnInvoice` 支持 `lines` 按退供应商明细行部分红冲（累计 `reversed_quantity`、超退 409 `REVERSAL_OVER_RETURN_LINE`），按原发票行税率计算红冲税额，写 `purchase_invoice_reversal_lines` 与 `red_invoice_no`/`reversal_date`。
+- **换货核销与供应商绩效**：`supplier_returns.replacement_status/replacement_received_quantity` 随补货订单收货累计更新；`getSupplierPerformance` 汇总收货/退货/冻结/不合格/红冲计算评分与评级，路由 `GET /api/quality/supplier-performance`（需 `quality:read`）。
+- **外协质检**：外协收货对需检物料生成 `SUBCONTRACT_RECEIPT` 检验批并入质检库存。
+- 测试：`v080-purchasing.test.js`（2 项）、`v080-workflow.test.js`（外协检验批）、`v080-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：红字发票作废流转与税额尾差手工调整、换货逐行核销与超换货拦截、索赔单与授标联动。详见 `doc/prd/v0.8.0/prd.md` §6。

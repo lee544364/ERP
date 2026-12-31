@@ -56,6 +56,9 @@ const itemSchema = z.object({
   inspectionRequired: z.boolean().optional(),
   serialTracked: z.boolean().optional(),
   sourceWarehouseId: positiveId.optional(),
+  itemGroupId: positiveId.optional(),
+  forecastConsumptionDays: z.number().int().min(0).max(365).optional(),
+  companyId: positiveId.optional(),
 }).superRefine((value, context) => {
   const max = value.maxOrderQty ?? 0;
   const multiple = value.orderMultiple ?? 0;
@@ -78,13 +81,15 @@ export const masterSchemas = {
   customer: z.object({
     code, name, creditLimit: nonNegativeNumber.optional(), paymentDays: z.number().int().min(0).max(365).optional(),
     taxCodeId: positiveId.optional(), discountPercent: z.number().finite().min(0).max(100).optional(), discountDays: z.number().int().min(0).max(365).optional(),
+    companyId: positiveId.optional(),
   }),
   supplier: z.object({
     code, name, paymentDays: z.number().int().min(0).max(365).optional(),
     taxCodeId: positiveId.optional(), discountPercent: z.number().finite().min(0).max(100).optional(), discountDays: z.number().int().min(0).max(365).optional(),
+    companyId: positiveId.optional(),
   }),
-  warehouse: z.object({ code, name }),
-  bom: z.object({ code, outputItemId: positiveId, lines: z.array(z.object({ itemId: positiveId, quantityPerUnit: positiveQuantity })).min(1).max(100) }),
+  warehouse: z.object({ code, name, companyId: positiveId.optional() }),
+  bom: z.object({ code, outputItemId: positiveId, companyId: positiveId.optional(), lines: z.array(z.object({ itemId: positiveId, quantityPerUnit: positiveQuantity })).min(1).max(100) }),
 };
 
 export const orderSchemas = {
@@ -123,6 +128,7 @@ export const orderSchemas = {
     horizonDays: z.number().int().min(1).max(365).optional(), warehouseId: positiveId.optional(), startDate: date.optional(),
     timeFenceDays: z.number().int().min(0).max(365).optional(), forecastConsumptionDays: z.number().int().min(0).max(365).optional(), simulate: z.boolean().optional(),
     forecastConsumptionStrategy: z.enum(['NEAREST', 'FORWARD', 'BACKWARD']).optional(), forecastVersion: z.string().trim().min(1).max(32).optional(), finiteCapacity: z.boolean().optional(),
+    autoFirmDays: z.number().int().min(0).max(365).optional(), levelCapacity: z.boolean().optional(),
   }),
   plannedIndependentRequirement: z.object({ itemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, requirementDate: date, remark: z.string().trim().max(200).optional() }),
   purchaseRequisition: z.object({ itemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, requiredDate: date.optional(), estimatedPrice: z.number().finite().min(0).max(1_000_000).optional() }),
@@ -131,10 +137,11 @@ export const orderSchemas = {
   requisitionReject: z.object({ reason: reasonText.optional() }).optional(),
   purchaseInvoice: z.object({
     purchaseOrderId: positiveId,
-    lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity, unitPrice: z.number().finite().min(0).max(1_000_000).optional() })).max(200).optional(),
+    lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity, unitPrice: z.number().finite().min(0).max(1_000_000).optional(), taxCode: z.string().trim().min(2).max(32).optional() })).max(200).optional(),
     supplierInvoiceNo: z.string().trim().min(1).max(64).optional(),
     invoiceDate: date.optional(),
     taxRate: z.number().finite().min(0).max(100).optional(),
+    taxCode: z.string().trim().min(2).max(32).optional(),
     tolerancePercent: z.number().finite().min(0).max(100).optional(),
   }),
   invoiceHoldDecision: z.object({ note: z.string().trim().min(1).max(255).optional(), approvedBy: approver.optional(), reason: z.string().trim().min(1).max(255).optional() }).optional(),
@@ -235,22 +242,45 @@ export const orderSchemas = {
   approvalSubmit: z.object({ requestType: z.string().trim().min(2).max(32), referenceType: z.string().trim().min(2).max(32), referenceId: positiveId, title: z.string().trim().min(2).max(255), amountCents: z.number().int().min(0).optional(), payload: z.any().optional(), maker: optionalText(64) }),
   approvalDecision: z.object({ decision: z.enum(['APPROVE', 'REJECT']), checker: optionalText(64), note: optionalText(255) }),
   role: z.object({ code: z.string().trim().regex(/^[A-Za-z0-9_-]{2,32}$/), name, permissions: z.array(z.string().trim().min(1).max(64)).min(1).max(100) }),
-  user: z.object({ username: z.string().trim().regex(/^[A-Za-z0-9_.-]{2,64}$/), displayName: optionalText(64), roleCode: z.string().trim().min(2).max(32), apiToken: optionalText(128), companyId: positiveId.optional(), dataScope: z.enum(['ALL', 'COMPANY']).optional() }),
+  user: z.object({ username: z.string().trim().regex(/^[A-Za-z0-9_.-]{2,64}$/), displayName: optionalText(64), roleCode: z.string().trim().min(2).max(32), apiToken: optionalText(128), companyId: positiveId.optional(), orgUnitId: positiveId.optional(), dataScope: z.enum(['ALL', 'COMPANY', 'ORG']).optional() }),
   company: z.object({ code, name, taxNo: optionalText(64), baseCurrencyCode: z.string().trim().regex(/^[A-Za-z]{3}$/).optional() }),
   orgUnit: z.object({ companyId: positiveId, code, name, parentId: positiveId.optional(), orgType: optionalText(16) }),
   ledger: z.object({ code, name, companyId: positiveId, currencyCode: z.string().trim().regex(/^[A-Za-z]{3}$/).optional(), ledgerType: z.enum(['PRIMARY', 'SECONDARY']).optional() }),
   masterVersion: z.object({ entityType: z.enum(['ITEM', 'CUSTOMER', 'SUPPLIER', 'WAREHOUSE', 'BOM']), entityId: positiveId, validFrom: date.optional(), validTo: date.optional(), createdBy: optionalText(64) }),
 
   // ---- v0.7.0 deepening ----
-  itemSource: z.object({ itemId: positiveId, warehouseId: positiveId, sourceWarehouseId: positiveId, priority: z.number().int().min(1).max(999).optional(), transportLeadTimeDays: z.number().int().min(0).max(365).optional() }),
+  itemSource: z.object({ itemId: positiveId, warehouseId: positiveId, sourceWarehouseId: positiveId, priority: z.number().int().min(1).max(999).optional(), transportLeadTimeDays: z.number().int().min(0).max(365).optional(), minTransferQuantity: nonNegativeNumber.optional(), transferMultiple: nonNegativeNumber.optional() }),
   ledgerRule: z.object({ sourceLedgerId: positiveId, targetLedgerId: positiveId, eventType: optionalText(32), sourceAccountCode: code, targetAccountCode: code, multiplierBp: z.number().int().min(0).max(100000).optional() }),
   fxRevaluation: z.object({ periodCode: optionalText(16), date: date.optional(), rates: z.record(z.string(), z.number().finite().positive()).optional() }).optional(),
-  approvalPolicy: z.object({ requestType: z.string().trim().min(2).max(32), minAmountCents: z.number().int().min(0).optional(), maxAmountCents: z.number().int().min(0).nullable().optional(), stepNo: z.number().int().min(1).max(20).optional(), requiredRoleCode: z.string().trim().min(2).max(32) }),
+  approvalPolicy: z.object({
+    requestType: z.string().trim().min(2).max(32), minAmountCents: z.number().int().min(0).optional(), maxAmountCents: z.number().int().min(0).nullable().optional(),
+    stepNo: z.number().int().min(1).max(20).optional(), requiredRoleCode: z.string().trim().min(2).max(32),
+    approvalMode: z.enum(['SINGLE', 'AND', 'OR']).optional(), parallelGroup: z.number().int().min(1).optional(),
+    condition: z.any().optional(), conditionJson: z.string().optional(),
+    escalateAfterHours: z.number().int().min(0).max(10000).optional(), escalateRoleCode: optionalText(32),
+  }),
+  approvalDelegation: z.object({ delegatorUsername: z.string().trim().min(1).max(64), delegateUsername: z.string().trim().min(1).max(64), startDate: date, endDate: date }),
+  approvalEscalate: z.object({ requestId: positiveId.optional(), asOf: z.string().trim().min(10).max(32).optional() }).optional(),
   subcontractOrder: z.object({ supplierId: positiveId, itemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, feeUnitPrice: z.number().finite().min(0).max(1_000_000), orderDate: date.optional(), dueDate: date.optional() }),
   subcontractReceive: z.object({ quantity: positiveQuantity, receiptDate: date.optional() }),
+  subcontractReturn: z.object({ lines: z.array(z.object({ itemId: positiveId, quantity: positiveQuantity })).min(1).max(100), returnDate: date.optional(), remark: optionalText(255) }),
   productionSchedule: z.object({ startDate: date.optional(), horizonDays: z.number().int().min(1).max(365).optional() }).optional(),
   packOrder: z.object({ salesOrderId: positiveId, lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity })).min(1).max(200).optional() }),
-  supplierReturnReversal: z.object({ purchaseInvoiceId: positiveId.optional(), reversalDate: date.optional() }).optional(),
+  supplierReturnReversal: z.object({
+    purchaseInvoiceId: positiveId.optional(), reversalDate: date.optional(), redInvoiceNo: optionalText(64),
+    lines: z.array(z.object({ supplierReturnLineId: positiveId.optional(), lineId: positiveId.optional(), itemId: positiveId.optional(), quantity: positiveQuantity })).min(1).max(100).optional(),
+  }).optional(),
+  // ---- v0.8.0 deepening III ----
+  itemGroup: z.object({ code, name, timeFenceDays: z.number().int().min(0).max(365).optional() }),
+  operationLock: z.object({ locked: z.boolean().optional() }).optional(),
+  assetRevaluation: z.object({ revaluedCost: z.number().finite().positive(), revaluationDate: date.optional(), reason: optionalText(255) }),
+  assetImpairment: z.object({ impairmentAmount: z.number().finite().positive(), impairmentDate: date.optional(), reason: optionalText(255) }),
+  taxAccrual: z.object({ periodCode: optionalText(16), date: date.optional(), incomeTaxRate: z.number().finite().min(0).max(100).optional(), surtaxRates: z.object({ city: z.number().finite().min(0).max(100).optional(), education: z.number().finite().min(0).max(100).optional(), localEducation: z.number().finite().min(0).max(100).optional() }).optional() }).optional(),
+  translationReserve: z.object({ periodCode: optionalText(16), date: date.optional(), companyId: positiveId.optional(), rates: z.record(z.string(), z.number().finite().positive()).optional() }).optional(),
+  consignmentQuery: z.any().optional(),
+  whatIf: z.object({ base: z.any().optional(), scenarios: z.array(z.object({ name: z.string().trim().min(1).max(64).optional(), overrides: z.any().optional() })).min(1).max(10) }),
+  shipmentDelivery: z.any().optional(),
+  supplierReturnReceiptQuery: z.any().optional(),
 };
 
 export function parse(schema, input) {

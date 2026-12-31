@@ -47,7 +47,7 @@ export async function packSalesOrder(orderId, lines = null) {
   });
 }
 
-export async function shipPackage(packageId) {
+export async function shipPackage(packageId, input = {}) {
   const packages = await rows(db, 'SELECT * FROM packages WHERE id=?', [packageId]);
   if (!packages.length) fail(404, 'PACKAGE_NOT_FOUND', '包装单不存在');
   const record = packages[0];
@@ -66,7 +66,35 @@ export async function shipPackage(packageId) {
   }
   const now = utcNow();
   await db.query("UPDATE packages SET status='SHIPPED', delivery_no=?, shipped_at=?, updated_at=? WHERE id=?", [delivery.deliveryNo, now, now, packageId]);
-  return { packageId: Number(packageId), packageNo: record.package_no, status: 'SHIPPED', deliveryNo: delivery.deliveryNo, orderNo: delivery.orderNo, deliveredQuantity: delivery.deliveredQuantity, orderStatus: delivery.status };
+  // Transport document: every shipped package gets a shipment record that can carry carrier/tracking data.
+  const shipmentNo = documentNo('SHP');
+  const shipment = await db.query(
+    'INSERT INTO shipments (shipment_no, package_id, carrier, tracking_no, status, shipped_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    [shipmentNo, packageId, input.carrier ?? null, input.trackingNo ?? null, 'SHIPPED', now, now, now],
+  );
+  return { packageId: Number(packageId), packageNo: record.package_no, status: 'SHIPPED', deliveryNo: delivery.deliveryNo, orderNo: delivery.orderNo, deliveredQuantity: delivery.deliveredQuantity, orderStatus: delivery.status, shipmentId: Number(shipment.insertId), shipmentNo, carrier: input.carrier ?? null, trackingNo: input.trackingNo ?? null, shipmentStatus: 'SHIPPED' };
+}
+
+export async function markShipmentDelivered(shipmentId) {
+  return db.transaction(async (tx) => {
+    const records = await rows(tx, 'SELECT * FROM shipments WHERE id=?', [shipmentId]);
+    if (!records.length) fail(404, 'SHIPMENT_NOT_FOUND', '运输单不存在');
+    if (records[0].status !== 'SHIPPED') fail(409, 'SHIPMENT_NOT_IN_TRANSIT', '运输单已签收或已取消');
+    const now = utcNow();
+    await tx.query("UPDATE shipments SET status='DELIVERED', delivered_at=?, updated_at=? WHERE id=?", [now, now, shipmentId]);
+    return { id: Number(shipmentId), shipmentNo: records[0].shipment_no, status: 'DELIVERED', deliveredAt: now };
+  });
+}
+
+export async function listShipments({ packageId, status } = {}) {
+  const conditions = [];
+  const parameters = [];
+  if (packageId) { conditions.push('s.package_id=?'); parameters.push(packageId); }
+  if (status) { conditions.push('s.status=?'); parameters.push(status); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  return (await db.query(`SELECT s.*, p.package_no, p.delivery_no, p.sales_order_id, o.order_no
+    FROM shipments s JOIN packages p ON p.id=s.package_id JOIN sales_orders o ON o.id=p.sales_order_id
+    ${where} ORDER BY s.id DESC LIMIT 200`, parameters)).rows;
 }
 
 export async function listPackages({ salesOrderId } = {}) {

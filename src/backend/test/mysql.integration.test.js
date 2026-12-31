@@ -37,7 +37,7 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   await database.initializeDatabase();
   const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
   const versions = migrations.rows.map((row) => row.version);
-  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
+  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
   assert.equal(database.dbClient, 'mysql');
 
   // V006 schema additions (review fixes) must be present after migration.
@@ -153,6 +153,54 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.equal(Number(v8SeedRow.accounts), 2, '缺少 V008 汇兑损益/进项转出科目');
   assert.equal(Number(v8SeedRow.doc_types), 4, '缺少 V008 凭证类型 FX/SU/SF/RE');
   assert.ok(Number(v8SeedRow.mappings) >= 2, '缺少外协发料科目映射 SUBCONTRACT_ISSUE');
+
+  // V009 schema additions (v0.8.0): 5 new tables, 42 new columns, 8 indexes and seeds.
+  const v9Tables = ['item_groups', 'approval_delegations', 'purchase_invoice_reversal_lines', 'subcontract_returns', 'shipments'];
+  const v9TableRows = await db.query(
+    `SELECT TABLE_NAME AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (${v9Tables.map(() => '?').join(',')})`,
+    v9Tables,
+  );
+  const foundV9Tables = new Set(v9TableRows.rows.map((row) => row.table_name));
+  for (const table of v9Tables) assert.ok(foundV9Tables.has(table), `缺少 V009 表 ${table}`);
+  const v9ColumnPairs = [
+    ['warehouse_tasks', 'pick_sequence'], ['items', 'item_group_id'], ['items', 'forecast_consumption_days'], ['items', 'company_id'],
+    ['customers', 'company_id'], ['suppliers', 'company_id'], ['warehouses', 'company_id'], ['bills_of_material', 'company_id'],
+    ['product_routings', 'setup_minutes'], ['product_routings', 'parallel_machines'], ['production_operations', 'schedule_locked'],
+    ['subcontract_orders', 'settled_flag'], ['subcontract_orders', 'settled_variance_cents'], ['subcontract_orders', 'short_closed'],
+    ['subcontract_order_components', 'returned_quantity'], ['subcontract_receipts', 'inspection_lot_id'],
+    ['purchase_invoice_lines', 'tax_code_id'], ['purchase_invoice_lines', 'tax_rate'], ['purchase_invoice_lines', 'tax_amount_cents'], ['purchase_invoice_lines', 'subtotal_cents'],
+    ['purchase_invoice_reversals', 'reversal_date'], ['purchase_invoice_reversals', 'red_invoice_no'],
+    ['supplier_return_lines', 'reversed_quantity'], ['supplier_returns', 'replacement_status'], ['supplier_returns', 'replacement_received_quantity'],
+    ['approval_policies', 'parallel_group'], ['approval_policies', 'approval_mode'], ['approval_policies', 'condition_json'],
+    ['approval_policies', 'escalate_after_hours'], ['approval_policies', 'escalate_role_code'],
+    ['approval_steps', 'parallel_group'], ['approval_steps', 'approval_mode'], ['approval_steps', 'delegated_from'], ['approval_steps', 'escalated_flag'],
+    ['app_users', 'org_unit_id'], ['item_sources', 'min_transfer_quantity'], ['item_sources', 'transfer_multiple'],
+    ['purchase_orders', 'approval_status'], ['sales_orders', 'approval_status'],
+    ['fixed_assets', 'impairment_cents'], ['fixed_assets', 'revaluation_reserve_cents'], ['fixed_assets', 'revalued_cost_cents'],
+  ];
+  const v9ColumnRows = await db.query(
+    `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA=DATABASE() AND (TABLE_NAME, COLUMN_NAME) IN (${v9ColumnPairs.map(() => '(?,?)').join(',')})`,
+    v9ColumnPairs.flat(),
+  );
+  const foundV9Columns = v9ColumnRows.rows.map((row) => `${row.table_name}.${row.column_name}`).sort();
+  assert.deepEqual(foundV9Columns, v9ColumnPairs.map(([table, column]) => `${table}.${column}`).sort());
+  const v9IndexNames = ['idx_approval_delegations_delegate', 'idx_purchase_invoice_reversal_lines_reversal', 'idx_subcontract_returns_order',
+    'idx_shipments_package', 'idx_vouchers_company_date', 'idx_items_company', 'idx_purchase_orders_company', 'idx_sales_orders_company'];
+  const v9IndexRows = await db.query(
+    `SELECT DISTINCT INDEX_NAME AS index_name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND INDEX_NAME IN (${v9IndexNames.map(() => '?').join(',')})`,
+    v9IndexNames,
+  );
+  assert.equal(v9IndexRows.rows.length, v9IndexNames.length, 'V009 索引应全部存在');
+  const v9SeedRow = (await db.query(`SELECT
+      (SELECT COUNT(*) FROM gl_accounts WHERE account_code IN ('1603','2224','4001','6701','2225','6801')) AS accounts,
+      (SELECT COUNT(*) FROM finance_document_types WHERE document_type_code IN ('CR','SV','IM','RV','ST','IT')) AS doc_types,
+      (SELECT COUNT(DISTINCT event_type) FROM account_mappings WHERE event_type IN ('SUBCONTRACT_RETURN','SUBCONTRACT_SETTLEMENT','ASSET_IMPAIRMENT')) AS mappings,
+      (SELECT COUNT(*) FROM item_groups) AS item_groups`)).rows[0];
+  assert.equal(Number(v9SeedRow.accounts), 6, '缺少 V009 科目 1603/2224/4001/6701/2225/6801');
+  assert.equal(Number(v9SeedRow.doc_types), 6, '缺少 V009 凭证类型 CR/SV/IM/RV/ST/IT');
+  assert.equal(Number(v9SeedRow.mappings), 3, '缺少 V009 科目映射 SUBCONTRACT_RETURN/SUBCONTRACT_SETTLEMENT/ASSET_IMPAIRMENT');
+  assert.ok(Number(v9SeedRow.item_groups) >= 2, '缺少 V009 物料组种子 GRP-STD/GRP-FAST');
 
   const suffix = Date.now().toString().slice(-7);
   const warehouseId = await operations.createMaster('warehouses', { code: `W-MY-${suffix}`, name: 'MySQL 测试仓' });
@@ -756,6 +804,341 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.ok(v8Equity.accounts.every((account) => account.closingCents === account.openingCents + account.changeCents));
   assert.equal(v8Equity.totals.closingWithNetIncomeCents, v8Equity.totals.closingCents + v8Equity.totals.netIncomeCents);
 
+
+  // ---- V009 (v0.8.0) flows on MySQL: shipments, schedule lock, subcontract returns/settlement, line-level purchase tax,
+  //      partial red-letter reversal, fixed asset revaluation/impairment, tax accrual, translation reserve, consolidation,
+  //      parallel approval/delegation/escalation, ORG scope/field masking, MRP item group/auto-firm/what-if ----
+
+  // Shipment tracking: shipping a package creates a shipment record that can be marked delivered once.
+  const v9ShipItem = await operations.createMaster('items', { code: `FG-MY9S-${suffix}`, name: 'MySQL 发运成品', itemType: 'FINISHED', unit: '件', standardCost: 5 });
+  const v9ShipPo = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v9ShipItem, quantity: 10, unitPrice: 5 }] });
+  await operations.receivePurchaseOrder(v9ShipPo);
+  const v9ShipCustomer = await operations.createMaster('customers', { code: `CUS-MY9S-${suffix}`, name: 'MySQL 发运客户', creditLimit: 0, paymentDays: 30 });
+  const v9ShipOrder = await operations.createSalesOrder({ customerId: v9ShipCustomer, warehouseId, lines: [{ itemId: v9ShipItem, quantity: 6, unitPrice: 20 }] });
+  const v9ShipLine = Number((await db.query('SELECT id FROM sales_order_lines WHERE order_id=? ORDER BY id', [v9ShipOrder])).rows[0].id);
+  const v9Package = await packing.packSalesOrder(v9ShipOrder, [{ lineId: v9ShipLine, quantity: 6 }]);
+  const v9Shipped = await packing.shipPackage(v9Package.packageId, { carrier: 'SF', trackingNo: 'SF-MY9' });
+  assert.match(v9Shipped.shipmentNo, /^SHP-/);
+  assert.equal(v9Shipped.shipmentStatus, 'SHIPPED');
+  assert.equal(v9Shipped.carrier, 'SF');
+  const v9Delivered = await packing.markShipmentDelivered(v9Shipped.shipmentId);
+  assert.equal(v9Delivered.status, 'DELIVERED');
+  await assert.rejects(packing.markShipmentDelivered(v9Shipped.shipmentId), (error) => error.code === 'SHIPMENT_NOT_IN_TRANSIT' && error.status === 409);
+  assert.equal((await packing.listShipments({ packageId: v9Package.packageId })).length, 1);
+
+  // Scheduling: setup minutes, parallel machines and locked operations.
+  const v9RawId = await operations.createMaster('items', { code: `RM-MY9P-${suffix}`, name: 'MySQL 排程原料', itemType: 'RAW', unit: '件', standardCost: 5 });
+  const v9FinishedId = await operations.createMaster('items', { code: `FG-MY9P-${suffix}`, name: 'MySQL 排程成品', itemType: 'FINISHED', unit: '件', standardCost: 50, procurementType: 'MAKE' });
+  await operations.createMaster('boms', { code: `BOM-MY9P-${suffix}`, outputItemId: v9FinishedId, lines: [{ itemId: v9RawId, quantityPerUnit: 1 }] });
+  const v9WorkCenter = await finance.createWorkCenter({ code: `WC-MY9-${suffix}`, name: 'MySQL 排程中心', costCenterId: v7CostCenterId, laborRate: 24, overheadRate: 12 });
+  const v9RoutingAt = '2026-01-01 00:00:00';
+  await db.query(
+    `INSERT INTO product_routings (output_item_id, operation_code, operation_name, work_center_id, sequence_no, standard_minutes_per_unit, setup_minutes, parallel_machines, inspection_required, active_flag, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)`,
+    [v9FinishedId, 'OP10', '准备工序', v9WorkCenter, 10, 20, 60, 1, v9RoutingAt, v9RoutingAt],
+  );
+  await db.query(
+    `INSERT INTO product_routings (output_item_id, operation_code, operation_name, work_center_id, sequence_no, standard_minutes_per_unit, setup_minutes, parallel_machines, inspection_required, active_flag, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)`,
+    [v9FinishedId, 'OP20', '并行工序', v9WorkCenter, 20, 30, 0, 2, v9RoutingAt, v9RoutingAt],
+  );
+  const v9ProdOrder = await operations.createProductionOrder({ outputItemId: v9FinishedId, warehouseId, quantity: 10, orderDate: todayText, dueDate: mrp.addDays(todayText, 5) });
+  const v9Schedule = await productionAdvanced.scheduleProductionOperations({ startDate: todayText, horizonDays: 10 });
+  const v9Scheduled = v9Schedule.orders.find((entry) => Number(entry.orderId) === Number(v9ProdOrder));
+  assert.ok(v9Scheduled, '排程结果应包含 v0.8 生产订单');
+  assert.equal(v9Scheduled.operations[0].minutes, 260, '10 件 × 20 分钟 + 60 分钟换型');
+  assert.equal(v9Scheduled.operations[0].setupMinutes, 60);
+  assert.equal(v9Scheduled.operations[1].parallelMachines, 2);
+  assert.equal(v9Scheduled.operations[1].scheduledStartDate, todayText);
+  assert.equal(v9Scheduled.operations[1].scheduledEndDate, todayText);
+  const v9Op10 = (await db.query('SELECT id FROM production_operations WHERE production_order_id=? ORDER BY sequence_no', [v9ProdOrder])).rows[0];
+  const v9Locked = await productionAdvanced.lockProductionOperation(v9Op10.id, true);
+  assert.equal(v9Locked.locked, true);
+  await db.query('UPDATE production_operations SET scheduled_start_date=?, scheduled_end_date=? WHERE id=?', [mrp.addDays(todayText, 2), mrp.addDays(todayText, 2), v9Op10.id]);
+  const v9Rescheduled = await productionAdvanced.scheduleProductionOperations({ startDate: todayText, horizonDays: 10 });
+  assert.ok(v9Rescheduled.lockedOperationCount >= 1);
+  const v9LockedOp = v9Rescheduled.orders.find((entry) => Number(entry.orderId) === Number(v9ProdOrder)).operations.find((entry) => entry.operationCode === 'OP10');
+  assert.equal(v9LockedOp.locked, true);
+  assert.equal(v9LockedOp.scheduledStartDate, mrp.addDays(todayText, 2));
+  assert.equal((await productionAdvanced.lockProductionOperation(v9Op10.id, false)).locked, false);
+
+  // Subcontracting: receipt without inspection, component return, short close and variance settlement.
+  const v9SubOrder = await productionAdvanced.createSubcontractOrder({ supplierId: 1, itemId: v8SubFinishedId, warehouseId, quantity: 4, feeUnitPrice: 20 });
+  const v9SubIssue = await productionAdvanced.issueSubcontractMaterials(v9SubOrder.id);
+  assert.equal(v9SubIssue.issuedCents, 8000);
+  const v9SubReceipt = await productionAdvanced.receiveSubcontractOrder(v9SubOrder.id, { quantity: 2 });
+  assert.equal(v9SubReceipt.materialCostCents, 4000);
+  assert.equal(v9SubReceipt.feeCents, 4000);
+  const v9SubReturn = await productionAdvanced.returnSubcontractComponents(v9SubOrder.id, { lines: [{ itemId: v8SubRawId, quantity: 1 }], remark: 'MySQL 余料退回' });
+  assert.match(v9SubReturn.returnNo, /^SRT-/);
+  assert.equal(v9SubReturn.totalCents, 1000);
+  const v9SubComponent = (await db.query('SELECT issued_cost_cents, returned_quantity FROM subcontract_order_components WHERE order_id=?', [v9SubOrder.id])).rows[0];
+  assert.equal(Number(v9SubComponent.returned_quantity), 1);
+  assert.equal(Number(v9SubComponent.issued_cost_cents), 7000);
+  const v9SubClosed = await productionAdvanced.closeSubcontractOrder(v9SubOrder.id);
+  assert.equal(v9SubClosed.status, 'CLOSED');
+  assert.equal(v9SubClosed.shortClosed, true);
+  const v9SubSettled = await productionAdvanced.settleSubcontractOrder(v9SubOrder.id);
+  assert.equal(v9SubSettled.settled, true);
+  assert.equal(v9SubSettled.totalIssuedCents, 7000);
+  assert.equal(v9SubSettled.capitalizedCents, 4000);
+  assert.equal(v9SubSettled.varianceCents, 3000);
+  const v9SettlementLines = (await db.query(`SELECT vl.account_code, vl.debit_cents, vl.credit_cents FROM vouchers v JOIN voucher_lines vl ON vl.voucher_id=v.id WHERE v.voucher_no=? ORDER BY vl.line_no`, [v9SubSettled.voucherNo])).rows;
+  assert.deepEqual(v9SettlementLines.map((line) => [line.account_code, Number(line.debit_cents), Number(line.credit_cents)]), [
+    ['5101', 3000, 0],
+    ['1408', 0, 3000],
+  ]);
+  await assert.rejects(productionAdvanced.settleSubcontractOrder(v9SubOrder.id), (error) => error.code === 'ORDER_ALREADY_SETTLED' && error.status === 409);
+
+  // Purchase invoice line-level multi-rate input VAT, replacement tracking and partial red-letter reversal.
+  const v9TaxItemA = await operations.createMaster('items', { code: `RM-MY9TA-${suffix}`, name: 'MySQL 行税 A', itemType: 'RAW', unit: '件', standardCost: 100 });
+  const v9TaxItemB = await operations.createMaster('items', { code: `RM-MY9TB-${suffix}`, name: 'MySQL 行税 B', itemType: 'RAW', unit: '件', standardCost: 50 });
+  const v9TaxPo = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v9TaxItemA, quantity: 10, unitPrice: 100 }, { itemId: v9TaxItemB, quantity: 10, unitPrice: 50 }] });
+  await operations.receivePurchaseOrder(v9TaxPo);
+  const v9PoLines = (await db.query('SELECT id, item_id FROM purchase_order_lines WHERE order_id=? ORDER BY id', [v9TaxPo])).rows;
+  const v9PoLineA = v9PoLines.find((line) => Number(line.item_id) === Number(v9TaxItemA));
+  const v9PoLineB = v9PoLines.find((line) => Number(line.item_id) === Number(v9TaxItemB));
+  await assert.rejects(purchasing.createPurchaseInvoice({ purchaseOrderId: v9TaxPo, invoiceDate: todayText, lines: [{ lineId: Number(v9PoLineA.id), quantity: 10, taxCode: 'VAT13' }] }), (error) => error.code === 'TAX_TYPE_MISMATCH' && error.status === 400);
+  const v9TaxInvoice = await purchasing.createPurchaseInvoice({
+    purchaseOrderId: v9TaxPo, invoiceDate: todayText,
+    lines: [{ lineId: Number(v9PoLineA.id), quantity: 10, taxCode: 'INPUT13' }, { lineId: Number(v9PoLineB.id), quantity: 10, taxCode: 'INPUT9' }],
+  });
+  assert.equal(v9TaxInvoice.subtotalCents, 150000);
+  assert.equal(v9TaxInvoice.taxAmountCents, 17500);
+  assert.equal(v9TaxInvoice.amountCents, 167500);
+  const v9InvoiceLines = (await db.query('SELECT tax_rate, tax_amount_cents, subtotal_cents FROM purchase_invoice_lines WHERE invoice_id=? ORDER BY id', [v9TaxInvoice.invoiceId])).rows;
+  assert.deepEqual(v9InvoiceLines.map((line) => [Number(line.tax_rate), Number(line.tax_amount_cents), Number(line.subtotal_cents)]), [[13, 13000, 100000], [9, 4500, 50000]]);
+  const v9InvoiceVoucher = (await db.query('SELECT account_code, debit_cents, credit_cents FROM voucher_lines WHERE voucher_id=(SELECT voucher_id FROM purchase_invoices WHERE id=?) ORDER BY line_no', [v9TaxInvoice.invoiceId])).rows;
+  assert.equal(Number(v9InvoiceVoucher.find((line) => line.account_code === '2221').debit_cents), 17500);
+
+  const v9Return = await purchasing.createSupplierReturn({
+    supplierId: 1, warehouseId, returnDate: todayText, reason: 'MySQL 换货退回', stockStatus: 'UNRESTRICTED',
+    purchaseInvoiceId: v9TaxInvoice.invoiceId, replacement: true, lines: [{ itemId: v9TaxItemA, quantity: 4 }],
+  });
+  assert.equal(v9Return.totalCostCents, 40000);
+  const v9ReturnRow = (await db.query('SELECT replacement_status, replacement_received_quantity FROM supplier_returns WHERE id=?', [v9Return.id])).rows[0];
+  assert.equal(v9ReturnRow.replacement_status, 'PENDING');
+  const v9ReplacementReceipt = await operations.receivePurchaseOrder(v9Return.replacementOrderId);
+  assert.equal(v9ReplacementReceipt.replacementStatus, 'RECEIVED');
+  const v9ReturnAfter = (await db.query('SELECT replacement_status, replacement_received_quantity FROM supplier_returns WHERE id=?', [v9Return.id])).rows[0];
+  assert.equal(v9ReturnAfter.replacement_status, 'RECEIVED');
+  assert.equal(Number(v9ReturnAfter.replacement_received_quantity), 4);
+  const v9ReturnLineId = Number(v9Return.lines[0].lineId);
+  const v9PartialReversal = await purchasing.reverseSupplierReturnInvoice(v9Return.id, { lines: [{ supplierReturnLineId: v9ReturnLineId, quantity: 1 }], redInvoiceNo: 'RED-MY9-1', reversalDate: todayText });
+  assert.equal(v9PartialReversal.subtotalCents, 10000);
+  assert.equal(v9PartialReversal.taxCents, 1300);
+  assert.equal(v9PartialReversal.amountCents, 11300);
+  assert.equal(v9PartialReversal.redInvoiceNo, 'RED-MY9-1');
+  assert.equal(v9PartialReversal.fullyReversed, false);
+  assert.equal(v9PartialReversal.remainingQuantity, 3);
+  await assert.rejects(purchasing.reverseSupplierReturnInvoice(v9Return.id, { lines: [{ supplierReturnLineId: v9ReturnLineId, quantity: 4 }] }), (error) => error.code === 'REVERSAL_OVER_RETURN_LINE' && error.status === 409);
+  const v9RestReversal = await purchasing.reverseSupplierReturnInvoice(v9Return.id, { redInvoiceNo: 'RED-MY9-2' });
+  assert.equal(v9RestReversal.fullyReversed, true);
+  assert.equal(v9RestReversal.subtotalCents, 30000);
+  assert.equal(v9RestReversal.taxCents, 3900);
+  const v9Performance = await purchasing.getSupplierPerformance({ from: todayText, to: todayText });
+  const v9SupplierScore = v9Performance.suppliers.find((entry) => Number(entry.supplierId) === 1);
+  assert.ok(v9SupplierScore);
+  assert.ok(v9SupplierScore.receiptCount >= 1 && v9SupplierScore.returnCount >= 1 && v9SupplierScore.reversalCount >= 2);
+  assert.ok(['A', 'B', 'C', 'D'].includes(v9SupplierScore.grade));
+
+  // Fixed assets: revaluation reserve, impairment and revised carrying amount.
+  const v9Asset = await financeDeep.createFixedAsset({ assetNo: `FA-MY9-${suffix}`, name: 'MySQL 重估设备', category: 'EQUIPMENT', acquisitionDate: todayText, acquisitionCost: 2400, residualValue: 0, usefulLifeMonths: 12 });
+  assert.equal(v9Asset.monthlyDepreciationCents, 20000);
+  const v9Revalue = await financeDeep.revalueFixedAsset(v9Asset.id, { revaluedCost: 4800, revaluationDate: todayText });
+  assert.equal(v9Revalue.gainCents, 240000);
+  assert.equal(v9Revalue.revaluationReserveCents, 240000);
+  const v9RevalueLines = (await db.query('SELECT account_code, debit_cents, credit_cents FROM voucher_lines WHERE voucher_id=? ORDER BY line_no', [v9Revalue.voucherId])).rows;
+  assert.deepEqual(v9RevalueLines.map((line) => [line.account_code, Number(line.debit_cents), Number(line.credit_cents)]), [['1601', 240000, 0], ['4001', 0, 240000]]);
+  const v9Impair = await financeDeep.impairFixedAsset(v9Asset.id, { impairmentAmount: 600, impairmentDate: todayText });
+  assert.equal(v9Impair.impairmentCents, 60000);
+  assert.equal(v9Impair.carryingCents, 420000);
+  const v9ImpairLines = (await db.query('SELECT account_code, debit_cents, credit_cents FROM voucher_lines WHERE voucher_id=? ORDER BY line_no', [v9Impair.voucherId])).rows;
+  assert.deepEqual(v9ImpairLines.map((line) => [line.account_code, Number(line.debit_cents), Number(line.credit_cents)]), [['6701', 60000, 0], ['1603', 0, 60000]]);
+  await assert.rejects(financeDeep.impairFixedAsset(v9Asset.id, { impairmentAmount: 5000 }), (error) => error.code === 'IMPAIRMENT_OVER_CARRYING' && error.status === 409);
+
+  // Surtax/income tax return, idempotent tax accrual, FX translation reserve and indirect cash flow.
+  const v9Accounting = await import('../src/accounting.js');
+  await db.transaction((tx) => v9Accounting.postJournal(tx, {
+    eventType: 'CASH_FLOW_TEST', sourceType: 'V090_PROFIT', sourceId: v9Accounting.numericSourceId(), amountCents: 50000000,
+    summary: 'v0.8 MySQL 盈利测试收入', date: todayText,
+    journalLines: [
+      { line_no: 1, account_code: '1002', account_name: '银行存款', side: 'DEBIT', amountCents: 50000000 },
+      { line_no: 2, account_code: '6001', account_name: '主营业务收入', side: 'CREDIT', amountCents: 50000000 },
+    ],
+  }));
+  const v9TaxReturn = await financeAdvanced.getTaxReturn({ periodCode: v7PeriodCode, surtaxRates: { city: 7, education: 3, localEducation: 2 }, incomeTaxRate: 25 });
+  assert.equal(v9TaxReturn.surtax.totalCents, v9TaxReturn.surtax.cityCents + v9TaxReturn.surtax.educationCents + v9TaxReturn.surtax.localEducationCents);
+  assert.equal(v9TaxReturn.surtax.cityCents, Math.round(v9TaxReturn.surtax.baseVatCents * 7 / 100));
+  assert.ok(v9TaxReturn.incomeTax.profitBeforeTaxCents > 0);
+  assert.equal(v9TaxReturn.incomeTax.incomeTaxCents, Math.round(v9TaxReturn.incomeTax.profitBeforeTaxCents * 25 / 100));
+  const v9Accrual = await financeAdvanced.accruePeriodTaxes({ periodCode: v7PeriodCode, surtaxRates: { city: 7, education: 3, localEducation: 2 }, incomeTaxRate: 25 });
+  assert.ok(v9Accrual.incomeTaxVoucherId, '盈利期间应生成所得税计提凭证');
+  if (v9Accrual.surtax.totalCents > 0) {
+    assert.ok(v9Accrual.surtaxVoucherId);
+    const v9SurtaxLines = (await db.query('SELECT account_code, debit_cents, credit_cents FROM voucher_lines WHERE voucher_id=? ORDER BY line_no', [v9Accrual.surtaxVoucherId])).rows;
+    assert.deepEqual(v9SurtaxLines.map((line) => [line.account_code, Number(line.debit_cents), Number(line.credit_cents)]), [['6403', v9Accrual.surtax.totalCents, 0], ['2224', 0, v9Accrual.surtax.totalCents]]);
+  } else {
+    assert.equal(v9Accrual.surtaxVoucherId, null);
+  }
+  const v9IncomeTaxLines = (await db.query('SELECT account_code, debit_cents, credit_cents FROM voucher_lines WHERE voucher_id=? ORDER BY line_no', [v9Accrual.incomeTaxVoucherId])).rows;
+  assert.deepEqual(v9IncomeTaxLines.map((line) => [line.account_code, Number(line.debit_cents), Number(line.credit_cents)]), [['6801', v9Accrual.incomeTax.incomeTaxCents, 0], ['2225', 0, v9Accrual.incomeTax.incomeTaxCents]]);
+  const v9AccrualAgain = await financeAdvanced.accruePeriodTaxes({ periodCode: v7PeriodCode, surtaxRates: { city: 7, education: 3, localEducation: 2 }, incomeTaxRate: 25 });
+  assert.equal(v9AccrualAgain.surtaxVoucherId, v9Accrual.surtaxVoucherId);
+  assert.equal(v9AccrualAgain.incomeTaxVoucherId, v9Accrual.incomeTaxVoucherId);
+  const v9Reserve = await financeAdvanced.postTranslationReserve({ periodCode: v7PeriodCode, rates: { USD: 7.8 } });
+  const v9UsdReserve = v9Reserve.currencies.find((entry) => entry.currencyCode === 'USD');
+  assert.ok(v9UsdReserve, '折算差额应包含 USD 未结项');
+  assert.notEqual(v9UsdReserve.netDiffCents, 0, '期末汇率 7.8 与账面 7.5 应产生折算差额');
+  assert.ok(v9Reserve.voucherId);
+  assert.ok(v9Reserve.voucherNo);
+  const v9ReserveAgain = await financeAdvanced.postTranslationReserve({ periodCode: v7PeriodCode, rates: { USD: 7.8 } });
+  assert.equal(v9ReserveAgain.voucherId, v9Reserve.voucherId);
+  const v9Indirect = await financeAdvanced.getCashFlowIndirect({ periodCode: v7PeriodCode });
+  assert.equal(v9Indirect.method, 'INDIRECT');
+  assert.equal(v9Indirect.reconciles, true, `间接法经营现金流 ${v9Indirect.operatingCashFlowCents} 应与直接法 ${v9Indirect.directOperatingCashFlowCents} 一致`);
+  const v9Consolidation = await financeAdvanced.getConsolidationReport({
+    periodCode: v7PeriodCode, companyIds: [1, v8Company.id],
+    eliminations: { intercompanyReceivablesCents: 1000, intercompanyPayablesCents: 1000, intercompanyRevenueCents: 5000, intercompanyExpenseCents: 4000 },
+  });
+  assert.equal(v9Consolidation.companyCount, 2);
+  const v9Parent = v9Consolidation.companies.find((entry) => Number(entry.companyId) === 1);
+  const v9Sub = v9Consolidation.companies.find((entry) => Number(entry.companyId) === Number(v8Company.id));
+  assert.equal(v9Consolidation.consolidated.revenueCents, v9Parent.revenueCents + v9Sub.revenueCents - 5000);
+  assert.equal(v9Consolidation.consolidated.netIncomeCents, v9Consolidation.consolidated.revenueCents - v9Consolidation.consolidated.expenseCents);
+  assert.equal(v9Consolidation.consolidated.totalEquityCents, v9Consolidation.consolidated.totalAssetsCents - v9Consolidation.consolidated.totalLiabilitiesCents);
+
+  // Platform governance: ORG scope, field masking, parallel approvals, delegation and escalation.
+  const v9OrgUnit = await platform.createOrgUnit({ companyId: v8Company.id, code: `ORG-MY9-${suffix}`, name: 'MySQL 计划部' });
+  const v9OrgUser = await platform.createUser({ username: `my-org-${suffix}`, roleCode: 'PLANNER', dataScope: 'ORG', orgUnitId: v9OrgUnit.id, apiToken: `my-org-token-${suffix}` });
+  assert.equal(v9OrgUser.dataScope, 'ORG');
+  assert.equal(Number(v9OrgUser.companyId), Number(v8Company.id));
+  const v9OrgAuth = await platform.authenticateToken(`my-org-token-${suffix}`);
+  const v9OrgScope = platform.resolveDataScope(v9OrgAuth, null);
+  assert.equal(v9OrgScope.companyId, Number(v8Company.id));
+  assert.equal(v9OrgScope.orgUnitId, Number(v9OrgUnit.id));
+  const v9OrgCrossCompany = (() => { try { platform.resolveDataScope(v9OrgAuth, 1); return null; } catch (error) { return error; } })();
+  assert.equal(v9OrgCrossCompany?.code, 'DATA_SCOPE_VIOLATION');
+  assert.equal(v9OrgCrossCompany?.status, 403);
+  const v9Masked = platform.maskSensitiveFields({ username: 'plain', permissions: [] }, 'customers', [{ id: 1, credit_limit_cents: 500000 }]);
+  assert.equal(v9Masked[0].credit_limit_cents, null);
+  assert.deepEqual(v9Masked[0].maskedFields, ['credit_limit_cents']);
+  const v9SupplierMasked = platform.maskSensitiveFields({ username: 'plain', permissions: ['finance:read'] }, 'suppliers', [{ id: 1, tax_code_id: 3 }]);
+  assert.equal(v9SupplierMasked[0].tax_code_id, null);
+  const v9Visible = platform.maskSensitiveFields({ username: 'fin', permissions: ['field:customers.creditLimit'] }, 'customers', [{ id: 1, credit_limit_cents: 500000 }]);
+  assert.equal(v9Visible[0].credit_limit_cents, 500000);
+
+  await platform.createApprovalPolicy({ requestType: 'V9_AND', stepNo: 1, requiredRoleCode: 'ACCOUNTANT', approvalMode: 'AND', parallelGroup: 1 });
+  await platform.createApprovalPolicy({ requestType: 'V9_AND', stepNo: 2, requiredRoleCode: 'WAREHOUSE', approvalMode: 'AND', parallelGroup: 1 });
+  await platform.createApprovalPolicy({ requestType: 'V9_AND', stepNo: 3, requiredRoleCode: 'ADMIN' });
+  const v9AndRequest = await platform.submitApprovalRequest({ requestType: 'V9_AND', referenceType: 'TEST', referenceId: 101, title: 'MySQL 会签', amountCents: 1000, maker: 'maker-v9' });
+  assert.equal(v9AndRequest.totalSteps, 3);
+  assert.deepEqual(v9AndRequest.steps.map((step) => [step.stepNo, step.requiredRoleCode, step.status, step.approvalMode]), [
+    [1, 'ACCOUNTANT', 'PENDING', 'AND'], [2, 'WAREHOUSE', 'PENDING', 'AND'], [3, 'ADMIN', 'WAITING', 'SINGLE'],
+  ]);
+  const v9AndFirst = await platform.decideApprovalRequest(v9AndRequest.id, { checker: 'acc-and', decision: 'APPROVE' }, { username: 'acc-and', roleCode: 'ACCOUNTANT' });
+  assert.equal(v9AndFirst.status, 'PENDING');
+  assert.equal(v9AndFirst.groupPending, true);
+  const v9AndSecond = await platform.decideApprovalRequest(v9AndRequest.id, { checker: 'wh-and', decision: 'APPROVE' }, { username: 'wh-and', roleCode: 'WAREHOUSE' });
+  assert.equal(v9AndSecond.nextStep, 3);
+  const v9AndFinal = await platform.decideApprovalRequest(v9AndRequest.id, { checker: 'adm-and', decision: 'APPROVE' }, { username: 'adm-and', roleCode: 'ADMIN' });
+  assert.equal(v9AndFinal.status, 'APPROVED');
+
+  await platform.createApprovalPolicy({ requestType: 'V9_OR', stepNo: 1, requiredRoleCode: 'ACCOUNTANT', approvalMode: 'OR', parallelGroup: 1 });
+  await platform.createApprovalPolicy({ requestType: 'V9_OR', stepNo: 2, requiredRoleCode: 'AUDITOR', approvalMode: 'OR', parallelGroup: 1 });
+  const v9OrRequest = await platform.submitApprovalRequest({ requestType: 'V9_OR', referenceType: 'TEST', referenceId: 102, title: 'MySQL 或签', amountCents: 1000, maker: 'maker-v9' });
+  const v9OrDecision = await platform.decideApprovalRequest(v9OrRequest.id, { checker: 'aud-or', decision: 'APPROVE' }, { username: 'aud-or', roleCode: 'AUDITOR' });
+  assert.equal(v9OrDecision.status, 'APPROVED');
+  const v9OrSteps = (await platform.getApprovalRequest(v9OrRequest.id)).steps;
+  assert.equal(v9OrSteps.find((step) => Number(step.step_no) === 1).status, 'CANCELLED');
+
+  await platform.createApprovalPolicy({ requestType: 'V9_COND', stepNo: 1, requiredRoleCode: 'ACCOUNTANT', condition: { any: [{ department: 'IT' }, { amountCents: { gte: 500000 } }] } });
+  const v9CondMiss = await db.transaction((tx) => platform.findMatchingApprovalPolicies(tx, { requestType: 'V9_COND', amountCents: 100000, payload: { department: 'SALES' } }));
+  assert.equal(v9CondMiss.length, 0);
+  const v9CondHit = await db.transaction((tx) => platform.findMatchingApprovalPolicies(tx, { requestType: 'V9_COND', amountCents: 100000, payload: { department: 'IT' } }));
+  assert.equal(v9CondHit.length, 1);
+
+  await platform.createUser({ username: `aud-d9-${suffix}`, roleCode: 'AUDITOR' });
+  await platform.createUser({ username: `acc-d9-${suffix}`, roleCode: 'ACCOUNTANT' });
+  const v9Delegation = await platform.createApprovalDelegation({ delegatorUsername: `aud-d9-${suffix}`, delegateUsername: `acc-d9-${suffix}`, startDate: mrp.addDays(todayText, -1), endDate: mrp.addDays(todayText, 2) });
+  assert.equal(v9Delegation.delegateUsername, `acc-d9-${suffix}`);
+  await assert.rejects(platform.createApprovalDelegation({ delegatorUsername: `aud-d9-${suffix}`, delegateUsername: 'admin', startDate: todayText, endDate: mrp.addDays(todayText, 1) }), (error) => error.code === 'DELEGATION_OVERLAP' && error.status === 409);
+  await platform.createApprovalPolicy({ requestType: 'V9_ESC', stepNo: 1, requiredRoleCode: 'AUDITOR', escalateAfterHours: 2, escalateRoleCode: 'ADMIN' });
+  const v9DelegateRequest = await platform.submitApprovalRequest({ requestType: 'V9_ESC', referenceType: 'TEST', referenceId: 103, title: 'MySQL 委托审批', amountCents: 1000, maker: 'maker-v9' });
+  const v9DelegateDecision = await platform.decideApprovalRequest(v9DelegateRequest.id, { checker: `acc-d9-${suffix}`, decision: 'APPROVE' }, { username: `acc-d9-${suffix}`, roleCode: 'ACCOUNTANT' });
+  assert.equal(v9DelegateDecision.status, 'APPROVED');
+  assert.equal(v9DelegateDecision.delegatedFrom, `aud-d9-${suffix}`);
+
+  const v9EscalationRequest = await platform.submitApprovalRequest({ requestType: 'V9_ESC', referenceType: 'TEST', referenceId: 104, title: 'MySQL 超时升级', amountCents: 1000, maker: 'maker-v9' });
+  const v9Submitted = (await db.query('SELECT submitted_at FROM approval_requests WHERE id=?', [v9EscalationRequest.id])).rows[0].submitted_at;
+  const v9HoursLater = (hours) => new Date(new Date(`${String(v9Submitted).replace(' ', 'T')}Z`).getTime() + hours * 3600 * 1000).toISOString();
+  assert.equal((await platform.escalateOverdueApprovals({ requestId: v9EscalationRequest.id, asOf: v9HoursLater(1) })).escalatedCount, 0);
+  const v9Escalated = await platform.escalateOverdueApprovals({ requestId: v9EscalationRequest.id, asOf: v9HoursLater(3) });
+  assert.equal(v9Escalated.escalatedCount, 1);
+  assert.equal(v9Escalated.escalated[0].fromRole, 'AUDITOR');
+  assert.equal(v9Escalated.escalated[0].toRole, 'ADMIN');
+  assert.equal((await platform.escalateOverdueApprovals({ requestId: v9EscalationRequest.id, asOf: v9HoursLater(5) })).escalatedCount, 0);
+  const v9EscalatedDecision = await platform.decideApprovalRequest(v9EscalationRequest.id, { checker: 'adm-esc', decision: 'APPROVE' }, { username: 'adm-esc', roleCode: 'ADMIN' });
+  assert.equal(v9EscalatedDecision.status, 'APPROVED');
+
+  // Order approval matrix gates purchase receipt until the required role approves.
+  await platform.createApprovalPolicy({ requestType: 'PURCHASE_ORDER', stepNo: 1, requiredRoleCode: 'ACCOUNTANT', condition: { amountCents: { gte: 100000 } } });
+  const v9BigPoItem = await operations.createMaster('items', { code: `RM-MY9AP-${suffix}`, name: 'MySQL 审批原料', itemType: 'RAW', unit: '件', standardCost: 10 });
+  const v9BigPo = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v9BigPoItem, quantity: 10, unitPrice: 200 }] });
+  assert.equal((await db.query('SELECT approval_status FROM purchase_orders WHERE id=?', [v9BigPo])).rows[0].approval_status, 'PENDING');
+  await assert.rejects(operations.receivePurchaseOrder(v9BigPo), (error) => error.code === 'ORDER_APPROVAL_PENDING' && error.status === 409);
+  const v9PoApproval = (await platform.listApprovalRequests({ referenceType: 'PURCHASE_ORDER', referenceId: v9BigPo }))[0];
+  await platform.decideApprovalRequest(v9PoApproval.id, { checker: 'acc-po9', decision: 'APPROVE' }, { username: 'acc-po9', roleCode: 'ACCOUNTANT' });
+  assert.equal((await db.query('SELECT approval_status FROM purchase_orders WHERE id=?', [v9BigPo])).rows[0].approval_status, 'APPROVED');
+  assert.equal((await operations.receivePurchaseOrder(v9BigPo)).status, 'COMPLETED');
+  const v9SmallPo = await operations.createPurchaseOrder({ supplierId: 1, warehouseId, lines: [{ itemId: v9BigPoItem, quantity: 1, unitPrice: 100 }] });
+  assert.equal((await db.query('SELECT approval_status FROM purchase_orders WHERE id=?', [v9SmallPo])).rows[0].approval_status, 'NONE');
+
+  // MRP: item-group time fence, auto-firm, forecast accuracy and what-if scenarios.
+  const v9Group = await mrp.createItemGroup({ code: `GRP-MY9-${suffix}`, name: 'MySQL 时界物料组', timeFenceDays: 4 });
+  assert.equal(v9Group.timeFenceDays, 4);
+  await assert.rejects(mrp.createItemGroup({ code: `GRP-MY9-${suffix}`, name: '重复', timeFenceDays: 1 }), (error) => error.code === 'ITEM_GROUP_EXISTS' && error.status === 409);
+  const v9GroupItem = await operations.createMaster('items', { code: `RM-MY9GF-${suffix}`, name: 'MySQL 时界组物料', itemType: 'RAW', unit: '件', standardCost: 5, itemGroupId: v9Group.id, forecastConsumptionDays: 14 });
+  const v9GroupedRow = (await db.query('SELECT item_group_id, forecast_consumption_days, company_id FROM items WHERE id=?', [v9GroupItem])).rows[0];
+  assert.equal(Number(v9GroupedRow.item_group_id), Number(v9Group.id));
+  assert.equal(Number(v9GroupedRow.forecast_consumption_days), 14);
+  assert.equal(Number(v9GroupedRow.company_id), 1);
+  assert.ok((await mrp.listItemGroups()).some((entry) => Number(entry.id) === Number(v9Group.id) && Number(entry.item_count) >= 1));
+  await mrp.createPlannedIndependentRequirement({ itemId: v9GroupItem, warehouseId, quantity: 5, requirementDate: mrp.addDays(todayText, 2) });
+  const v9GroupRun = await mrp.runMrp({ horizonDays: 12, warehouseId, startDate: todayText, scopeItems: [v9GroupItem], timeFenceDays: 0 });
+  assert.equal(v9GroupRun.summary.timeFenceSkippedCount, 1, '物料组时界 4 天冻结 D+2 需求');
+  const v9GroupProposal = (await mrp.getMrpRun(v9GroupRun.id)).proposals.find((proposal) => Number(proposal.item_id) === Number(v9GroupItem));
+  assert.equal(String(v9GroupProposal.release_date).slice(0, 10), mrp.addDays(todayText, 4));
+
+  const v9FirmItem = await operations.createMaster('items', { code: `RM-MY9FM-${suffix}`, name: 'MySQL 自动确认物料', itemType: 'RAW', unit: '件', standardCost: 5 });
+  await mrp.createPlannedIndependentRequirement({ itemId: v9FirmItem, warehouseId, quantity: 3, requirementDate: mrp.addDays(todayText, 1) });
+  await mrp.createPlannedIndependentRequirement({ itemId: v9FirmItem, warehouseId, quantity: 4, requirementDate: mrp.addDays(todayText, 15) });
+  const v9FirmRun = await mrp.runMrp({ horizonDays: 25, warehouseId, startDate: todayText, scopeItems: [v9FirmItem], autoFirmDays: 3 });
+  assert.equal(v9FirmRun.summary.autoFirmedCount, 1);
+  const v9FirmProposals = (await mrp.getMrpRun(v9FirmRun.id)).proposals;
+  assert.equal(v9FirmProposals.find((proposal) => Number(proposal.quantity) === 3).status, 'FIRMED');
+  assert.equal(v9FirmProposals.find((proposal) => Number(proposal.quantity) === 4).status, 'PROPOSED');
+
+  const v9AccuracyItem = await operations.createMaster('items', { code: `FG-MY9AC-${suffix}`, name: 'MySQL 预测准确度成品', itemType: 'FINISHED', unit: '件', standardCost: 10, procurementType: 'PURCHASE', leadTimeDays: 0 });
+  await mrp.createDemandForecast({ itemId: v9AccuracyItem, warehouseId, forecastDate: todayText, quantity: 20 });
+  await operations.createSalesOrder({ customerId: v9ShipCustomer, warehouseId, lines: [{ itemId: v9AccuracyItem, quantity: 10, unitPrice: 20, confirmedDate: todayText }] });
+  const v9Accuracy = await mrp.getForecastAccuracy({ from: `${todayText.slice(0, 7)}-01`, to: mrp.addDays(`${todayText.slice(0, 8)}01`, 32) });
+  const v9AccuracyRow = v9Accuracy.items.find((entry) => Number(entry.itemId) === Number(v9AccuracyItem));
+  assert.ok(v9AccuracyRow);
+  assert.equal(v9AccuracyRow.forecastTotal, 20);
+  assert.equal(v9AccuracyRow.actualTotal, 10);
+  assert.equal(v9AccuracyRow.mapePercent, 100);
+  assert.equal(v9AccuracyRow.accuracyPercent, 0);
+
+  const v9RunCountBefore = Number((await db.query('SELECT COUNT(*) AS count FROM mrp_runs')).rows[0].count);
+  const v9WhatIf = await mrp.runWhatIfScenarios({
+    base: { horizonDays: 10, startDate: todayText, scopeItems: [v9GroupItem], warehouseId },
+    scenarios: [{ name: '基线', overrides: {} }, { name: '有限产能', overrides: { finiteCapacity: true } }],
+  });
+  assert.equal(v9WhatIf.simulated, true);
+  assert.equal(v9WhatIf.scenarioCount, 2);
+  assert.deepEqual(v9WhatIf.scenarios.map((entry) => entry.name), ['基线', '有限产能']);
+  assert.equal(Number((await db.query('SELECT COUNT(*) AS count FROM mrp_runs')).rows[0].count), v9RunCountBefore, 'what-if 不落库');
 
   const period = acceptedDate().slice(0, 7);
   const trial = await finance.getTrialBalance(period);

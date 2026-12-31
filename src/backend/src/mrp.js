@@ -207,15 +207,19 @@ export async function createItemSource(input) {
     if (!(priority >= 1)) fail(400, 'INVALID_PRIORITY', '来源优先级必须为正整数');
     const transportLeadTimeDays = input.transportLeadTimeDays === undefined ? 0 : Math.round(Number(input.transportLeadTimeDays));
     if (!(transportLeadTimeDays >= 0)) fail(400, 'INVALID_TRANSPORT_LEAD_TIME', '运输提前期不能为负数');
+    const minTransferQuantity = input.minTransferQuantity === undefined ? 0 : Number(input.minTransferQuantity);
+    if (!(minTransferQuantity >= 0)) fail(400, 'INVALID_MIN_TRANSFER_QUANTITY', '最小调拨量不能为负数');
+    const transferMultiple = input.transferMultiple === undefined ? 0 : Number(input.transferMultiple);
+    if (!(transferMultiple >= 0)) fail(400, 'INVALID_TRANSFER_MULTIPLE', '调拨批量倍数不能为负数');
     const existing = await rows(tx, 'SELECT id FROM item_sources WHERE item_id=? AND warehouse_id=? AND source_warehouse_id=?',
       [input.itemId, input.warehouseId, input.sourceWarehouseId]);
     if (existing.length) fail(409, 'ITEM_SOURCE_EXISTS', '该物料在此需求仓库下已配置相同来源仓库');
     const now = utcNow();
     const result = await tx.query(
-      'INSERT INTO item_sources (item_id, warehouse_id, source_warehouse_id, priority, transport_lead_time_days, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
-      [input.itemId, input.warehouseId, input.sourceWarehouseId, priority, transportLeadTimeDays, now, now],
+      'INSERT INTO item_sources (item_id, warehouse_id, source_warehouse_id, priority, transport_lead_time_days, min_transfer_quantity, transfer_multiple, active_flag, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      [input.itemId, input.warehouseId, input.sourceWarehouseId, priority, transportLeadTimeDays, minTransferQuantity, transferMultiple, now, now],
     );
-    return { id: Number(result.insertId), itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), sourceWarehouseId: Number(input.sourceWarehouseId), priority, transportLeadTimeDays };
+    return { id: Number(result.insertId), itemId: Number(input.itemId), warehouseId: Number(input.warehouseId), sourceWarehouseId: Number(input.sourceWarehouseId), priority, transportLeadTimeDays, minTransferQuantity, transferMultiple };
   });
 }
 
@@ -246,11 +250,14 @@ export async function cancelDemandForecast(id) {
  *  - forecastConsumptionDays: window used to consume open demand forecasts with real sales orders.
  *  - simulate: calculate a what-if plan without persisting run/proposals/traces/elements.
  */
-export async function runMrp({ horizonDays = 30, warehouseId = null, startDate = null, scopeItems = null, timeFenceDays = 0, forecastConsumptionDays = 7, simulate = false, forecastConsumptionStrategy = 'NEAREST', forecastVersion = null, finiteCapacity = false } = {}) {
+export async function runMrp({ horizonDays = 30, warehouseId = null, startDate = null, scopeItems = null, timeFenceDays = 0, forecastConsumptionDays = 7, simulate = false, forecastConsumptionStrategy = 'NEAREST', forecastVersion = null, finiteCapacity = false, autoFirmDays = 0, levelCapacity = false } = {}) {
   const horizonStart = startDate ?? utcDate();
   assertIsoDate(horizonStart, 'INVALID_START_DATE', '计划期起始日期');
   const horizonEnd = addDays(horizonStart, horizonDays - 1);
   const fenceDays = Math.max(0, Math.round(Number(timeFenceDays) || 0));
+  const autoFirmWindowDays = Math.max(0, Math.round(Number(autoFirmDays) || 0));
+  const levelingEnabled = Boolean(levelCapacity);
+  const QTY_EPSILON = 0.0001;
   const consumptionWindow = Math.max(0, Math.round(Number(forecastConsumptionDays) || 0));
   const consumptionStrategy = String(forecastConsumptionStrategy ?? 'NEAREST').trim().toUpperCase();
   if (!['NEAREST', 'FORWARD', 'BACKWARD'].includes(consumptionStrategy)) fail(400, 'INVALID_CONSUMPTION_STRATEGY', '预测消耗策略只能是 NEAREST、FORWARD 或 BACKWARD');
@@ -280,6 +287,9 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     }));
     const itemById = new Map(items.map((item) => [item.id, item]));
     const requestedItemIds = scopeItems?.length ? new Set(scopeItems.map(Number)) : null;
+    // MRP group time fence: used when an item has no item-level time fence of its own.
+    const itemGroupRows = await rows(tx, 'SELECT id, time_fence_days FROM item_groups WHERE active_flag=1');
+    const groupFenceById = new Map(itemGroupRows.map((row) => [Number(row.id), Math.max(0, Math.round(Number(row.time_fence_days) || 0))]));
 
     // Factory calendar: days explicitly marked as non-working are skipped when offsetting lead times.
     const calendarRows = await rows(tx, 'SELECT calendar_date, is_workday, capacity_minutes FROM work_calendar ORDER BY calendar_date');
@@ -414,7 +424,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       const { date, reason } = effectiveDate(rawDate);
       bucketPush(demandsByKey, keyOf(itemId, whId), { quantity, dueDate: date, sourceType: 'SALES_ORDER_LINE', sourceId: toNumber(row.line_id), sourceNo: row.order_no });
       addElement(itemId, whId, { elementType: 'SALES_ORDER', direction: 'DEMAND', quantity, dueDate: date, sourceType: 'SALES_ORDER_LINE', sourceId: toNumber(row.line_id), includedFlag: 1, reason });
-      salesDemandEntries.push({ key: keyOf(itemId, whId), date, quantity });
+      salesDemandEntries.push({ key: keyOf(itemId, whId), itemId, date, quantity });
     }
 
     for (const row of pirs) {
@@ -438,8 +448,11 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     for (const forecast of forecastStates) bucketPush(forecastByKey, keyOf(forecast.itemId, forecast.warehouseId), forecast);
     let forecastConsumedQuantity = 0;
     for (const demand of salesDemandEntries) {
+      // Per-item forecast consumption window overrides the run-level window when configured.
+      const itemConsumptionDays = Number(itemById.get(demand.itemId)?.forecast_consumption_days ?? 0) > 0
+        ? Math.round(Number(itemById.get(demand.itemId).forecast_consumption_days)) : consumptionWindow;
       const candidates = (forecastByKey.get(demand.key) ?? [])
-        .filter((forecast) => forecast.remaining > 0 && Math.abs(dayDiff(forecast.forecastDate, demand.date)) <= consumptionWindow)
+        .filter((forecast) => forecast.remaining > 0 && Math.abs(dayDiff(forecast.forecastDate, demand.date)) <= itemConsumptionDays)
         .sort((left, right) => {
           const leftDiff = dayDiff(left.forecastDate, demand.date);
           const rightDiff = dayDiff(right.forecastDate, demand.date);
@@ -572,7 +585,11 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       infeasibleProposalCount: 0, bucketCount: 0, exceptionCount: 0, exceptions: {},
       forecastConsumedQuantity, forecastRemainingQuantity, forecastDemandCount: forecastStates.filter((forecast) => forecast.remaining > 0).length,
       timeFenceSkippedCount: 0, calendarAdjustedCount: 0, simulated: Boolean(simulate), capacityDelayedCount: 0,
+      autoFirmedCount: 0, levelCapacity: levelingEnabled, leveledProposalCount: 0,
     };
+    // Source-warehouse availability tracking for transfers: once a transfer is planned out of a source
+    // warehouse its quantity is reserved so later proposals do not promise the same source stock twice.
+    const transferReserved = new Map();
     // While a shortage can only be released before the horizon start it is reported once as infeasible and
     // not counted as supply; later buckets reuse that held exception until a feasible release date is reached.
     const infeasibleCoverage = new Map();
@@ -600,15 +617,21 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
         const safety = safetyApplies ? item.safety_stock : 0;
         if (!hasDirectDemand && !hasSupply && !hasStock && !(safety > 0)) continue;
         summary.itemCount += 1;
-        // Item-level time fence overrides the run-level fence when configured.
-        const itemFenceDays = Number(item.time_fence_days) > 0 ? Math.round(Number(item.time_fence_days)) : fenceDays;
+        // Time fence precedence: item-level override > MRP item-group fence > run-level fence.
+        const groupFenceDays = item.item_group_id ? Number(groupFenceById.get(Number(item.item_group_id)) ?? 0) : 0;
+        const itemFenceDays = Number(item.time_fence_days) > 0 ? Math.round(Number(item.time_fence_days)) : groupFenceDays > 0 ? groupFenceDays : fenceDays;
         const fenceEnd = itemFenceDays > 0 ? addDays(horizonStart, itemFenceDays - 1) : null;
         const explicitSources = (sourcesByKey.get(key) ?? [])
           .filter((source) => Number(source.source_warehouse_id) !== warehouse && allWarehouses.includes(Number(source.source_warehouse_id)));
         const transferOption = explicitSources.length
-          ? { sourceWarehouseId: Number(explicitSources[0].source_warehouse_id), transportLeadTimeDays: Math.max(0, Math.round(Number(explicitSources[0].transport_lead_time_days ?? 0))) }
+          ? {
+            sourceWarehouseId: Number(explicitSources[0].source_warehouse_id),
+            transportLeadTimeDays: Math.max(0, Math.round(Number(explicitSources[0].transport_lead_time_days ?? 0))),
+            minTransferQuantity: Math.max(0, Number(explicitSources[0].min_transfer_quantity ?? 0)),
+            transferMultiple: Math.max(0, Number(explicitSources[0].transfer_multiple ?? 0)),
+          }
           : (item.source_warehouse_id && item.source_warehouse_id !== warehouse && allWarehouses.includes(item.source_warehouse_id)
-            ? { sourceWarehouseId: item.source_warehouse_id, transportLeadTimeDays: 0 } : null);
+            ? { sourceWarehouseId: item.source_warehouse_id, transportLeadTimeDays: 0, minTransferQuantity: 0, transferMultiple: 0 } : null);
         const demandByDate = new Map();
         const supplyByDate = new Map();
         for (const demand of demandsByKey.get(key) ?? []) bucketPush(demandByDate, demand.dueDate, demand);
@@ -649,33 +672,75 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
           }
           let plannedReceipt = 0;
           if (shortageToPlan > 0) {
-            const chunks = computeLotChunks(shortageToPlan, {
-              minimum: item.min_order_qty,
-              maximum: item.max_order_qty,
-              multiple: item.order_multiple,
-              fixed: item.fixed_order_qty,
-            });
+            const originalShortage = shortageToPlan;
+            const planEntries = [];
             const transferSourceId = transferOption?.sourceWarehouseId ?? null;
-            const proposalType = transferSourceId ? 'STOCK_TRANSFER' : (item.procurement_type === 'MAKE' ? 'PLANNED_ORDER' : 'PURCHASE_REQUISITION');
-            const bom = bomByOutput.get(itemId);
-            let baseException = null;
-            if (proposalType === 'PLANNED_ORDER') {
-              if (!bom || !bom.lines.length) baseException = 'BOM_MISSING';
-              else if (bom.lines.some((line) => !itemById.has(line.componentItemId))) baseException = 'BOM_COMPONENT_INACTIVE';
+            if (transferSourceId) {
+              // Transfer lot sizing honours the source's minimum transfer quantity / transfer multiple and
+              // caps the transfer at the source warehouse's remaining available stock. Shortage that cannot
+              // be sourced from the source warehouse falls back to purchase requisition / planned order.
+              const sourceKey = keyOf(itemId, transferSourceId);
+              const sourceBalance = balanceByKey.get(sourceKey);
+              const sourceAvailable = roundQuantity((sourceBalance?.quantity ?? 0) - (transferReserved.get(sourceKey) ?? 0));
+              const transferMinimum = Math.max(0, Number(transferOption.minTransferQuantity ?? 0));
+              const transferMultiple = Math.max(0, Number(transferOption.transferMultiple ?? 0));
+              let desired = shortageToPlan;
+              if (transferMinimum > 0 && desired < transferMinimum) desired = transferMinimum;
+              if (transferMultiple > 0) desired = Math.ceil(desired / transferMultiple - 1e-9) * transferMultiple;
+              // When the source warehouse is itself inside this planning scope its own MRP pass nets the
+              // transfer demand against its stock and replenishes any shortfall, so the transfer is not
+              // capped here. When the source is outside the scope (single-warehouse run) only its currently
+              // unreserved stock can be promised; excess demand falls back to a local purchase/planned order.
+              const sourceInPlan = warehouseSet.has(transferSourceId);
+              let transferQuantity = 0;
+              if (sourceInPlan || sourceAvailable > 0) {
+                let capped = sourceInPlan ? desired : Math.min(desired, sourceAvailable);
+                if (transferMinimum > 0 && capped < transferMinimum - QTY_EPSILON) capped = 0;
+                if (transferMultiple > 0 && capped > 0) capped = Math.floor((capped + QTY_EPSILON) / transferMultiple) * transferMultiple;
+                transferQuantity = roundQuantity(Math.max(0, capped));
+              }
+              if (transferQuantity > 0) {
+                transferReserved.set(sourceKey, roundQuantity((transferReserved.get(sourceKey) ?? 0) + transferQuantity));
+                planEntries.push({ type: 'STOCK_TRANSFER', quantity: transferQuantity, sourceWarehouseId: transferSourceId });
+                shortageToPlan = transferQuantity + QTY_EPSILON >= shortageToPlan ? 0 : roundQuantity(shortageToPlan - transferQuantity);
+              }
+            }
+            if (shortageToPlan > QTY_EPSILON) {
+              const fallbackType = item.procurement_type === 'MAKE' ? 'PLANNED_ORDER' : 'PURCHASE_REQUISITION';
+              const fallbackChunks = computeLotChunks(shortageToPlan, {
+                minimum: item.min_order_qty,
+                maximum: item.max_order_qty,
+                multiple: item.order_multiple,
+                fixed: item.fixed_order_qty,
+              });
+              for (const chunk of fallbackChunks) {
+                if (chunk > 0) planEntries.push({ type: fallbackType, quantity: chunk, sourceWarehouseId: null });
+              }
             }
             const infeasible = releaseDate < horizonStart;
-            const exceptionCode = infeasible ? 'RELEASE_DATE_BEFORE_HORIZON' : (baseException ?? (chunks.length > 1 ? 'LOT_SPLIT' : null));
+            const sameTypeCount = (type) => planEntries.filter((entry) => entry.type === type).length;
+            const matrixException = proposalType => {
+              if (proposalType !== 'PLANNED_ORDER') return null;
+              const bom = bomByOutput.get(itemId);
+              if (!bom || !bom.lines.length) return 'BOM_MISSING';
+              if (bom.lines.some((line) => !itemById.has(line.componentItemId))) return 'BOM_COMPONENT_INACTIVE';
+              return null;
+            };
             const unit = item.unit;
-            const nestedException = infeasible && baseException ? `；${exceptionLabels[baseException] ?? baseException}` : '';
             if (calendarAdjusted) summary.calendarAdjustedCount += 1;
-            for (const chunk of chunks) {
-              if (!(chunk > 0)) continue;
+            for (const entry of planEntries) {
+              const proposalType = entry.type;
+              const sourceWarehouseId = entry.sourceWarehouseId;
+              const baseException = matrixException(proposalType);
+              const chunk = entry.quantity;
+              const lotSplit = (proposalType === 'PURCHASE_REQUISITION' || proposalType === 'PLANNED_ORDER') && sameTypeCount(proposalType) > 1;
+              const exceptionCode = infeasible ? 'RELEASE_DATE_BEFORE_HORIZON' : (baseException ?? (lotSplit ? 'LOT_SPLIT' : null));
+              const nestedException = infeasible && baseException ? `；${exceptionLabels[baseException] ?? baseException}` : '';
               const reason = infeasible
-                ? `不可行：下达日 ${releaseDate} 早于计划期起始日 ${horizonStart}，未计入预计可用量（净需求 ${shortageToPlan}：需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}${nestedException}）`
-                : `净需求 ${shortageToPlan}（需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}）${calendarAdjusted ? `；工厂日历调整下达日 ${releaseDate}` : ''}`;
-              const coveredJson = JSON.stringify(demandEntries.map((entry) => ({ sourceType: entry.sourceType, sourceId: entry.sourceId, sourceNo: entry.sourceNo, quantity: entry.quantity })));
+                ? `不可行：下达日 ${releaseDate} 早于计划期起始日 ${horizonStart}，未计入预计可用量（净需求 ${originalShortage}：需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}${nestedException}）`
+                : `净需求 ${originalShortage}（需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}）${calendarAdjusted ? `；工厂日历调整下达日 ${releaseDate}` : ''}`;
+              const coveredJson = JSON.stringify(demandEntries.map((item) => ({ sourceType: item.sourceType, sourceId: item.sourceId, sourceNo: item.sourceNo, quantity: item.quantity })));
               let proposalId;
-              const sourceWarehouseId = proposalType === 'STOCK_TRANSFER' ? transferSourceId : null;
               if (simulate) {
                 tempProposalId -= 1;
                 proposalId = tempProposalId;
@@ -710,6 +775,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
                 infeasibleCoverage.set(key, roundQuantity((infeasibleCoverage.get(key) ?? 0) + chunk));
                 continue;
               }
+              const bom = bomByOutput.get(itemId);
               if (proposalType === 'PLANNED_ORDER' && bom && bom.lines.length) {
                 for (const line of bom.lines) {
                   const componentItemId = line.componentItemId;
@@ -722,10 +788,12 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
                   addElement(componentItemId, warehouse, { elementType: 'DEPENDENT_DEMAND', direction: 'DEMAND', quantity: componentQuantity, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: null });
                 }
               }
-              if (proposalType === 'STOCK_TRANSFER' && warehouseSet.has(transferSourceId)) {
-                // The source warehouse must replenish what the transfer will ship out.
-                bucketPush(demandsByKey, keyOf(itemId, transferSourceId), { quantity: chunk, dueDate: releaseDate, sourceType: 'STOCK_TRANSFER_DEMAND', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
-                addElement(itemId, transferSourceId, { elementType: 'TRANSFER_DEMAND', direction: 'DEMAND', quantity: chunk, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: `调拨至仓库 ${warehouse}` });
+              if (proposalType === 'STOCK_TRANSFER' && warehouseSet.has(sourceWarehouseId)) {
+                // The source warehouse must replenish what the transfer will ship out. Because the source
+                // warehouse may itself be configured with a source, this creates a multi-level transfer chain;
+                // each level adds a demand for its own source warehouse during the same run.
+                bucketPush(demandsByKey, keyOf(itemId, sourceWarehouseId), { quantity: chunk, dueDate: releaseDate, sourceType: 'STOCK_TRANSFER_DEMAND', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
+                addElement(itemId, sourceWarehouseId, { elementType: 'TRANSFER_DEMAND', direction: 'DEMAND', quantity: chunk, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: `调拨至仓库 ${warehouse}` });
               }
               plannedReceipt = roundQuantity(plannedReceipt + chunk);
             }
@@ -740,6 +808,18 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
           }
           summary.bucketCount += 1;
         }
+      }
+    }
+
+    // Auto-firm: proposals whose receipt date falls inside the auto-firm window are created as FIRMED so the
+    // next MRP run treats them as fixed supply instead of re-planning them.
+    if (autoFirmWindowDays > 0) {
+      const firmUntil = addDays(horizonStart, autoFirmWindowDays - 1);
+      if (simulate) {
+        summary.autoFirmedCount = pendingProposals.filter((proposal) => proposal.feasible_flag === 1 && String(proposal.receipt_date) <= firmUntil).length;
+      } else {
+        const firmResult = await tx.query("UPDATE mrp_proposals SET status='FIRMED', updated_at=? WHERE run_id=? AND status='PROPOSED' AND feasible_flag=1 AND receipt_date<=?", [now, runId, firmUntil]);
+        summary.autoFirmedCount = Number(firmResult.affectedRows ?? summary.autoFirmedCount ?? 0);
       }
     }
 
@@ -766,6 +846,30 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
         let left = Math.round(minutes);
         let guard = 0;
         let lastDate = date;
+        if (levelingEnabled) {
+          // Capacity levelling: spread load by choosing the workday within the horizon with the largest
+          // remaining capacity (earliest on ties), instead of always loading the earliest day first.
+          let bestDate = null;
+          let bestAvailable = 0;
+          let scanDate = date;
+          let scanGuard = 0;
+          while (scanDate <= horizonEnd && scanGuard < 1300) {
+            const calendarCap = calendarCapacity.get(scanDate) ?? 0;
+            const dailyCap = calendarCap > 0 ? calendarCap : (centerCapacity.get(workCenterId) ?? 480);
+            const available = dailyCap - (capacityUsage.get(`${workCenterId}:${scanDate}`) ?? 0);
+            if (available > bestAvailable) { bestAvailable = available; bestDate = scanDate; }
+            scanDate = nextWorkdayDate(addDays(scanDate, 1));
+            scanGuard += 1;
+          }
+          if (bestDate && bestAvailable > 0) {
+            const take = Math.min(bestAvailable, left);
+            capacityUsage.set(`${workCenterId}:${bestDate}`, (capacityUsage.get(`${workCenterId}:${bestDate}`) ?? 0) + take);
+            left -= take;
+            lastDate = bestDate;
+            if (left <= 0) { summary.leveledProposalCount += 1; return lastDate; }
+            date = nextWorkdayDate(addDays(bestDate, 1));
+          }
+        }
         while (left > 0 && guard < 4000) {
           const key = `${workCenterId}:${date}`;
           const calendarCap = calendarCapacity.get(date) ?? 0;
@@ -816,7 +920,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       }
     }
     if (simulate) {
-      return { simulated: true, id: null, runNo: null, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, forecastConsumptionStrategy: consumptionStrategy, forecastVersion: forecastVersionFilter, finiteCapacity: capacityConstrained, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'SIMULATED', summary, proposals: pendingProposals };
+      return { simulated: true, id: null, runNo: null, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, forecastConsumptionStrategy: consumptionStrategy, forecastVersion: forecastVersionFilter, finiteCapacity: capacityConstrained, levelCapacity: levelingEnabled, autoFirmDays: autoFirmWindowDays, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'SIMULATED', summary, proposals: pendingProposals };
     }
 
     for (const element of elements) {
@@ -829,7 +933,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     // Non-firm proposals from earlier runs are superseded by this completed run; firm/converted proposals are preserved.
     await tx.query("UPDATE mrp_proposals SET status='OBSOLETE', updated_at=? WHERE status='PROPOSED' AND run_id<>?", [now, runId]);
     await tx.query('UPDATE mrp_runs SET status=?, summary_json=?, completed_at=? WHERE id=?', ['COMPLETED', JSON.stringify(summary), utcNow(), runId]);
-    return { id: runId, runNo, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, forecastConsumptionStrategy: consumptionStrategy, forecastVersion: forecastVersionFilter, finiteCapacity: capacityConstrained, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'COMPLETED', summary };
+    return { id: runId, runNo, horizonStart, horizonEnd, horizonDays, warehouseId: warehouseId ?? null, timeFenceDays: fenceDays, forecastConsumptionDays: consumptionWindow, forecastConsumptionStrategy: consumptionStrategy, forecastVersion: forecastVersionFilter, finiteCapacity: capacityConstrained, levelCapacity: levelingEnabled, autoFirmDays: autoFirmWindowDays, algorithmVersion: ALGORITHM_VERSION, inputHash, status: 'COMPLETED', summary };
   });
 }
 
@@ -1019,4 +1123,119 @@ export async function convertProposal(id) {
     await tx.query('UPDATE mrp_proposals SET status=?, converted_document_type=?, converted_document_id=?, updated_at=? WHERE id=?', ['CONVERTED', documentType, documentId, now, proposal.id]);
     return { proposalId: proposal.id, status: 'CONVERTED', documentType, documentId, documentNo: documentNoValue, existing: false };
   });
+}
+
+// ---- Item groups (MRP group time fence) -----------------------------------------------------------------------
+
+export async function createItemGroup(input) {
+  return db.transaction(async (tx) => {
+    const existing = await rows(tx, 'SELECT id FROM item_groups WHERE code=?', [input.code]);
+    if (existing.length) fail(409, 'ITEM_GROUP_EXISTS', `物料组 ${input.code} 已存在`);
+    const timeFenceDays = input.timeFenceDays === undefined ? 0 : Math.round(Number(input.timeFenceDays));
+    if (!(timeFenceDays >= 0)) fail(400, 'INVALID_TIME_FENCE', '物料组计划时界不能为负数');
+    const now = utcNow();
+    const result = await tx.query('INSERT INTO item_groups (code, name, time_fence_days, active_flag, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      [input.code, input.name, timeFenceDays, now, now]);
+    return { id: Number(result.insertId), code: input.code, name: input.name, timeFenceDays, activeFlag: 1 };
+  });
+}
+
+export async function listItemGroups() {
+  return (await db.query(`SELECT g.*, (SELECT COUNT(*) FROM items i WHERE i.item_group_id=g.id) AS item_count
+    FROM item_groups g ORDER BY g.code`)).rows;
+}
+
+// ---- Forecast accuracy analysis --------------------------------------------------------------------------------
+
+/**
+ * Compare committed demand forecasts against actual sales-order demand per item and month. Returns per-period
+ * absolute error, bias and MAPE (mean absolute percentage error; periods with zero actual count as 100%).
+ */
+export async function getForecastAccuracy({ from = null, to = null } = {}) {
+  const toDate = to ?? utcDate();
+  const fromDate = from ?? `${toDate.slice(0, 4)}-01-01`;
+  assertIsoDate(fromDate, 'INVALID_ACCURACY_RANGE', '预测准确度起始日期');
+  assertIsoDate(toDate, 'INVALID_ACCURACY_RANGE', '预测准确度结束日期');
+  const forecastRows = await rows(db, `SELECT item_id, substr(forecast_date, 1, 7) AS period, SUM(quantity) AS forecast_quantity
+    FROM demand_forecasts WHERE forecast_date>=? AND forecast_date<=? GROUP BY item_id, substr(forecast_date, 1, 7)`, [fromDate, toDate]);
+  const actualRows = await rows(db, `SELECT l.item_id, substr(COALESCE(l.confirmed_date, l.requested_date, o.order_date), 1, 7) AS period,
+    SUM(l.ordered_quantity - l.shipped_quantity) AS actual_quantity
+    FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id
+    WHERE o.status<>'CANCELLED' AND COALESCE(l.confirmed_date, l.requested_date, o.order_date)>=? AND COALESCE(l.confirmed_date, l.requested_date, o.order_date)<=?
+    GROUP BY l.item_id, substr(COALESCE(l.confirmed_date, l.requested_date, o.order_date), 1, 7)`, [fromDate, toDate]);
+  const itemRows = await rows(db, 'SELECT id, code, name FROM items');
+  const itemMap = new Map(itemRows.map((item) => [Number(item.id), item]));
+  const buckets = new Map();
+  const touch = (itemId, period) => {
+    const key = `${itemId}|${period}`;
+    if (!buckets.has(key)) buckets.set(key, { itemId: Number(itemId), period, forecastQuantity: 0, actualQuantity: 0 });
+    return buckets.get(key);
+  };
+  for (const row of forecastRows) touch(row.item_id, row.period).forecastQuantity = roundQuantity(Number(row.forecast_quantity ?? 0));
+  for (const row of actualRows) touch(row.item_id, row.period).actualQuantity = roundQuantity(Number(row.actual_quantity ?? 0));
+  const byItem = new Map();
+  for (const bucket of buckets.values()) {
+    const absoluteError = roundQuantity(Math.abs(bucket.forecastQuantity - bucket.actualQuantity));
+    const errorPercent = bucket.actualQuantity > 0 ? Math.round((absoluteError / bucket.actualQuantity) * 10000) / 100
+      : bucket.forecastQuantity > 0 ? 100 : 0;
+    const entry = {
+      period: bucket.period, forecastQuantity: bucket.forecastQuantity, actualQuantity: bucket.actualQuantity,
+      absoluteError, biasQuantity: roundQuantity(bucket.forecastQuantity - bucket.actualQuantity), errorPercent,
+    };
+    const list = byItem.get(bucket.itemId) ?? [];
+    list.push(entry);
+    byItem.set(bucket.itemId, list);
+  }
+  const items = [...byItem.entries()].map(([itemId, periods]) => {
+    const sorted = [...periods].sort((left, right) => left.period.localeCompare(right.period));
+    const forecastTotal = roundQuantity(sorted.reduce((sum, entry) => sum + entry.forecastQuantity, 0));
+    const actualTotal = roundQuantity(sorted.reduce((sum, entry) => sum + entry.actualQuantity, 0));
+    const absoluteErrorTotal = roundQuantity(sorted.reduce((sum, entry) => sum + entry.absoluteError, 0));
+    const mapePercent = Math.round((sorted.reduce((sum, entry) => sum + entry.errorPercent, 0) / sorted.length) * 100) / 100;
+    const item = itemMap.get(itemId);
+    return {
+      itemId, itemCode: item?.code ?? null, itemName: item?.name ?? null,
+      periods: sorted, forecastTotal, actualTotal, absoluteErrorTotal,
+      biasPercent: actualTotal > 0 ? Math.round(((forecastTotal - actualTotal) / actualTotal) * 10000) / 100 : null,
+      mapePercent, accuracyPercent: Math.max(0, Math.round((100 - mapePercent) * 100) / 100),
+    };
+  }).sort((left, right) => right.mapePercent - left.mapePercent || left.itemId - right.itemId);
+  const overallMape = items.length ? Math.round((items.reduce((sum, item) => sum + item.mapePercent, 0) / items.length) * 100) / 100 : 0;
+  return {
+    from: fromDate, to: toDate, itemCount: items.length, items,
+    overall: {
+      forecastTotal: roundQuantity(items.reduce((sum, item) => sum + item.forecastTotal, 0)),
+      actualTotal: roundQuantity(items.reduce((sum, item) => sum + item.actualTotal, 0)),
+      mapePercent: overallMape, accuracyPercent: Math.max(0, Math.round((100 - overallMape) * 100) / 100),
+    },
+  };
+}
+
+// ---- What-if scenarios -----------------------------------------------------------------------------------------
+
+/**
+ * Run several simulate-only MRP scenarios against an optional shared base option set and return their summaries
+ * side by side (no run/proposal rows persisted). Each scenario = { name, overrides: {...runMrp options} }.
+ */
+export async function runWhatIfScenarios({ base = {}, scenarios = [] } = {}) {
+  if (!Array.isArray(scenarios) || !scenarios.length) fail(400, 'SCENARIOS_REQUIRED', '至少需要提供一个模拟情景');
+  if (scenarios.length > 10) fail(400, 'TOO_MANY_SCENARIOS', '一次最多运行 10 个模拟情景');
+  const results = [];
+  for (const [index, scenario] of scenarios.entries()) {
+    const name = String(scenario?.name ?? `SCENARIO-${index + 1}`).trim();
+    const overrides = scenario?.overrides && typeof scenario.overrides === 'object' ? scenario.overrides : {};
+    const result = await runMrp({ ...base, ...overrides, simulate: true });
+    results.push({
+      name, horizonStart: result.horizonStart, horizonEnd: result.horizonEnd,
+      overrides, summary: result.summary,
+      proposalCount: result.summary.proposalCount,
+      purchaseProposalCount: result.summary.purchaseProposalCount,
+      plannedOrderCount: result.summary.plannedOrderCount,
+      stockTransferProposalCount: result.summary.stockTransferProposalCount,
+      infeasibleProposalCount: result.summary.infeasibleProposalCount,
+      exceptionCount: result.summary.exceptionCount,
+      capacityDelayedCount: result.summary.capacityDelayedCount,
+    });
+  }
+  return { simulated: true, scenarioCount: results.length, base, scenarios: results };
 }

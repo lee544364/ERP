@@ -3,6 +3,7 @@ import { fail } from './errors.js';
 import { assertIsoDate } from './bounds.js';
 import { documentNo, moneyCents, numericSourceId, postJournal, utcDate, utcNow } from './accounting.js';
 import { applyInventory, getStockBalance } from './inventory.js';
+import { createInspectionLot } from './quality.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 const roundQuantity = (value) => Math.round(Number(value) * 1000) / 1000;
@@ -40,13 +41,13 @@ export async function scheduleProductionOperations({ startDate = utcDate(), hori
       return value;
     };
     const centers = new Map((await rows(tx, 'SELECT id, daily_capacity_minutes FROM work_centers')).map((center) => [Number(center.id), Number(center.daily_capacity_minutes ?? 480)]));
-    const dayCapacity = (workCenterId, date) => {
+    const dayCapacity = (workCenterId, date, parallelMachines = 1) => {
       const entry = calendarMap.get(date);
-      if (entry && Number(entry.capacity_minutes) > 0) return Number(entry.capacity_minutes);
-      return centers.get(workCenterId) ?? 480;
+      const base = entry && Number(entry.capacity_minutes) > 0 ? Number(entry.capacity_minutes) : (centers.get(workCenterId) ?? 480);
+      return base * Math.max(1, Math.round(Number(parallelMachines) || 1));
     };
     const usage = new Map();
-    const allocate = (workCenterId, minutes, fromDate) => {
+    const allocate = (workCenterId, minutes, fromDate, parallelMachines = 1) => {
       let date = nextWorkday(fromDate);
       let left = Math.round(minutes);
       let guard = 0;
@@ -54,7 +55,7 @@ export async function scheduleProductionOperations({ startDate = utcDate(), hori
       let lastDate = date;
       while (left > 0 && guard < 4000) {
         const key = `${workCenterId}:${date}`;
-        const available = dayCapacity(workCenterId, date) - (usage.get(key) ?? 0);
+        const available = dayCapacity(workCenterId, date, parallelMachines) - (usage.get(key) ?? 0);
         if (available > 0) {
           const take = Math.min(available, left);
           usage.set(key, (usage.get(key) ?? 0) + take);
@@ -67,7 +68,8 @@ export async function scheduleProductionOperations({ startDate = utcDate(), hori
       return { startDate: firstDate ?? nextWorkday(fromDate), endDate: lastDate, minutes: Math.round(minutes) };
     };
     const operations = await rows(tx, `SELECT o.id, o.production_order_id, o.sequence_no, o.operation_code, o.operation_name, o.work_center_id,
-      o.planned_quantity, o.completed_quantity, po.order_no, po.due_date, po.order_date, pr.standard_minutes_per_unit
+      o.planned_quantity, o.completed_quantity, o.schedule_locked, o.scheduled_start_date, o.scheduled_end_date, o.scheduled_minutes,
+      po.order_no, po.due_date, po.order_date, pr.standard_minutes_per_unit, pr.setup_minutes, pr.parallel_machines
       FROM production_operations o JOIN production_orders po ON po.id=o.production_order_id JOIN product_routings pr ON pr.id=o.routing_id
       WHERE po.status IN ('OPEN','IN_PROGRESS') AND o.status<>'COMPLETED' ORDER BY o.production_order_id, o.sequence_no, o.id`);
     const orderMap = new Map();
@@ -91,15 +93,27 @@ export async function scheduleProductionOperations({ startDate = utcDate(), hori
       const scheduledOperations = [];
       for (const operation of order.operations) {
         const remaining = Math.max(0, Number(operation.planned_quantity) - Number(operation.completed_quantity));
-        const minutes = Math.round(remaining * Number(operation.standard_minutes_per_unit ?? 0));
-        if (!(minutes > 0)) {
-          scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: 0, scheduledStartDate: null, scheduledEndDate: null });
+        const parallelMachines = Math.max(1, Math.round(Number(operation.parallel_machines) || 1));
+        if (Number(operation.schedule_locked) === 1) {
+          // Locked operations keep their frozen schedule and do not consume rescheduling capacity.
+          const lockedStart = operation.scheduled_start_date ? String(operation.scheduled_start_date).slice(0, 10) : null;
+          const lockedEnd = operation.scheduled_end_date ? String(operation.scheduled_end_date).slice(0, 10) : lockedStart;
+          scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: Number(operation.scheduled_minutes ?? 0), scheduledStartDate: lockedStart, scheduledEndDate: lockedEnd, locked: true });
+          if (lockedStart && (!orderStart || lockedStart < orderStart)) orderStart = lockedStart;
+          if (lockedEnd && (!orderEnd || lockedEnd > orderEnd)) orderEnd = lockedEnd;
+          if (lockedEnd) cursor = lockedEnd;
           continue;
         }
-        const slot = allocate(Number(operation.work_center_id), minutes, cursor);
+        const setupMinutes = Math.max(0, Math.round(Number(operation.setup_minutes ?? 0)));
+        const minutes = Math.round(remaining * Number(operation.standard_minutes_per_unit ?? 0)) + setupMinutes;
+        if (!(minutes > 0)) {
+          scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: 0, scheduledStartDate: null, scheduledEndDate: null, locked: false });
+          continue;
+        }
+        const slot = allocate(Number(operation.work_center_id), minutes, cursor, parallelMachines);
         await tx.query('UPDATE production_operations SET scheduled_start_date=?, scheduled_end_date=?, scheduled_minutes=?, updated_at=? WHERE id=?',
           [slot.startDate, slot.endDate, slot.minutes, now, operation.id]);
-        scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: slot.minutes, scheduledStartDate: slot.startDate, scheduledEndDate: slot.endDate });
+        scheduledOperations.push({ operationId: Number(operation.id), operationCode: operation.operation_code, workCenterId: Number(operation.work_center_id), minutes: slot.minutes, setupMinutes, parallelMachines, scheduledStartDate: slot.startDate, scheduledEndDate: slot.endDate, locked: false });
         if (!orderStart || slot.startDate < orderStart) orderStart = slot.startDate;
         if (!orderEnd || slot.endDate > orderEnd) orderEnd = slot.endDate;
         cursor = slot.endDate;
@@ -111,8 +125,19 @@ export async function scheduleProductionOperations({ startDate = utcDate(), hori
       startDate: start, horizonDays: horizon, horizonEnd,
       scheduledOrderCount: results.length,
       lateOrderCount: results.filter((order) => order.late).length,
+      lockedOperationCount: results.reduce((sum, order) => sum + order.operations.filter((operation) => operation.locked).length, 0),
       orders: results,
     };
+  });
+}
+
+export async function lockProductionOperation(operationId, locked = true) {
+  return db.transaction(async (tx) => {
+    const operations = await rows(tx, `SELECT * FROM production_operations WHERE id=?${lockClause()}`, [operationId]);
+    if (!operations.length) fail(404, 'OPERATION_NOT_FOUND', '工序不存在');
+    if (locked && !operations[0].scheduled_start_date) fail(409, 'OPERATION_NOT_SCHEDULED', '只能锁定已排程的工序');
+    await tx.query('UPDATE production_operations SET schedule_locked=?, updated_at=? WHERE id=?', [locked ? 1 : 0, utcNow(), operationId]);
+    return { operationId: Number(operationId), locked: Boolean(locked) };
   });
 }
 
@@ -220,9 +245,18 @@ export async function receiveSubcontractOrder(orderId, input) {
       'INSERT INTO subcontract_receipts (order_id, receipt_no, quantity, receipt_date, material_cost_cents, fee_cents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [orderId, receiptNo, quantity, receiptDate, materialCostCents, feeCents, now],
     );
+    // Subcontract inspection: items flagged inspection_required are received into quality stock and an
+    // inspection lot is raised for the receipt so the quality workflow decides acceptance.
+    const itemRows = await rows(tx, 'SELECT inspection_required FROM items WHERE id=?', [order.item_id]);
+    const requiresInspection = Number(itemRows[0]?.inspection_required ?? 0) === 1;
+    let inspectionLot = null;
+    if (requiresInspection) {
+      inspectionLot = await createInspectionLot(tx, { itemId: order.item_id, warehouseId: order.warehouse_id, quantity, sourceType: 'SUBCONTRACT_RECEIPT', sourceId: receipt.insertId, date: receiptDate });
+      await tx.query('UPDATE subcontract_receipts SET inspection_lot_id=? WHERE id=?', [inspectionLot.id, receipt.insertId]);
+    }
     await applyInventory(tx, {
       eventType: 'SUBCONTRACT_RECEIPT', itemId: order.item_id, warehouseId: order.warehouse_id, quantityDelta: quantity,
-      unitCostCents, sourceType: 'SUBCONTRACT_RECEIPT', sourceId: receipt.insertId,
+      unitCostCents, stockStatus: requiresInspection ? 'QUALITY' : 'UNRESTRICTED', sourceType: 'SUBCONTRACT_RECEIPT', sourceId: receipt.insertId,
       dimensions: [{ type: 'SUBCONTRACT_ORDER', id: order.id, code: order.order_no, name: `外协订单 ${order.order_no}` }],
     });
     const journalLines = [];
@@ -255,7 +289,115 @@ export async function receiveSubcontractOrder(orderId, input) {
     return {
       receiptId: Number(receipt.insertId), receiptNo, orderId: Number(orderId), orderNo: order.order_no, quantity,
       unitCostCents, materialCostCents, feeCents, voucherNo, status, receivedQuantity, receiptDate,
+      inspectionLotId: inspectionLot ? Number(inspectionLot.id) : null, inspectionLotNo: inspectionLot?.lotNo ?? null,
     };
+  });
+}
+
+/**
+ * Return unused subcontracted components from the supplier back to the warehouse at the issued cost.
+ * Reverses WIP (1408) back to inventory (1405); the order's issued cost is reduced accordingly.
+ */
+export async function returnSubcontractComponents(orderId, input = {}) {
+  return db.transaction(async (tx) => {
+    const orders = await rows(tx, `SELECT * FROM subcontract_orders WHERE id=?${lockClause()}`, [orderId]);
+    if (!orders.length) fail(404, 'SUBCONTRACT_ORDER_NOT_FOUND', '外协订单不存在');
+    const order = orders[0];
+    if (Number(order.settled_flag) === 1) fail(409, 'ORDER_ALREADY_SETTLED', '外协订单已结算，不能退料');
+    if (!['OPEN', 'PARTIAL'].includes(order.status)) fail(409, 'ORDER_NOT_EXECUTABLE', '外协订单已关闭或取消，不能退料');
+    const lines = input.lines ?? [];
+    if (!lines.length) fail(400, 'INVALID_RETURN_LINES', '外协退料明细不能为空');
+    if (new Set(lines.map((line) => Number(line.itemId))).size !== lines.length) fail(400, 'DUPLICATE_RETURN_LINE', '同一物料不能在一次退料中重复填写');
+    const returnDate = input.returnDate ?? utcDate();
+    assertIsoDate(returnDate, 'INVALID_RETURN_DATE', '退料日期');
+    const components = await rows(tx, 'SELECT * FROM subcontract_order_components WHERE order_id=? ORDER BY id', [orderId]);
+    const byItem = new Map(components.map((component) => [Number(component.item_id), component]));
+    const returned = [];
+    let totalCents = 0;
+    const returnNo = documentNo('SRT');
+    const now = utcNow();
+    for (const requested of lines) {
+      const quantity = roundQuantity(requested.quantity);
+      if (!(quantity > 0)) fail(400, 'INVALID_QUANTITY', '退料数量必须大于零');
+      const component = byItem.get(Number(requested.itemId));
+      if (!component) fail(404, 'COMPONENT_NOT_FOUND', `物料 ${requested.itemId} 不在外协订单组件中`);
+      const available = roundQuantity(Number(component.issued_quantity) - Number(component.returned_quantity));
+      if (quantity > available + EPSILON) fail(409, 'RETURN_OVER_ISSUED', `退料数量超过已发未退数量（可退 ${available}）`);
+      const unitCostCents = Number(component.issued_quantity) > 0 ? Math.round(Number(component.issued_cost_cents) / Number(component.issued_quantity)) : 0;
+      const amountCents = Math.round(quantity * unitCostCents);
+      const inserted = await tx.query(
+        'INSERT INTO subcontract_returns (return_no, order_id, component_item_id, quantity, unit_cost_cents, amount_cents, return_date, remark, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [returnNo, orderId, component.item_id, quantity, unitCostCents, amountCents, returnDate, input.remark ?? null, now],
+      );
+      const result = await applyInventory(tx, {
+        eventType: 'SUBCONTRACT_RETURN', itemId: component.item_id, warehouseId: order.warehouse_id, quantityDelta: quantity,
+        unitCostCents, sourceType: 'SUBCONTRACT_RETURN', sourceId: inserted.insertId, journalEventType: 'SUBCONTRACT_RETURN',
+        summary: `外协退料 ${returnNo} / ${order.order_no}`,
+        dimensions: [{ type: 'SUBCONTRACT_ORDER', id: order.id, code: order.order_no, name: `外协订单 ${order.order_no}` }],
+      });
+      await tx.query('UPDATE subcontract_returns SET voucher_id=? WHERE id=?', [result.journal?.id ?? null, inserted.insertId]);
+      await tx.query('UPDATE subcontract_order_components SET returned_quantity=returned_quantity+?, issued_cost_cents=CASE WHEN issued_cost_cents > ? THEN issued_cost_cents - ? ELSE 0 END, updated_at=? WHERE id=?', [quantity, amountCents, amountCents, now, component.id]);
+      returned.push({ returnId: Number(inserted.insertId), itemId: Number(component.item_id), quantity, unitCostCents, amountCents });
+      totalCents += amountCents;
+    }
+    return { orderId: Number(orderId), orderNo: order.order_no, returnNo, returnDate, totalCents, lines: returned };
+  });
+}
+
+/** Short-close an open/partial subcontract order so remaining WIP can be written off at settlement. */
+export async function closeSubcontractOrder(orderId) {
+  return db.transaction(async (tx) => {
+    const orders = await rows(tx, `SELECT * FROM subcontract_orders WHERE id=?${lockClause()}`, [orderId]);
+    if (!orders.length) fail(404, 'SUBCONTRACT_ORDER_NOT_FOUND', '外协订单不存在');
+    const order = orders[0];
+    if (Number(order.settled_flag) === 1) fail(409, 'ORDER_ALREADY_SETTLED', '外协订单已结算，不能关闭');
+    if (order.status === 'CANCELLED') fail(409, 'ORDER_NOT_EXECUTABLE', '外协订单已取消');
+    if (order.status === 'CLOSED') return { orderId: Number(orderId), orderNo: order.order_no, status: 'CLOSED', shortClosed: Number(order.short_closed) === 1, receivedQuantity: Number(order.received_quantity), existing: true };
+    const now = utcNow();
+    await tx.query("UPDATE subcontract_orders SET status='CLOSED', short_closed=1, updated_at=? WHERE id=?", [now, orderId]);
+    return { orderId: Number(orderId), orderNo: order.order_no, status: 'CLOSED', shortClosed: true, receivedQuantity: Number(order.received_quantity), existing: false };
+  });
+}
+
+/**
+ * Subcontract variance / loss settlement: once the order is closed (fully received or short-closed),
+ * any WIP (1408) not capitalised into received finished goods is written off to 5101 生产订单差异.
+ */
+export async function settleSubcontractOrder(orderId) {
+  return db.transaction(async (tx) => {
+    const orders = await rows(tx, `SELECT * FROM subcontract_orders WHERE id=?${lockClause()}`, [orderId]);
+    if (!orders.length) fail(404, 'SUBCONTRACT_ORDER_NOT_FOUND', '外协订单不存在');
+    const order = orders[0];
+    if (order.status !== 'CLOSED') fail(409, 'ORDER_NOT_CLOSED', '外协订单需先收货完成或关闭后才能结算差异');
+    if (Number(order.settled_flag) === 1) fail(409, 'ORDER_ALREADY_SETTLED', '外协订单已完成差异结算');
+    const components = await rows(tx, 'SELECT COALESCE(SUM(issued_cost_cents), 0) AS issued FROM subcontract_order_components WHERE order_id=?', [orderId]);
+    const receipts = await rows(tx, 'SELECT COALESCE(SUM(material_cost_cents), 0) AS capitalized FROM subcontract_receipts WHERE order_id=?', [orderId]);
+    const totalIssuedCents = Number(components[0]?.issued ?? 0);
+    const capitalizedCents = Number(receipts[0]?.capitalized ?? 0);
+    const varianceCents = totalIssuedCents - capitalizedCents;
+    let voucherId = null;
+    let voucherNo = null;
+    if (varianceCents !== 0) {
+      const amount = Math.abs(varianceCents);
+      const journalLines = varianceCents > 0
+        ? [
+          { line_no: 1, account_code: '5101', account_name: '生产订单差异', side: 'DEBIT', amountCents: amount },
+          { line_no: 2, account_code: '1408', account_name: '生产成本-WIP资产', side: 'CREDIT', amountCents: amount },
+        ]
+        : [
+          { line_no: 1, account_code: '1408', account_name: '生产成本-WIP资产', side: 'DEBIT', amountCents: amount },
+          { line_no: 2, account_code: '5101', account_name: '生产订单差异', side: 'CREDIT', amountCents: amount },
+        ];
+      const voucher = await postJournal(tx, {
+        eventType: 'SUBCONTRACT_SETTLEMENT', sourceType: 'SUBCONTRACT_ORDER', sourceId: order.id, amountCents: amount,
+        summary: `外协差异结算 ${order.order_no}`, date: utcDate(), journalLines,
+        dimensions: [{ type: 'SUBCONTRACT_ORDER', id: order.id, code: order.order_no, name: `外协订单 ${order.order_no}` }],
+      });
+      voucherId = voucher.id;
+      voucherNo = voucher.voucher_no;
+    }
+    await tx.query('UPDATE subcontract_orders SET settled_flag=1, settled_variance_cents=?, updated_at=? WHERE id=?', [varianceCents, utcNow(), orderId]);
+    return { orderId: Number(orderId), orderNo: order.order_no, totalIssuedCents, capitalizedCents, varianceCents, voucherId, voucherNo, settled: true };
   });
 }
 
@@ -263,10 +405,12 @@ export async function listSubcontractOrders() {
   const orders = (await db.query(`SELECT o.*, s.code AS supplier_code, s.name AS supplier_name, i.code AS item_code, i.name AS item_name, w.code AS warehouse_code
     FROM subcontract_orders o JOIN suppliers s ON s.id=o.supplier_id JOIN items i ON i.id=o.item_id JOIN warehouses w ON w.id=o.warehouse_id ORDER BY o.id DESC LIMIT 200`)).rows;
   const components = (await db.query(`SELECT c.*, i.code AS item_code, i.name AS item_name FROM subcontract_order_components c JOIN items i ON i.id=c.item_id ORDER BY c.id`)).rows;
-  const receipts = (await db.query(`SELECT r.*, v.voucher_no FROM subcontract_receipts r LEFT JOIN vouchers v ON v.id=r.voucher_id ORDER BY r.id`)).rows;
+  const receipts = (await db.query(`SELECT r.*, v.voucher_no, l.lot_no AS inspection_lot_no FROM subcontract_receipts r LEFT JOIN vouchers v ON v.id=r.voucher_id LEFT JOIN inspection_lots l ON l.id=r.inspection_lot_id ORDER BY r.id`)).rows;
+  const returns = (await db.query(`SELECT sr.*, i.code AS item_code, i.name AS item_name, v.voucher_no FROM subcontract_returns sr JOIN items i ON i.id=sr.component_item_id LEFT JOIN vouchers v ON v.id=sr.voucher_id ORDER BY sr.id`)).rows;
   return orders.map((order) => ({
     ...order,
     components: components.filter((component) => Number(component.order_id) === Number(order.id)),
     receipts: receipts.filter((receipt) => Number(receipt.order_id) === Number(order.id)),
+    returns: returns.filter((entry) => Number(entry.order_id) === Number(order.id)),
   }));
 }

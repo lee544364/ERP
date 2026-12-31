@@ -26,7 +26,7 @@ export async function getStockBalance(tx, itemId, warehouseId) {
   };
 }
 
-export async function applyInventory(tx, { eventType, itemId, warehouseId, quantityDelta, unitCostCents, stockStatus = 'UNRESTRICTED', sourceType, sourceId, summary, journalEventType, journalAmountCents, dimensions = [] }) {
+export async function applyInventory(tx, { eventType, itemId, warehouseId, quantityDelta, unitCostCents, stockStatus = 'UNRESTRICTED', sourceType, sourceId, summary, journalEventType, journalAmountCents, dimensions = [], companyId = null }) {
   if (!Number.isFinite(quantityDelta) || quantityDelta === 0) fail(400, 'INVALID_QUANTITY', '库存数量必须大于零');
   const column = stockStatusColumn(stockStatus);
   const current = await readBalance(tx, itemId, warehouseId);
@@ -73,7 +73,12 @@ export async function applyInventory(tx, { eventType, itemId, warehouseId, quant
   let journal = null;
   if (journalEventType) {
     const journalAmount = journalAmountCents ?? Math.round(Math.abs(quantityDelta) * transactionCost);
-    journal = await postJournal(tx, { eventType: journalEventType, sourceType, sourceId, amountCents: journalAmount, summary, itemId, warehouseId, dimensions });
+    let effectiveCompanyId = companyId ? Number(companyId) : null;
+    if (!effectiveCompanyId) {
+      const warehouse = (await tx.query('SELECT company_id FROM warehouses WHERE id=?', [warehouseId])).rows[0];
+      effectiveCompanyId = warehouse?.company_id ? Number(warehouse.company_id) : 1;
+    }
+    journal = await postJournal(tx, { eventType: journalEventType, sourceType, sourceId, amountCents: journalAmount, summary, itemId, warehouseId, dimensions, companyId: effectiveCompanyId });
   }
   return {
     quantity: nextQuantity,
@@ -120,10 +125,11 @@ export async function transferStockStatus(tx, { itemId, warehouseId, quantity, f
   return { quantity: nextQuantity, qualityQuantity: nextQuality, blockedQuantity: nextBlocked, averageCostCents: averageCost };
 }
 
-export async function getInventory() {
+export async function getInventory({ companyId = null } = {}) {
+  const filter = companyId ? 'WHERE i.company_id=?' : '';
   return (await db.query(`SELECT b.item_id, i.code AS item_code, i.name AS item_name, i.item_type, i.procurement_type, b.warehouse_id, w.code AS warehouse_code, w.name AS warehouse_name,
     b.quantity, b.quality_quantity, b.blocked_quantity, ROUND(b.quantity + b.quality_quantity + b.blocked_quantity, 3) AS total_quantity,
     b.average_cost_cents, ROUND((b.quantity + b.quality_quantity + b.blocked_quantity) * b.average_cost_cents) AS stock_value_cents,
     b.quality_quantity + b.blocked_quantity AS non_available_quantity
-    FROM inventory_balances b JOIN items i ON i.id=b.item_id JOIN warehouses w ON w.id=b.warehouse_id ORDER BY i.code, w.code`)).rows;
+    FROM inventory_balances b JOIN items i ON i.id=b.item_id JOIN warehouses w ON w.id=b.warehouse_id ${filter} ORDER BY i.code, w.code`, companyId ? [Number(companyId)] : [])).rows;
 }

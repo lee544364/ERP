@@ -50,3 +50,12 @@
 - **预测消耗策略与多版本预测**：`runMrp` 支持 `forecastConsumptionStrategy`（`NEAREST/FORWARD/BACKWARD`，非法 400）与 `forecastVersion`（仅消耗指定版本预测），`mrp_runs` 落库 `forecast_consumption_strategy/forecast_version`；`createDemandForecast` 支持 `forecastVersion`（默认 `BASELINE`），`listDemandForecasts` 支持按状态与版本过滤。
 - **物料级时界**：`items.time_fence_days`（>0 覆盖运行级 `timeFenceDays`），时界内冻结计 `INSIDE_TIME_FENCE`，时界外再形成提案。
 - 测试：`mrp-v070.test.js`（4 项）、`server-v070.test.js`（路由参数透传）通过；MySQL 集成测试覆盖。仍未实现：CRP 优化求解/能力均衡、调拨批量与多级调拨链、按物料差异化预测冲减窗口与准确度分析、物料组时界与自动 firm 队列。详见 `doc/prd/v0.7.0/prd.md` §6。
+
+## v0.8.0 扩展（2026-12-31）
+
+- **物料组时界**：`item_groups`（`createItemGroup/listItemGroups`，`POST/GET /api/mrp/item-groups`）；`runMrp` 时界优先级 物料级 > 物料组 > 运行级。
+- **按物料预测消耗窗口**：`items.forecast_consumption_days` 按物料覆盖运行级消耗窗口。
+- **调拨批量、来源可用量约束与多级调拨链**：`item_sources.min_transfer_quantity/transfer_multiple` 取整；计划外来源仓按可用库存截断，不足回退本仓；`STOCK_TRANSFER_DEMAND` 递归生成上游调拨。
+- **自动 firm 与能力均衡**：`runMrp({autoFirmDays, levelCapacity})` 阈值内可行提案自动 `FIRMED`（`autoFirmedCount`）、按 horizon 剩余产能最大工作日分配工时（`leveledProposalCount`）。
+- **预测准确度与 what-if**：`getForecastAccuracy` 按物料月度 MAPE/偏差/准确率；`runWhatIfScenarios`（≤10 情景 simulate 对比，`POST /api/mrp/what-if`）。
+- 测试：`v080-mrp.test.js`（3 项）、`v080-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：调拨运输能力约束与在途分桶、多级调拨优先级冲突消解、计划队列自动重排、能力均衡优先级权重与工序级联动、预测版本对比、what-if 差异明细与敏感性分析。详见 `doc/prd/v0.8.0/prd.md` §6。

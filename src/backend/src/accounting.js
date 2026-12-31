@@ -27,9 +27,22 @@ async function updateLedgerBalance(tx, { accountCode, periodCode, debitCents, cr
   }
 }
 
-export async function postJournal(tx, { eventType, sourceType, sourceId, amountCents, summary, date = utcDate(), itemId = null, warehouseId = null, journalLines = null, dimensions = [], ledgerId = 1, companyId = 1 }) {
+export async function postJournal(tx, { eventType, sourceType, sourceId, amountCents, summary, date = utcDate(), itemId = null, warehouseId = null, journalLines = null, dimensions = [], ledgerId = null, companyId = null }) {
   if (!Number.isSafeInteger(amountCents) || amountCents < 0) fail(400, 'INVALID_AMOUNT', '凭证金额无效');
   await ensureOpenPeriod(tx, date);
+  // Company -> ledger routing: when a company is supplied without an explicit ledger, use that company's
+  // primary (fallback: first active) ledger so the voucher is booked in the right books.
+  let effectiveLedgerId = ledgerId ? Number(ledgerId) : null;
+  let effectiveCompanyId = companyId ? Number(companyId) : null;
+  if (!effectiveLedgerId && effectiveCompanyId) {
+    const ledgers = (await tx.query("SELECT id FROM ledgers WHERE company_id=? AND active_flag=1 ORDER BY CASE WHEN ledger_type='PRIMARY' THEN 0 ELSE 1 END, id LIMIT 1", [effectiveCompanyId])).rows;
+    effectiveLedgerId = ledgers.length ? Number(ledgers[0].id) : 1;
+  }
+  if (!effectiveLedgerId) effectiveLedgerId = 1;
+  if (!effectiveCompanyId) {
+    const ledger = (await tx.query('SELECT company_id FROM ledgers WHERE id=?', [effectiveLedgerId])).rows[0];
+    effectiveCompanyId = ledger?.company_id ? Number(ledger.company_id) : 1;
+  }
   const existing = await tx.query('SELECT v.id, v.voucher_no FROM accounting_events e JOIN vouchers v ON v.event_id = e.id WHERE e.event_type = ? AND e.source_type = ? AND e.source_id = ?', [eventType, sourceType, sourceId]);
   if (existing.rows.length) return existing.rows[0];
 
@@ -39,7 +52,7 @@ export async function postJournal(tx, { eventType, sourceType, sourceId, amountC
   const mappingResult = journalLines ? { rows: journalLines } : await tx.query('SELECT line_no, account_code, account_name, side FROM account_mappings WHERE event_type = ? ORDER BY line_no', [eventType]);
   if (mappingResult.rows.length < 2) fail(409, 'ACCOUNT_MAPPING_MISSING', `事件 ${eventType} 缺少完整科目映射`);
   const voucherNo = documentNo('JV');
-  const voucherResult = await tx.query('INSERT INTO vouchers (voucher_no, event_id, voucher_date, summary, status, ledger_id, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [voucherNo, eventId, date, summary, 'POSTED', ledgerId, companyId, now, now]);
+  const voucherResult = await tx.query('INSERT INTO vouchers (voucher_no, event_id, voucher_date, summary, status, ledger_id, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [voucherNo, eventId, date, summary, 'POSTED', effectiveLedgerId, effectiveCompanyId, now, now]);
   let debitTotal = 0;
   let creditTotal = 0;
   const periodCode = date.slice(0, 7);
@@ -65,7 +78,7 @@ export async function postJournal(tx, { eventType, sourceType, sourceId, amountC
   // Parallel ledger rules: mirror the voucher into secondary ledgers on a best-effort deterministic basis.
   // Rules match by source ledger + event type ('*' wildcard) + source account; unmatched lines are copied as-is.
   const parallelVouchers = [];
-  const rules = (await tx.query('SELECT * FROM ledger_rules WHERE source_ledger_id=? AND active_flag=1 ORDER BY target_ledger_id, id', [ledgerId])).rows;
+  const rules = (await tx.query('SELECT * FROM ledger_rules WHERE source_ledger_id=? AND active_flag=1 ORDER BY target_ledger_id, id', [effectiveLedgerId])).rows;
   if (rules.length) {
     const byTarget = new Map();
     for (const rule of rules) {
@@ -76,7 +89,7 @@ export async function postJournal(tx, { eventType, sourceType, sourceId, amountC
     }
     let parallelIndex = 0;
     for (const [targetLedgerId, targetRules] of byTarget) {
-      if (targetLedgerId === Number(ledgerId)) continue;
+      if (targetLedgerId === Number(effectiveLedgerId)) continue;
       const targetLedger = (await tx.query('SELECT id, company_id FROM ledgers WHERE id=? AND active_flag=1', [targetLedgerId])).rows[0];
       if (!targetLedger) continue;
       const ruleBySourceAccount = new Map(targetRules.map((rule) => [rule.source_account_code, rule]));
@@ -110,7 +123,7 @@ export async function postJournal(tx, { eventType, sourceType, sourceId, amountC
         [eventType, parallelSourceType, sourceId, mirrorDebit, 'POSTED', now, now, now]);
       const parallelNo = documentNo('JV');
       const parallelVoucher = await tx.query('INSERT INTO vouchers (voucher_no, event_id, voucher_date, summary, status, ledger_id, company_id, source_voucher_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [parallelNo, parallelEvent.insertId, date, `${summary}（平行账簿 ${targetLedgerId}）`, 'POSTED', targetLedgerId, Number(targetLedger.company_id ?? companyId), voucherResult.insertId, now, now]);
+        [parallelNo, parallelEvent.insertId, date, `${summary}（平行账簿 ${targetLedgerId}）`, 'POSTED', targetLedgerId, Number(targetLedger.company_id ?? effectiveCompanyId), voucherResult.insertId, now, now]);
       let mirrorLineNo = 0;
       for (const line of mirrored) {
         mirrorLineNo += 1;
