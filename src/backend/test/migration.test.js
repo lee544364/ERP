@@ -21,7 +21,7 @@ test('V001 database upgrades to latest schema without losing transactions and se
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009', 'V010']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009', 'V010', 'V011']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -211,6 +211,20 @@ test('V001 database upgrades to latest schema without losing transactions and se
     assert.equal(Number(v10DocTypes.rows[0].count), 2);
     const v10Policies = await db.query('SELECT COUNT(*) AS count FROM field_permission_policies');
     assert.equal(Number(v10Policies.rows[0].count), 4);
+    // ---- V011 (v0.8.2): work order management — 9 tables, 10 indexes (2 unique), document type WV ----
+    const v11TableNames = ['work_orders', 'work_order_operations', 'work_order_components', 'work_order_reports', 'work_order_issues', 'work_order_status_logs', 'work_order_dispositions', 'work_order_receipts', 'work_order_costs'];
+    const v11Tables = await db.query(`SELECT name FROM sqlite_master WHERE type='table' AND name IN (${v11TableNames.map((n) => `'${n}'`).join(',')}) ORDER BY name`);
+    assert.equal(v11Tables.rows.length, 9);
+    const v11Indexes = (await db.query("SELECT name, sql FROM sqlite_master WHERE type='index' AND name IN ('idx_work_orders_status','idx_work_orders_production','idx_work_orders_parent','idx_wo_operations_status','uniq_wo_reports_idem','idx_wo_reports_wo','idx_wo_issues_wo','uniq_wo_costs_wo','idx_wo_receipts_wo','idx_wo_dispositions_wo') ORDER BY name")).rows;
+    assert.equal(v11Indexes.length, 10);
+    assert.match(v11Indexes.find((row) => row.name === 'uniq_wo_reports_idem').sql, /UNIQUE/i);
+    assert.match(v11Indexes.find((row) => row.name === 'uniq_wo_costs_wo').sql, /UNIQUE/i);
+    const workOrderColumns = (await db.query('PRAGMA table_info(work_orders)')).rows.map((row) => row.name);
+    for (const column of ['work_order_no', 'production_order_id', 'source_type', 'parent_work_order_id', 'status', 'bom_snapshot', 'routing_snapshot', 'release_force_flag', 'short_close_reason']) {
+      assert.ok(workOrderColumns.includes(column), `缺少 V011 列 work_orders.${column}`);
+    }
+    const v11DocTypes = await db.query("SELECT COUNT(*) AS count FROM finance_document_types WHERE document_type_code IN ('WV')");
+    assert.equal(Number(v11DocTypes.rows[0].count), 1);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });

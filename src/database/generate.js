@@ -11,7 +11,7 @@ const monthStart = `${today.slice(0, 7)}-01`;
 const monthEndDate = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).toISOString().slice(0, 10);
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
-const CURRENT_VERSION = 'V010';
+const CURRENT_VERSION = 'V011';
 
 function tableBodyWithAdditions(name, definition, client, version) {
   let body = client === 'sqlite' ? definition.sqlite : definition.sql;
@@ -115,6 +115,16 @@ function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
     ['V010', 'idx_purchase_orders_org', 'purchase_orders(org_unit_id)'],
     ['V010', 'idx_sales_orders_org', 'sales_orders(org_unit_id)'],
     ['V010', 'idx_production_orders_org', 'production_orders(org_unit_id)'],
+    ['V011', 'idx_work_orders_status', 'work_orders(status, planned_start_date)'],
+    ['V011', 'idx_work_orders_production', 'work_orders(production_order_id)'],
+    ['V011', 'idx_work_orders_parent', 'work_orders(parent_work_order_id)'],
+    ['V011', 'idx_wo_operations_status', 'work_order_operations(work_order_id, status)'],
+    ['V011', 'uniq_wo_reports_idem', 'work_order_reports(idempotency_key)', true],
+    ['V011', 'idx_wo_reports_wo', 'work_order_reports(work_order_id, report_date)'],
+    ['V011', 'idx_wo_issues_wo', 'work_order_issues(work_order_id)'],
+    ['V011', 'uniq_wo_costs_wo', 'work_order_costs(work_order_id)', true],
+    ['V011', 'idx_wo_receipts_wo', 'work_order_receipts(work_order_id)'],
+    ['V011', 'idx_wo_dispositions_wo', 'work_order_dispositions(work_order_id, disposition_type)'],
   ];
   for (const [indexVersion, name, target, unique = false] of indexes) {
     if (indexVersion > version || indexVersion < minVersion) continue;
@@ -213,7 +223,19 @@ function configurationSql(client) {
   for (const [code, sender, receiver, percent] of allocationRules) {
     statements.push(`INSERT INTO cost_allocation_rules (rule_code, sender_cost_center_id, receiver_cost_center_id, allocation_basis, allocation_percent_basis_points, active_flag, created_at, updated_at) SELECT '${code}', s.id, r.id, 'AMOUNT', ${percent}, 1, '${utc}', '${utc}' FROM cost_centers s CROSS JOIN cost_centers r WHERE s.cost_center_code='${sender}' AND r.cost_center_code='${receiver}' ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE allocation_percent_basis_points=VALUES(allocation_percent_basis_points)' : 'ON CONFLICT(rule_code) DO NOTHING'};`);
   }
-  return [...statements, ...configurationSqlV3(client), ...configurationSqlV5(client), ...configurationSqlV7(client), ...configurationSqlV8(client), ...configurationSqlV9(client), ...configurationSqlV10(client)];
+  return [...statements, ...configurationSqlV3(client), ...configurationSqlV5(client), ...configurationSqlV7(client), ...configurationSqlV8(client), ...configurationSqlV9(client), ...configurationSqlV10(client), ...configurationSqlV11(client)];
+}
+
+function configurationSqlV11(client) {
+  const statements = [];
+  const docConflict = client === 'mysql' ? 'ON DUPLICATE KEY UPDATE document_type_name=VALUES(document_type_name)' : 'ON CONFLICT(event_type) DO NOTHING';
+  const documentTypes = [
+    ['WV', '工单结转差异', 'WORK_ORDER_VARIANCE'],
+  ];
+  for (const [code, name, event] of documentTypes) {
+    statements.push(`INSERT INTO finance_document_types (document_type_code, document_type_name, event_type, active_flag, created_at, updated_at) VALUES ('${code}', '${name}', '${event}', 1, '${utc}', '${utc}') ${docConflict};`);
+  }
+  return statements;
 }
 
 function configurationSqlV7(client) {
@@ -472,12 +494,14 @@ async function output(client) {
   const v9Alter = columnAdditions.V009.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
   const v10Schema = schemaFor(client, 'V010', 'V010').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
   const v10Alter = columnAdditions.V010.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
+  const v11Schema = schemaFor(client, 'V011', 'V011').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
+  const v11Alter = (columnAdditions.V011 ?? []).map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
   const seedDict = dictionarySql(client);
   const demo = demoSql(client);
   const config = configurationSql(client);
   const v3Defaults = v3ItemDefaultsSql();
   const insertVersion = (version) => `INSERT INTO schema_migrations (version, applied_at) VALUES ('${version}', '${utc}') ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE version=VALUES(version)' : 'ON CONFLICT(version) DO NOTHING'};`;
-  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n${insertVersion('V006')}\n${insertVersion('V007')}\n${insertVersion('V008')}\n${insertVersion('V009')}\n${insertVersion('V010')}\n`, 'utf8');
+  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n${insertVersion('V005')}\n${insertVersion('V006')}\n${insertVersion('V007')}\n${insertVersion('V008')}\n${insertVersion('V009')}\n${insertVersion('V010')}\n${insertVersion('V011')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-dict.sql'), `${seedDict.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-demo.sql'), `${demo.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-config.sql'), `${config.join('\n')}\n`, 'utf8');
@@ -486,6 +510,7 @@ async function output(client) {
   await writeFile(join(dir, 'migrations', 'V008__deepening_v070.sql'), `${v8Alter.join('\n')}\n${v8Schema.join('\n')}\n${insertVersion('V008')}\n`, 'utf8');
   await writeFile(join(dir, 'migrations', 'V009__deepening_v080.sql'), `${v9Alter.join('\n')}\n${v9Schema.join('\n')}\n${insertVersion('V009')}\n`, 'utf8');
   await writeFile(join(dir, 'migrations', 'V010__boundary_v081.sql'), `${v10Alter.join('\n')}\n${v10Schema.join('\n')}\n${insertVersion('V010')}\n`, 'utf8');
+  await writeFile(join(dir, 'migrations', 'V011__work_order_v082.sql'), `${v11Alter.join('\n')}\n${v11Schema.join('\n')}\n${insertVersion('V011')}\n`, 'utf8');
 }
 
 await Promise.all(['sqlite', 'mysql'].map(output));

@@ -24,7 +24,7 @@ const navGroups = [
   { label: '基础资料', items: [['masters', '主数据']] },
   { label: '采购管理', items: [['procurement', '采购申请'], ['purchase', '采购订单'], ['purchasing', '发票、询报价与合同'], ['ops-returns', '退供应商与采购红冲']] },
   { label: '销售管理', items: [['sales', '销售订单'], ['salesops', '销售履约与回款']] },
-  { label: '生产管理', items: [['production', '生产订单'], ['shopfloor', '生产现场'], ['ops-production', '生产排程与委外'], ['v08-ops', '排程、发运与外协结算'], ['v081-production', '换型与委外计价']] },
+  { label: '生产管理', items: [['production', '生产计划与订单'], ['wo-workbench', '工单工作台'], ['wo-ledger', '工单台账'], ['wo-exec', '工单执行'], ['wo-dispatch', '工序派工'], ['wo-quality', '工单质量与处置'], ['wo-close', '工单成本与结案'], ['shopfloor', '生产现场'], ['ops-production', '生产排程与委外'], ['v08-ops', '排程、发运与外协结算'], ['v081-production', '换型与委外计价']] },
   { label: '质量管理', items: [['quality', '来料、完工检验与 CAPA'], ['v081-quality', '供应商质量与索赔']] },
   { label: '仓储管理', items: [['inventory', '库存台账'], ['warehouse', '库位与仓储作业'], ['ops-packing', '包装与发运'], ['v081-warehouse', '装车计划与物流跟踪']] },
   { label: '计划管理', items: [['mrp', '物料需求计划'], ['mrpdeep', '预测、产能与计划策略'], ['ops-sources', '多来源调拨'], ['v08-mrp', '计划模拟与方案对比'], ['v081-mrp', '运输计划与预测分析']] },
@@ -138,6 +138,7 @@ function App() {
         {['ops-production', 'ops-packing', 'ops-sources', 'ops-returns'].includes(page) && <OperationsAdvancedPage key={page} data={data} run={run} singleTab initialTab={{ 'ops-production': 'production', 'ops-packing': 'packing', 'ops-sources': 'sources', 'ops-returns': 'returns' }[page]} />}
         {['v08-finance', 'v08-ops', 'v08-mrp', 'v08-platform'].includes(page) && <Deepening3Page key={page} data={data} dicts={dicts} run={run} singleTab initialTab={{ 'v08-finance': 'finance', 'v08-ops': 'ops', 'v08-mrp': 'mrp', 'v08-platform': 'platform' }[page]} />}
         {['v081-warehouse', 'v081-production', 'v081-finance', 'v081-platform', 'v081-quality', 'v081-mrp'].includes(page) && <Deepening4Page key={page} data={data} dicts={dicts} run={run} singleTab initialTab={{ 'v081-warehouse': 'warehouse', 'v081-production': 'production', 'v081-finance': 'finance', 'v081-platform': 'platform', 'v081-quality': 'quality', 'v081-mrp': 'mrp' }[page]} />}
+        {['wo-workbench', 'wo-ledger', 'wo-exec', 'wo-dispatch', 'wo-quality', 'wo-close'].includes(page) && <WorkOrderPage key={page} run={run} initialTab={{ 'wo-workbench': 'workbench', 'wo-ledger': 'ledger', 'wo-exec': 'exec', 'wo-dispatch': 'dispatch', 'wo-quality': 'quality', 'wo-close': 'close' }[page]} />}
         {page === 'platform' && <PlatformPage run={run} />}
       </div>
       <footer className="page-footer">ERP agent · MVP <span>业务执行即刻入账，单据和凭证双向可查</span></footer>
@@ -1743,7 +1744,7 @@ function MrpDeepPage({ data, run }) {
     catch (cause) { setLoadError(cause.message); }
   };
   return <>
-    <SectionTitle title="MRP 深化" description="工厂日历、需求预测冲减、时界冻结、模拟运行与方案对比" />
+    <SectionTitle title="计划策略与模拟" description="工厂日历、需求预测冲减、时界冻结、模拟运行与方案对比" />
     {loadError && <div className="alert error">{loadError}</div>}
     <div className="workspace-grid">
       <section className="panel form-panel">
@@ -2763,7 +2764,7 @@ function Deepening3Page({ data, run, initialTab = 'finance', singleTab = false }
   };
   const tabs = [['finance', '财务与资产'], ['ops', '发运 / 排程 / 外协'], ['mrp', 'MRP 组与模拟'], ['platform', '审批与数据范围']];
   return <>
-    <SectionTitle title={{ finance: '资产估值与税费处理', ops: '排程、发运与外协结算', mrp: 'MRP 计划模拟', platform: '审批策略与组织范围' }[tab] ?? '企业管理深化'} description="按财务、生产运营、计划和平台治理分类查看进阶能力" />
+    <SectionTitle title={{ finance: '资产估值与税费处理', ops: '排程、发运与外协结算', mrp: 'MRP 计划模拟', platform: '审批策略与组织范围' }[tab] ?? '企业综合业务进阶'} description="按财务、生产运营、计划和平台治理分类查看进阶能力" />
     {loadError && <div className="alert error">{loadError}<button onClick={() => setLoadError('')}>×</button></div>}
     {!singleTab && <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>}
 
@@ -2863,7 +2864,7 @@ function Deepening3Page({ data, run, initialTab = 'finance', singleTab = false }
               <td>{Number(operation.schedule_locked) ? '已锁定' : '未锁定'}</td>
               <td>{operation.scheduled_start_date ? <button className="table-action" onClick={() => submit(() => api(`/production/operations/${operation.id}/lock`, { method: 'POST', body: { locked: !Number(operation.schedule_locked) } }), Number(operation.schedule_locked) ? '工序已解锁' : '工序已锁定', () => loadOperations())}>{Number(operation.schedule_locked) ? '解锁' : '锁定'} →</button> : <span className="muted">未排程</span>}</td>
             </tr>)}
-          </tbody></table></div> : <p className="muted">请选择生产订单查看工序（若未排程需先在业财深化 II 运行排程）</p>}
+          </tbody></table></div> : <p className="muted">请选择生产订单查看工序（若未排程请先在生产排程页运行排程）</p>}
         </section>
       </div>
       <section className="panel table-panel" style={{ marginTop: 18 }}>
@@ -3211,12 +3212,12 @@ function Deepening4Page({ data, run, initialTab = 'warehouse', singleTab = false
   };
 
   return <>
-    <SectionTitle title={{ warehouse: '装车计划与物流跟踪', production: '换型与委外计价', finance: '外币折算与合并报表', platform: '字段权限与审计治理', quality: '供应商质量与索赔', mrp: '运输计划与预测分析' }[tab] ?? '运营深化能力'} description="按仓储、生产、财务、平台、质量和计划职责组织的进阶功能">
+    <SectionTitle title={{ warehouse: '装车计划与物流跟踪', production: '换型与委外计价', finance: '外币折算与合并报表', platform: '字段权限与审计治理', quality: '供应商质量与索赔', mrp: '运输计划与预测分析' }[tab] ?? '运营进阶能力'} description="按仓储、生产、财务、平台、质量和计划职责组织的进阶功能">
       <span className="counter-chip">边界补齐 · 迁移 V010</span>
     </SectionTitle>
     {loadError && <div className="alert error">{loadError}<button onClick={() => setLoadError('')}>×</button></div>}
     {!singleTab && <div className="tabs">
-      {[['warehouse', '仓储物流'], ['production', '生产深化'], ['finance', '外币折算与合并'], ['platform', '平台治理 IV'], ['quality', '供应商质量与索赔'], ['mrp', 'MRP 深化 IV']].map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)}>{label}</button>)}
+      {[['warehouse', '仓储物流'], ['production', '换型与委外计价'], ['finance', '外币折算与合并'], ['platform', '字段权限与审计'], ['quality', '供应商质量与索赔'], ['mrp', '运输计划与预测分析']].map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)}>{label}</button>)}
     </div>}
 
     {tab === 'warehouse' && <>
@@ -3540,6 +3541,453 @@ function Deepening4Page({ data, run, initialTab = 'warehouse', singleTab = false
           </tbody></table></div>
         </section>
       </>}
+    </>}
+  </>;
+}
+
+const workOrderStatusLabel = { RELEASE_PENDING: '待下达', RELEASED: '已下达', IN_PROGRESS: '执行中', PAUSED: '已暂停', QUALITY_HOLD: '待质检', PENDING_SETTLE: '完工待结算', CLOSED: '已结案', CANCELLED: '已取消', REJECTED: '已拒绝', SHORT_CLOSED: '已短关' };
+const workOrderActionLabel = { release: '下达', reject: '拒绝', cancel: '取消', start: '开始执行', pause: '暂停', resume: '恢复执行', hold: '质量暂停', resolve: '质量恢复', settle: '转待结算', short_close: '短关', close: '结案' };
+const workOrderStatusTone = { RELEASE_PENDING: 'amber', RELEASED: 'blue', IN_PROGRESS: 'blue', PAUSED: 'amber', QUALITY_HOLD: 'amber', PENDING_SETTLE: 'blue', CLOSED: 'green' };
+
+function WorkOrderPage({ run, initialTab = 'workbench' }) {
+  const [tab, setTab] = useState(initialTab);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const [bench, setBench] = useState(null);
+  const [orders, setOrders] = useState([]);
+  const [filters, setFilters] = useState({ workOrderNo: '', status: '', ownerName: '', plannedDateFrom: '', plannedDateTo: '' });
+  const [detail, setDetail] = useState(null);
+  const [selectedId, setSelectedId] = useState('');
+  const [productionOrders, setProductionOrders] = useState([]);
+  const [createForm, setCreateForm] = useState({ productionOrderId: '', ownerName: '', plannedStartDate: '', plannedEndDate: '' });
+  const [readiness, setReadiness] = useState(null);
+  const [reportForm, setReportForm] = useState({ qualifiedQuantity: '', scrapQuantity: '0', reworkQuantity: '0', wipQuantity: '0', laborMinutes: '', machineMinutes: '', downtimeCode: '', downtimeMinutes: '', idempotencyKey: '' });
+  const [issueForm, setIssueForm] = useState({ itemId: '', quantity: '' });
+  const [receiptForm, setReceiptForm] = useState({ quantity: '' });
+  const [inspectionForm, setInspectionForm] = useState({ quantity: '', lotId: '' });
+  const [dispositionForm, setDispositionForm] = useState({ dispositionType: 'SCRAP', quantity: '', reason: '', holdWorkOrder: false });
+
+  const guard = async (action, successMessage, reload) => {
+    setError('');
+    try {
+      const result = await action();
+      if (successMessage) setMessage(successMessage);
+      if (reload) await reload();
+      return result;
+    } catch (cause) {
+      setError(cause.message);
+      return null;
+    }
+  };
+
+  const loadBench = async () => { try { setBench(await api('/work-orders/workbench')); setError(''); } catch (cause) { setError(cause.message); } };
+  const loadOrders = async (currentFilters = filters) => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(currentFilters)) if (value) params.set(key, value);
+    try { setOrders(await api(`/work-orders?${params.toString()}`)); setError(''); } catch (cause) { setError(cause.message); }
+  };
+  const loadDetail = async (id = selectedId) => {
+    if (!id) return;
+    try {
+      const loaded = await api(`/work-orders/${id}`);
+      setDetail(loaded);
+      setSelectedId(id);
+      setError('');
+    } catch (cause) { setError(cause.message); }
+  };
+  const loadProductionOrders = async () => {
+    try {
+      const open = await api('/orders/production');
+      setProductionOrders(open ?? []);
+    } catch { setProductionOrders([]); }
+  };
+  useEffect(() => {
+    if (tab === 'workbench') loadBench();
+    else if (tab === 'ledger') loadOrders();
+    else if (['exec', 'dispatch', 'quality', 'close'].includes(tab)) { loadOrders({ status: 'RELEASED,IN_PROGRESS,PAUSED,QUALITY_HOLD,PENDING_SETTLE' }); loadProductionOrders(); }
+  }, [tab]);
+  const refreshAll = async () => {
+    await loadDetail(selectedId);
+    if (tab === 'workbench') await loadBench();
+    if (tab === 'ledger') await loadOrders();
+    else await loadOrders({ status: 'RELEASED,IN_PROGRESS,PAUSED,QUALITY_HOLD,PENDING_SETTLE' });
+  };
+
+  const createWorkOrder = () => guard(async () => {
+    const body = { productionOrderId: Number(createForm.productionOrderId) };
+    if (createForm.ownerName) body.ownerName = createForm.ownerName;
+    if (createForm.plannedStartDate) body.plannedStartDate = createForm.plannedStartDate;
+    if (createForm.plannedEndDate) body.plannedEndDate = createForm.plannedEndDate;
+    const created = await api('/work-orders', { method: 'POST', body });
+    setSelectedId(created.id);
+    await loadDetail(created.id);
+    return created;
+  }, '工单已生成（待下达）', async () => { await loadOrders(); await loadBench(); });
+
+  const checkReadiness = () => guard(async () => {
+    const result = await api(`/work-orders/${selectedId}/readiness`);
+    setReadiness(result);
+    return result;
+  }, null, null);
+
+  const releaseWorkOrder = (force) => {
+    let reason = '';
+    if (force) {
+      reason = window.prompt('强制下达需要填写理由（客户急单、缺料外购补足等）', '');
+      if (!reason || reason.trim().length < 2) return;
+    }
+    return guard(() => api(`/work-orders/${selectedId}/release`, { method: 'POST', body: force ? { force: true, reason } : {} }), force ? '已强制下达（理由已记录）' : '工单已下达', refreshAll);
+  };
+  const transition = (action, needReason = false) => {
+    let reason = '';
+    if (needReason) {
+      reason = window.prompt(`请输入${workOrderActionLabel[action]}原因`, '');
+      if (!reason || reason.trim().length < 2) return;
+    }
+    return guard(() => api(`/work-orders/${selectedId}/actions`, { method: 'POST', body: { action, ...(reason ? { reason } : {}) } }), `工单已${workOrderActionLabel[action]}`, refreshAll);
+  };
+  const dispatchOp = (operationId) => guard(() => api(`/work-orders/${selectedId}/operations/${operationId}/dispatch`, { method: 'POST', body: {} }), '工序已派工', refreshAll);
+  const opAction = (operationId, action) => guard(() => api(`/work-orders/${selectedId}/operations/${operationId}/${action}`, { method: 'POST', body: {} }), `工序已${action === 'start' ? '开始' : action === 'pause' ? '暂停' : '恢复'}`, refreshAll);
+  const reportOp = (operationId) => guard(() => api(`/work-orders/${selectedId}/operations/${operationId}/report`, {
+    method: 'POST',
+    body: {
+      qualifiedQuantity: Number(reportForm.qualifiedQuantity || 0), scrapQuantity: Number(reportForm.scrapQuantity || 0),
+      reworkQuantity: Number(reportForm.reworkQuantity || 0), wipQuantity: Number(reportForm.wipQuantity || 0),
+      ...(reportForm.laborMinutes ? { laborMinutes: Number(reportForm.laborMinutes) } : {}),
+      ...(reportForm.machineMinutes ? { machineMinutes: Number(reportForm.machineMinutes) } : {}),
+      ...(reportForm.downtimeCode ? { downtimeCode: reportForm.downtimeCode, downtimeMinutes: Number(reportForm.downtimeMinutes || 0) } : {}),
+      ...(reportForm.idempotencyKey ? { idempotencyKey: reportForm.idempotencyKey } : {}),
+    },
+  }), '报工成功，数量与成本已勾稽', refreshAll);
+  const issueMaterial = () => guard(() => api(`/work-orders/${selectedId}/material-issue`, { method: 'POST', body: { lines: [{ itemId: Number(issueForm.itemId), quantity: Number(issueForm.quantity) }] } }), '领料成功并已入账', refreshAll);
+  const returnMaterial = () => guard(() => api(`/work-orders/${selectedId}/material-return`, { method: 'POST', body: { lines: [{ itemId: Number(issueForm.itemId), quantity: Number(issueForm.quantity) }] } }), '退料成功并已入账', refreshAll);
+  const createReceipt = () => guard(() => api(`/work-orders/${selectedId}/receipts`, { method: 'POST', body: { quantity: Number(receiptForm.quantity) } }), '完工入库成功', refreshAll);
+  const createInspection = () => guard(() => api(`/work-orders/${selectedId}/inspections`, { method: 'POST', body: { quantity: Number(inspectionForm.quantity) } }), '检验批已创建', refreshAll);
+  const decideDisposition = () => guard(() => api(`/work-orders/${selectedId}/dispositions`, {
+    method: 'POST',
+    body: { dispositionType: dispositionForm.dispositionType, quantity: Number(dispositionForm.quantity), reason: dispositionForm.reason, ...(inspectionForm.lotId ? { lotId: Number(inspectionForm.lotId) } : {}), ...(dispositionForm.holdWorkOrder ? { holdWorkOrder: true } : {}) },
+  }), '质量处置已记录', refreshAll);
+  const closeWorkOrder = () => guard(() => api(`/work-orders/${selectedId}/close`, { method: 'POST', body: {} }), '工单已结案，成本与差异已结转', refreshAll);
+
+  const statusPill = (status) => <span className={`status-pill status-${workOrderStatusTone[status] ?? 'amber'}`}>{workOrderStatusLabel[status] ?? status}</span>;
+  const detailStatus = detail?.status;
+  const nextActions = detail?.nextActions ?? [];
+  const itemOptions = (productionOrders ?? []).map((row) => [row.id ?? row, `${row.order_no ?? row} · ${row.item_name ?? ''}`]);
+
+  return <>
+    <SectionTitle title={{ workbench: '工单工作台', ledger: '工单台账', exec: '工单执行', dispatch: '工序派工', quality: '工单质量与处置', close: '工单成本与结案' }[tab] ?? '工单管理'} description="以工单为中心的现场执行：来源生产订单 → 齐套下达 → 派工报工 → 质量处置 → 完工结案，状态与数量全程勾稽">
+      <span className="counter-chip">工单管理 · 迁移 V011</span>
+    </SectionTitle>
+    {error && <div className="alert error">{error}<button onClick={() => setError('')}>×</button></div>}
+    {message && <div className="alert success">{message}<button onClick={() => setMessage('')}>×</button></div>}
+    <div className="tabs">
+      {[['workbench', '工单工作台'], ['ledger', '工单台账'], ['exec', '工单执行'], ['dispatch', '工序派工'], ['quality', '工单质量与处置'], ['close', '工单成本与结案']].map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)}>{label}</button>)}
+    </div>
+
+    {(tab === 'workbench') && <>
+      <div className="metric-grid">
+        {['RELEASE_PENDING', 'RELEASED', 'IN_PROGRESS', 'PENDING_SETTLE'].map((status) => (
+          <Metric key={status} label={workOrderStatusLabel[status]} value={bench?.counts?.[status] ?? 0} detail="按工单状态统计" icon="⚙" tone={workOrderStatusTone[status] ?? 'blue'} />
+        ))}
+      </div>
+      <div className="workspace-grid" style={{ marginTop: 18 }}>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>待下达工单</h3><p>从生产订单生成；下达前系统执行齐套检查</p></div><button className="text-button" onClick={loadBench}>刷新</button></div>
+          {bench?.pendingRelease?.length ? <div className="table-wrap"><table><thead><tr><th>工单号</th><th>物料</th><th>计划量</th><th>计划开始</th><th>来源订单</th><th>操作</th></tr></thead><tbody>
+            {bench.pendingRelease.map((row) => <tr key={row.id}>
+              <td className="code">{row.workOrderNo}</td><td>{row.itemCode}<small className="cell-sub">{row.itemName}</small></td>
+              <td>{quantity(row.plannedQuantity)}</td><td>{row.plannedStartDate ?? '—'}</td><td>{row.productionOrderNo ?? '—'}</td>
+              <td><button className="table-action" onClick={async () => { await loadDetail(row.id); setTab('ledger'); }}>查看 →</button></td>
+            </tr>)}
+          </tbody></table></div> : <Empty text="暂无待下达工单" />}
+        </section>
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>从生产订单生成工单</h3><p>固化 BOM 与工艺路线版本快照；同一订单不允许重复生成</p></div></div>
+          <div className="form-stack">
+            <Field label="生产订单"><select value={createForm.productionOrderId} onChange={(e) => setCreateForm({ ...createForm, productionOrderId: e.target.value })}>
+              <option value="">请选择生产订单</option>
+              {itemOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select></Field>
+            <Field label="负责人"><input value={createForm.ownerName} onChange={(e) => setCreateForm({ ...createForm, ownerName: e.target.value })} /></Field>
+            <div className="form-row">
+              <Field label="计划开始"><input type="date" value={createForm.plannedStartDate} onChange={(e) => setCreateForm({ ...createForm, plannedStartDate: e.target.value })} /></Field>
+              <Field label="计划结束"><input type="date" value={createForm.plannedEndDate} onChange={(e) => setCreateForm({ ...createForm, plannedEndDate: e.target.value })} /></Field>
+            </div>
+            <button className="button primary" onClick={createWorkOrder} disabled={!createForm.productionOrderId}>生成工单 →</button>
+          </div>
+        </section>
+      </div>
+      <div className="workspace-grid" style={{ marginTop: 18 }}>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>缺料预警</h3><p>下达前齐套不足的物料与缺口</p></div></div>
+          {bench?.materialShortages?.length ? <div className="table-wrap"><table><thead><tr><th>工单号</th><th>物料</th><th>需求</th><th>已领</th><th>缺口</th></tr></thead><tbody>
+            {bench.materialShortages.map((row, index) => <tr key={`${row.workOrderId}-${index}`}>
+              <td className="code">{row.workOrderNo}</td><td>{row.itemCode}</td><td>{quantity(row.requiredQuantity)}</td><td>{quantity(row.netIssuedQuantity)}</td><td>{quantity(row.shortfallQuantity)}</td>
+            </tr>)}
+          </tbody></table></div> : <Empty text="当前无缺料工单" />}
+        </section>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>待质检 / 待结算</h3><p>检验批待决策与完工待结算工单</p></div></div>
+          <div className="table-wrap"><table><thead><tr><th>类型</th><th>工单号 / 检验批</th><th>数量</th><th>状态</th><th>操作</th></tr></thead><tbody>
+            {(bench?.pendingQuality ?? []).map((row) => <tr key={`q-${row.lotId}`}>
+              <td>检验批</td><td className="code">{row.workOrderNo}<small className="cell-sub">{row.lotNo}</small></td><td>{quantity(row.quantity)}</td><td>{row.status}</td>
+              <td><button className="table-action" onClick={async () => { await loadDetail(row.workOrderId); setTab('quality'); }}>处置 →</button></td>
+            </tr>)}
+            {(bench?.pendingClose ?? []).map((row) => <tr key={`c-${row.id}`}>
+              <td>待结算</td><td className="code">{row.workOrderNo}</td><td>{quantity(row.plannedQuantity)}</td><td>{statusPill('PENDING_SETTLE')}</td>
+              <td><button className="table-action" onClick={async () => { await loadDetail(row.id); setTab('close'); }}>结案 →</button></td>
+            </tr>)}
+            {!(bench?.pendingQuality ?? []).length && !(bench?.pendingClose ?? []).length ? <tr><td colSpan="5"><Empty text="暂无待质检或待结算任务" /></td></tr> : null}
+          </tbody></table></div>
+        </section>
+      </div>
+    </>}
+
+    {tab === 'ledger' && <>
+      <div className="workspace-grid">
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>工单台账筛选</h3><p>按工单号、状态、负责人与计划日期筛选</p></div></div>
+          <div className="form-stack">
+            <div className="form-row">
+              <Field label="工单号"><input value={filters.workOrderNo} onChange={(e) => setFilters({ ...filters, workOrderNo: e.target.value })} /></Field>
+              <Field label="负责人"><input value={filters.ownerName} onChange={(e) => setFilters({ ...filters, ownerName: e.target.value })} /></Field>
+            </div>
+            <div className="form-row">
+              <Field label="状态"><select value={filters.status} onChange={(e) => setFilters({ ...filters, status: e.target.value })}>
+                <option value="">全部</option>
+                {Object.entries(workOrderStatusLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select></Field>
+              <Field label="计划开始（起）"><input type="date" value={filters.plannedDateFrom} onChange={(e) => setFilters({ ...filters, plannedDateFrom: e.target.value })} /></Field>
+            </div>
+            <div className="form-row">
+              <Field label="计划开始（止）"><input type="date" value={filters.plannedDateTo} onChange={(e) => setFilters({ ...filters, plannedDateTo: e.target.value })} /></Field>
+              <div className="form-row" style={{ alignSelf: 'end' }}>
+                <button className="button primary" onClick={() => loadOrders()}>查询 →</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>工单台账</h3><p>计划量、已报工、合格、废品、待执行工序、欠料与成本状态</p></div><button className="text-button" onClick={() => loadOrders()}>刷新</button></div>
+          {orders.length ? <div className="table-wrap"><table><thead><tr><th>工单号</th><th>状态</th><th>物料</th><th>计划量</th><th>已报工</th><th>合格</th><th>废品</th><th>待执行工序</th><th>欠料</th><th>成本</th><th>操作</th></tr></thead><tbody>
+            {orders.map((row) => <tr key={row.id} style={{ cursor: 'pointer' }} onClick={async () => { await loadDetail(row.id); }}>
+              <td className="code">{row.workOrderNo}</td>
+              <td>{statusPill(row.status)}</td>
+              <td>{row.itemCode}<small className="cell-sub">{row.itemName}</small></td>
+              <td>{quantity(row.plannedQuantity)}</td><td>{quantity(row.reportedQuantity)}</td><td>{quantity(row.qualifiedQuantity)}</td><td>{quantity(row.scrapQuantity)}</td>
+              <td>{row.pendingOperation ? `${row.pendingOperation.operationCode}` : '—'}</td>
+              <td>{row.materialShortage ? '⚠ 缺料' : '齐套'}</td>
+              <td>{row.costStatus === 'CLOSED' ? '已结案' : '在制'}</td>
+              <td><button className="table-action" onClick={async (event) => { event.stopPropagation(); await loadDetail(row.id); }}>详情 →</button></td>
+            </tr>)}
+          </tbody></table></div> : <Empty text="暂无工单" />}
+        </section>
+      </div>
+      {detail && <div className="workspace-grid" style={{ marginTop: 18 }}>
+        <section className="panel" style={{ gridColumn: '1 / -1' }}>
+          <div className="panel-head"><div><h3>工单详情 · {detail.workOrderNo}</h3><p>来源 {detail.productionOrder?.orderNo ?? detail.parentWorkOrder?.workOrderNo ?? '手工'} · 计划版本 {detail.planVersion} · 快照固化 BOM 与工艺路线</p></div><span>{statusPill(detailStatus)}</span></div>
+          <div className="metric-grid" style={{ margin: '12px 0' }}>
+            <Metric label="计划数量" value={quantity(detail.plannedQuantity)} detail={detail.item?.code ?? ''} icon="▦" tone="blue" />
+            <Metric label="合格产出" value={quantity(detail.output.outputQuantity)} detail={`已入库 ${quantity(detail.output.receivedQuantity)}`} icon="✓" tone="green" />
+            <Metric label="报废 / 返工" value={`${quantity(detail.output.scrapDispositionQuantity)} / ${quantity(detail.output.reworkDispositionQuantity)}`} detail="处置数量" icon="⚠" tone="amber" />
+            <Metric label="在制成本" value={money(detail.costs.wipCents / 100)} detail={`差异 ${money(detail.costs.varianceCents / 100)}`} icon="▧" tone="violet" />
+          </div>
+          <p className="muted">下一步可执行动作：{nextActions.length ? nextActions.map((action) => `${workOrderActionLabel[action.action] ?? action.action}${action.reasonRequired ? '（需原因）' : ''}`).join(' / ') : '无（终态）'}</p>
+          {detail.readiness && !detail.readiness.ready && <div className="alert error">下达检查未通过：{detail.readiness.blockers.map((blocker) => `${blocker.code} ${blocker.message}`).join('；')}</div>}
+          {readiness && readiness.blockers && readiness.blockers.length > 0 && <div className="alert error">齐套检查（{readiness.checkedAt?.slice(0, 19)}）：{readiness.blockers.map((blocker) => `${blocker.code} ${blocker.message}${blocker.expectedAvailableDate ? `（预计可用 ${blocker.expectedAvailableDate}）` : ''}`).join('；')}</div>}
+          {readiness && readiness.ready && <div className="alert success">齐套检查通过（{readiness.checkedAt?.slice(0, 19)}）</div>}
+          <div className="table-wrap"><table><thead><tr><th>工序</th><th>工作中心</th><th>机台 / 责任人</th><th>状态</th><th>计划分钟</th><th>报工投入</th><th>合格</th><th>废品</th><th>返工</th></tr></thead><tbody>
+            {detail.operations.map((op) => <tr key={op.id}>
+              <td>{op.sequenceNo} · {op.operationCode}<small className="cell-sub">{op.operationName}</small></td>
+              <td>{op.workCenterCode}</td><td>{op.machineNo ?? '—'} / {op.assignee ?? '—'}</td><td><span className="status-pill">{op.status}</span></td>
+              <td>{op.plannedMinutes}</td><td>{quantity(op.reportedInput)}</td><td>{quantity(op.reportedQualified)}</td><td>{quantity(op.reportedScrap)}</td><td>{quantity(op.reportedRework)}</td>
+            </tr>)}
+            {!detail.operations.length && <tr><td colSpan="9"><Empty text="尚未下达，下达后按工艺路线快照生成工序任务" /></td></tr>}
+          </tbody></table></div>
+        </section>
+      </div>}
+    </>}
+
+    {tab === 'exec' && <>
+      <div className="workspace-grid">
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>选择工单</h3><p>工单执行与报工</p></div></div>
+          <div className="form-stack">
+            <Field label="工单"><select value={selectedId} onChange={(e) => loadDetail(e.target.value)}>
+              <option value="">请选择工单</option>
+              {orders.map((row) => <option key={row.id} value={row.id}>{row.workOrderNo} · {workOrderStatusLabel[row.status] ?? row.status}</option>)}
+            </select></Field>
+            {detail && <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {nextActions.map((action) => <button key={action.action} className="button" onClick={() => transition(action.action, action.reasonRequired)}>{workOrderActionLabel[action.action]}</button>)}
+              <button className="button" onClick={checkReadiness}>齐套检查</button>
+            </div>}
+          </div>
+        </section>
+        {detail && <section className="panel table-panel">
+          <div className="panel-head"><div><h3>工序报工</h3><p>合格 + 废品 + 返工 + 在制 = 投入；末道工序按合格量反冲领料</p></div></div>
+          <div className="form-stack">
+            {detail.operations.filter((op) => op.status !== 'COMPLETED').map((op) => <div key={op.id} className="form-stack" style={{ borderTop: '1px solid var(--line, #ddd)', paddingTop: 10 }}>
+              <p><b>工序 {op.sequenceNo} · {op.operationCode}</b>（{op.status}）</p>
+              <div className="form-row">
+                <Field label="合格数量"><input value={reportForm.qualifiedQuantity} onChange={(e) => setReportForm({ ...reportForm, qualifiedQuantity: e.target.value })} /></Field>
+                <Field label="废品"><input value={reportForm.scrapQuantity} onChange={(e) => setReportForm({ ...reportForm, scrapQuantity: e.target.value })} /></Field>
+                <Field label="返工"><input value={reportForm.reworkQuantity} onChange={(e) => setReportForm({ ...reportForm, reworkQuantity: e.target.value })} /></Field>
+                <Field label="在制"><input value={reportForm.wipQuantity} onChange={(e) => setReportForm({ ...reportForm, wipQuantity: e.target.value })} /></Field>
+              </div>
+              <div className="form-row">
+                <Field label="人工分钟"><input value={reportForm.laborMinutes} onChange={(e) => setReportForm({ ...reportForm, laborMinutes: e.target.value })} placeholder="默认按工艺" /></Field>
+                <Field label="设备分钟"><input value={reportForm.machineMinutes} onChange={(e) => setReportForm({ ...reportForm, machineMinutes: e.target.value })} /></Field>
+                <Field label="停机原因"><input value={reportForm.downtimeCode} onChange={(e) => setReportForm({ ...reportForm, downtimeCode: e.target.value })} placeholder="MACHINE_DOWN" /></Field>
+                <Field label="停机分钟"><input value={reportForm.downtimeMinutes} onChange={(e) => setReportForm({ ...reportForm, downtimeMinutes: e.target.value })} /></Field>
+              </div>
+              <Field label="幂等键（防重复提交）"><input value={reportForm.idempotencyKey} onChange={(e) => setReportForm({ ...reportForm, idempotencyKey: e.target.value })} placeholder="可选" /></Field>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button className="table-action" onClick={() => opAction(op.id, 'start')}>开始</button>
+                <button className="table-action" onClick={() => opAction(op.id, 'pause')}>暂停</button>
+                <button className="table-action" onClick={() => opAction(op.id, 'resume')}>恢复</button>
+                <button className="button primary" onClick={() => reportOp(op.id)} disabled={!reportForm.qualifiedQuantity}>报工 →</button>
+              </div>
+            </div>)}
+            {!detail.operations.filter((op) => op.status !== 'COMPLETED').length && <Empty text="全部工序已完成" />}
+          </div>
+        </section>}
+      </div>
+      {detail && <div className="workspace-grid" style={{ marginTop: 18 }}>
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>领料 / 退料</h3><p>按工单物料需求逐行领补退</p></div></div>
+          <div className="form-stack">
+            <Field label="物料 ID"><input value={issueForm.itemId} onChange={(e) => setIssueForm({ ...issueForm, itemId: e.target.value })} placeholder={detail.components[0] ? String(detail.components[0].itemId) : ''} /></Field>
+            <Field label="数量"><input value={issueForm.quantity} onChange={(e) => setIssueForm({ ...issueForm, quantity: e.target.value })} /></Field>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button className="button primary" onClick={issueMaterial}>领料 →</button>
+              <button className="button" onClick={returnMaterial}>退料 →</button>
+            </div>
+            <div className="table-wrap"><table><thead><tr><th>物料</th><th>需求</th><th>已领</th><th>已退</th><th>缺口</th></tr></thead><tbody>
+              {detail.components.map((component) => <tr key={component.id}>
+                <td>{component.itemCode}</td><td>{quantity(component.requiredQuantity)}</td><td>{quantity(component.issuedQuantity)}</td><td>{quantity(component.returnedQuantity)}</td>
+                <td>{component.shortageQuantity > 0 ? `⚠ ${quantity(component.shortageQuantity)}` : '齐套'}</td>
+              </tr>)}
+            </tbody></table></div>
+          </div>
+        </section>
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>完工入库</h3><p>支持部分完工；入库数量与合格产出勾稽（检验物料入质检库存）</p></div></div>
+          <div className="form-stack">
+            <Field label={`本次入库数量（剩余可入库 ${quantity(detail.output.receivableQuantity)}）`}><input value={receiptForm.quantity} onChange={(e) => setReceiptForm({ ...receiptForm, quantity: e.target.value })} /></Field>
+            <button className="button primary" onClick={createReceipt} disabled={!(Number(receiptForm.quantity) > 0)}>完工入库 →</button>
+            <div className="table-wrap"><table><thead><tr><th>入库单号</th><th>数量</th><th>库存状态</th><th>金额</th></tr></thead><tbody>
+              {detail.receipts.map((receipt) => <tr key={receipt.id}><td className="code">{receipt.receiptNo}</td><td>{quantity(receipt.quantity)}</td><td>{receipt.stockStatus}</td><td>{money(receipt.amountCents / 100)}</td></tr>)}
+              {!detail.receipts.length && <tr><td colSpan="4"><Empty text="暂无完工入库记录" /></td></tr>}
+            </tbody></table></div>
+          </div>
+        </section>
+      </div>}
+    </>}
+
+    {tab === 'dispatch' && <>
+      <div className="workspace-grid">
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>选择工单</h3><p>按工艺路线派工到机台、班次与责任人</p></div></div>
+          <div className="form-stack">
+            <Field label="工单"><select value={selectedId} onChange={(e) => loadDetail(e.target.value)}>
+              <option value="">请选择工单</option>
+              {orders.map((row) => <option key={row.id} value={row.id}>{row.workOrderNo} · {workOrderStatusLabel[row.status] ?? row.status}</option>)}
+            </select></Field>
+          </div>
+        </section>
+        {detail && <section className="panel table-panel">
+          <div className="panel-head"><div><h3>工序派工</h3><p>前道未完成不能派工后道；并行工序需配置并行组</p></div><button className="text-button" onClick={refreshAll}>刷新</button></div>
+          <div className="table-wrap"><table><thead><tr><th>工序</th><th>工作中心</th><th>机台</th><th>责任人</th><th>状态</th><th>操作</th></tr></thead><tbody>
+            {detail.operations.map((op) => <tr key={op.id}>
+              <td>{op.sequenceNo} · {op.operationCode}</td><td>{op.workCenterCode}</td><td>{op.machineNo ?? '—'}</td><td>{op.assignee ?? '—'}</td><td><span className="status-pill">{op.status}</span></td>
+              <td>{['PENDING', 'READY'].includes(op.status) ? <button className="table-action" onClick={() => dispatchOp(op.id)}>派工 →</button> : <span className="muted">—</span>}</td>
+            </tr>)}
+          </tbody></table></div>
+        </section>}
+      </div>
+    </>}
+
+    {tab === 'quality' && <>
+      <div className="workspace-grid">
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>选择工单</h3><p>工单质量与处置</p></div></div>
+          <div className="form-stack">
+            <Field label="工单"><select value={selectedId} onChange={(e) => loadDetail(e.target.value)}>
+              <option value="">请选择工单</option>
+              {orders.map((row) => <option key={row.id} value={row.id}>{row.workOrderNo} · {workOrderStatusLabel[row.status] ?? row.status}</option>)}
+            </select></Field>
+          </div>
+        </section>
+        {detail && <section className="panel form-panel">
+          <div className="panel-head"><div><h3>创建检验批</h3><p>工序或完工时创建检验批（检验物料完工后入质检库存）</p></div></div>
+          <div className="form-stack">
+            <Field label="检验数量"><input value={inspectionForm.quantity} onChange={(e) => setInspectionForm({ ...inspectionForm, quantity: e.target.value })} /></Field>
+            <button className="button primary" onClick={createInspection} disabled={!(Number(inspectionForm.quantity) > 0)}>创建检验批 →</button>
+            <p className="muted">现有检验批：{detail.inspectionLots.map((lot) => `${lot.lotNo}（${lot.status}）`).join('、') || '无'}</p>
+          </div>
+        </section>}
+      </div>
+      {detail && <div className="workspace-grid" style={{ marginTop: 18 }}>
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>质量处置</h3><p>返工生成子工单；报废影响成本；让步计入可入库；退回指定工序</p></div></div>
+          <div className="form-stack">
+            <div className="form-row">
+              <Field label="处置类型"><select value={dispositionForm.dispositionType} onChange={(e) => setDispositionForm({ ...dispositionForm, dispositionType: e.target.value })}>
+                <option value="REWORK">返工</option><option value="SCRAP">报废</option><option value="CONCESSION">让步接收</option><option value="RETURN">退回工序</option>
+              </select></Field>
+              <Field label="数量"><input value={dispositionForm.quantity} onChange={(e) => setDispositionForm({ ...dispositionForm, quantity: e.target.value })} /></Field>
+            </div>
+            <Field label="处置原因（必填）"><input value={dispositionForm.reason} onChange={(e) => setDispositionForm({ ...dispositionForm, reason: e.target.value })} /></Field>
+            <div className="form-row">
+              <Field label="关联检验批 ID（可选）"><input value={inspectionForm.lotId} onChange={(e) => setInspectionForm({ ...inspectionForm, lotId: e.target.value })} /></Field>
+              <Field label="是否暂停工单"><select value={dispositionForm.holdWorkOrder ? '1' : '0'} onChange={(e) => setDispositionForm({ ...dispositionForm, holdWorkOrder: e.target.value === '1' })}>
+                <option value="0">否</option><option value="1">是（置为待质检）</option>
+              </select></Field>
+            </div>
+            <button className="button primary" onClick={decideDisposition}>提交处置 →</button>
+          </div>
+        </section>
+        <section className="panel table-panel">
+          <div className="panel-head"><div><h3>处置历史</h3><p>每条处置可追溯到工单与检验批</p></div><button className="text-button" onClick={refreshAll}>刷新</button></div>
+          {detail.dispositions.length ? <div className="table-wrap"><table><thead><tr><th>类型</th><th>数量</th><th>原因</th><th>检验批</th><th>返工工单</th><th>处置人</th></tr></thead><tbody>
+            {detail.dispositions.map((row) => <tr key={row.id}>
+              <td>{row.dispositionType}</td><td>{quantity(row.quantity)}</td><td>{row.reason}</td><td>{row.lotNo ?? '—'}</td><td>{row.reworkWorkOrderNo ?? '—'}</td><td>{row.decidedBy ?? '—'}</td>
+            </tr>)}
+          </tbody></table></div> : <Empty text="暂无质量处置" />}
+        </section>
+      </div>}
+    </>}
+
+    {tab === 'close' && <>
+      <div className="workspace-grid">
+        <section className="panel form-panel">
+          <div className="panel-head"><div><h3>选择工单</h3><p>结案前系统列出全部阻塞项</p></div></div>
+          <div className="form-stack">
+            <Field label="工单"><select value={selectedId} onChange={(e) => loadDetail(e.target.value)}>
+              <option value="">请选择工单</option>
+              {orders.map((row) => <option key={row.id} value={row.id}>{row.workOrderNo} · {workOrderStatusLabel[row.status] ?? row.status}</option>)}
+            </select></Field>
+            {detail && <button className="button primary" onClick={closeWorkOrder}>结案并结转差异 →</button>}
+            {detail && <div className="alert info">完工待结算工单才可结案；未完成工序、未清材料、未处理数量差异会作为阻塞项返回。</div>}
+          </div>
+        </section>
+        {detail && <section className="panel table-panel">
+          <div className="panel-head"><div><h3>成本归集与勾稽</h3><p>材料 / 人工 / 制造费用 / 返工 / 报废分项与在制、差异</p></div><button className="text-button" onClick={refreshAll}>刷新</button></div>
+          <div className="metric-grid" style={{ margin: '12px 0' }}>
+            <Metric label="材料" value={money(detail.costs.materialCents / 100)} detail="领料 − 退料" icon="▤" tone="blue" />
+            <Metric label="人工 / 制费" value={money((detail.costs.laborCents + detail.costs.overheadCents) / 100)} detail="报工按工作中心费率" icon="▧" tone="violet" />
+            <Metric label="完工入库" value={money(detail.costs.receiptValueCents / 100)} detail={`合格入库 ${quantity(detail.output.receivedQuantity)}`} icon="✓" tone="green" />
+            <Metric label="在制 / 差异" value={money(detail.costs.wipCents / 100)} detail={`差异 ${money(detail.costs.varianceCents / 100)}`} icon="⚠" tone="amber" />
+          </div>
+          <div className="table-wrap"><table><thead><tr><th>结案检查项</th><th>结果</th></tr></thead><tbody>
+            <tr><td>未完成工序</td><td>{detail.operations.filter((op) => op.status !== 'COMPLETED').map((op) => op.operationCode).join('、') || '无'}</td></tr>
+            <tr><td>未完成检验批</td><td>{detail.inspectionLots.filter((lot) => ['RESULTS_PENDING', 'UD_PENDING'].includes(lot.status)).map((lot) => lot.lotNo).join('、') || '无'}</td></tr>
+            <tr><td>未清材料</td><td>{detail.components.filter((component) => component.shortageQuantity > 0).map((component) => `${component.itemCode} 缺 ${quantity(component.shortageQuantity)}`).join('、') || '无'}</td></tr>
+            <tr><td>数量差异</td><td>{quantity(detail.plannedQuantity)} − 入库 {quantity(detail.output.receivedQuantity)} − 报废 {quantity(detail.output.scrapDispositionQuantity)} − 退回 {quantity(detail.output.returnDispositionQuantity)} − 返工 {quantity(detail.output.reworkDispositionQuantity)} = {quantity(Math.max(0, detail.plannedQuantity - detail.output.receivedQuantity - detail.output.scrapDispositionQuantity - detail.output.returnDispositionQuantity - detail.output.reworkDispositionQuantity))}</td></tr>
+            <tr><td>结案状态</td><td>{detail.costs.closeStatus === 'CLOSED' ? `已结案（${detail.costs.closeDate ?? ''}）` : '在制'}</td></tr>
+          </tbody></table></div>
+        </section>}
+      </div>
     </>}
   </>;
 }

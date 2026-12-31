@@ -37,7 +37,7 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   await database.initializeDatabase();
   const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
   const versions = migrations.rows.map((row) => row.version);
-  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009', 'V010']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
+  for (const version of ['V001', 'V002', 'V003', 'V004', 'V005', 'V006', 'V007', 'V008', 'V009', 'V010', 'V011']) assert.ok(versions.includes(version), `缺少迁移 ${version}`);
   assert.equal(database.dbClient, 'mysql');
 
   // V006 schema additions (review fixes) must be present after migration.
@@ -246,6 +246,27 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.equal(Number(v10SeedRow.accounts), 3, '缺少 V010 科目 6601/1811/2226');
   assert.equal(Number(v10SeedRow.doc_types), 2, '缺少 V010 凭证类型 LF/DT');
   assert.ok(Number(v10SeedRow.field_policies) >= 4, '缺少 V010 字段权限策略种子');
+
+  // V011 schema additions (v0.8.2): work order management — 9 tables, 10 indexes (2 unique), document type WV.
+  const workOrder = await import('../src/work-order.js');
+  const v11Tables = ['work_orders', 'work_order_operations', 'work_order_components', 'work_order_reports', 'work_order_issues', 'work_order_status_logs', 'work_order_dispositions', 'work_order_receipts', 'work_order_costs'];
+  const v11TableRows = await db.query(
+    `SELECT TABLE_NAME AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (${v11Tables.map(() => '?').join(',')})`,
+    v11Tables,
+  );
+  assert.equal(v11TableRows.rows.length, v11Tables.length, 'V011 工单 9 张表应全部存在');
+  const v11IndexNames = ['idx_work_orders_status', 'idx_work_orders_production', 'idx_work_orders_parent', 'idx_wo_operations_status',
+    'uniq_wo_reports_idem', 'idx_wo_reports_wo', 'idx_wo_issues_wo', 'uniq_wo_costs_wo', 'idx_wo_receipts_wo', 'idx_wo_dispositions_wo'];
+  const v11IndexRows = await db.query(
+    `SELECT DISTINCT INDEX_NAME AS index_name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND INDEX_NAME IN (${v11IndexNames.map(() => '?').join(',')})`,
+    v11IndexNames,
+  );
+  assert.equal(v11IndexRows.rows.length, v11IndexNames.length, 'V011 索引应全部存在');
+  const v11SeedRow = (await db.query(`SELECT
+      (SELECT COUNT(*) FROM finance_document_types WHERE document_type_code IN ('WV')) AS doc_types,
+      (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='work_orders') AS wo_table`)).rows[0];
+  assert.equal(Number(v11SeedRow.doc_types), 1, '缺少 V011 凭证类型 WV（工单结转差异）');
+  assert.equal(Number(v11SeedRow.wo_table), 1);
 
   const suffix = Date.now().toString().slice(-7);
   const warehouseId = await operations.createMaster('warehouses', { code: `W-MY-${suffix}`, name: 'MySQL 测试仓' });
@@ -1321,6 +1342,42 @@ test('MySQL 8.0 schema migration, core ERP flows, review fixes and concurrency',
   assert.ok(v10Short.differenceDetails.removed.length >= 1);
   assert.ok(v10WhatIf.sensitivity.some((entry) => entry.parameter === 'horizonDays'));
   assert.ok(v10WhatIf.baseline.summary);
+
+  // ---- V011 (v0.8.2) flows on MySQL: work order create → readiness → release → dispatch → report (backflush + idempotency) → receipt → close ----
+  const woFg = await operations.createMaster('items', { code: `FG-MY11-${suffix}`, name: 'MySQL 工单成品', itemType: 'FINISHED', unit: '件', standardCost: 80 });
+  const woRm = await operations.createMaster('items', { code: `RM-MY11-${suffix}`, name: 'MySQL 工单原料', itemType: 'RAW', unit: 'kg', standardCost: 4 });
+  await operations.createMaster('boms', { code: `BOM-MY11-${suffix}`, outputItemId: woFg, lines: [{ itemId: woRm, quantityPerUnit: 3 }] });
+  await db.query(
+    `INSERT INTO product_routings (output_item_id, operation_code, operation_name, work_center_id, sequence_no, standard_minutes_per_unit, inspection_required, active_flag, created_at, updated_at)
+     SELECT ?, 'MY11-10', 'MySQL 工单工序', id, 10, 20, 0, 1, NOW(), NOW() FROM work_centers WHERE work_center_code='WC-ASM'`,
+    [woFg],
+  );
+  await operations.adjustInventory({ itemId: woRm, warehouseId: 1, direction: 'IN', quantity: 30, unitCost: 4, reason: 'MySQL 工单备料' });
+  const woOrderId = await operations.createProductionOrder({ outputItemId: woFg, warehouseId: 1, quantity: 10 });
+  const woActor = { username: 'mysql-admin', permissions: ['*'], roleCode: 'ADMIN' };
+  const woCreated = await workOrder.createWorkOrderFromProductionOrder(woOrderId, { backflushItemIds: [woRm] }, woActor);
+  assert.equal(woCreated.status, 'RELEASE_PENDING');
+  const duplicateWo = await workOrder.createWorkOrderFromProductionOrder(woOrderId, {}, woActor).catch((error) => error);
+  assert.equal(duplicateWo.code, 'WORK_ORDER_ALREADY_EXISTS', '同一生产订单不能重复生成工单');
+  const woReleased = await workOrder.releaseWorkOrder(woCreated.id, {}, woActor);
+  assert.equal(woReleased.status, 'RELEASED');
+  assert.equal(woReleased.operations.length, 1);
+  const woOp = woReleased.operations[0];
+  const woDispatched = await workOrder.dispatchOperation(woOp.id, { machineNo: 2, assignee: 'My执行' }, woActor);
+  assert.equal(woDispatched.status, 'READY');
+  const woReport = await workOrder.reportOperation(woOp.id, { qualifiedQuantity: 10, idempotencyKey: `MY11-WO-${suffix}` }, woActor);
+  assert.ok(woReport.voucherNo, '报工应生成人工/制费凭证');
+  const woReportAgain = await workOrder.reportOperation(woOp.id, { qualifiedQuantity: 10, idempotencyKey: `MY11-WO-${suffix}` }, woActor);
+  assert.equal(woReportAgain.duplicate, true, '重复报工按幂等键返回原结果');
+  const woReceipt = await workOrder.createWorkOrderReceipt(woCreated.id, { quantity: 10 }, woActor);
+  assert.equal(woReceipt.quantity, 10);
+  const woClosed = await workOrder.settleWorkOrder(woCreated.id, woActor);
+  assert.equal(woClosed.costs.materialCents, 30 * 400, '反冲领料 30 单位 × 400 分');
+  assert.ok(woClosed.costs.laborCents > 0);
+  const woDetail = await workOrder.getWorkOrderDetail(woCreated.id);
+  assert.equal(woDetail.status, 'CLOSED');
+  assert.equal(woDetail.costs.closeStatus, 'CLOSED');
+  assert.equal(woDetail.output.receivedQuantity, 10);
 
   const period = acceptedDate().slice(0, 7);
   const trial = await finance.getTrialBalance(period);

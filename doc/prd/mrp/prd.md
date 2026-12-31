@@ -70,3 +70,8 @@
 - **组织范围需求**：`runMrp({scopeOrgUnitIds})` 仅纳入指定组织单元的销售订单需求。
 - **what-if 差异明细与敏感性**：`runWhatIfScenarios` 返回 `baseline`、每个情景 `deltas` 与 `differenceDetails{added, removed, changed}`（按物料/仓库/类型/收料日/来源仓聚合，各最多 100 条），顶层 `sensitivity[]` 按覆盖参数聚合 `scenarioCount/values/totalProposalDelta/totalQuantityDelta/maxAbsQuantityDelta/averageProposalDelta/averageQuantityDelta`。
 - 测试：`v081-mrp.test.js`（3 项）、`v081-server.test.js` 通过；MySQL 集成测试覆盖。仍未实现：车辆/运力总量与拼载约束、多级调拨全局优化与跨链合并、自动 firm 队列产能/齐套约束优化、能力均衡与工序级排程联动、预测版本切换审计与发布流程、what-if 多因素交互/回归敏感性。详见 `doc/prd/v0.8.1/prd.md` §6。
+
+## v0.8.3 扩展（2026-12-31）
+
+- **工单管理**（生产执行）：在生产管理下新增工单菜单与完整状态机（待下达→已下达→执行中→暂停/待质检→完工待结算→已结案，取消/拒绝/短关独立状态且需原因）。工单从生产订单生成（BOM/工艺路线版本快照固化，重复生成 409），支持批次拆分父子工单与返工子工单；齐套检查（物料缺口与预计可用日期、工作中心产能、上游审批、检验计划）通过才可下达，强制下达需理由并审计；工序派工带前道约束；报工数量勾稽（合格+废品+返工+在制=投入）、超计划拦截、幂等键防重、人工/制费凭证与末道工序反冲领料；检验批与返工/报废/让步/退回处置；部分完工入库与结案阻塞项检查、差异结转（凭证类型 WV）。详见 `doc/prd/v0.8.3/prd.md`。
+- 测试：`v082-workorder-*.test.js`（共 16 项）与 `v082-workorder-server.test.js` 通过；MySQL 集成测试覆盖工单全流程。仍未实现：并行工序配置入口与有限产能排程联动、批次级追溯、结案差异分项结转、工单级 ORG 过滤与审批接入。

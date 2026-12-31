@@ -35,6 +35,11 @@ import {
   escalateOverdueApprovals, getApprovalRequest, getOrgHierarchySummary, hasPermission, listApprovalDelegations, listApprovalPolicies, listApprovalRequests, listAuditArchives, listAuditLogs, listCompanies, listFieldPermissionPolicies, listLedgers,
   listMasterVersions, listOrgUnits, listRoles, listUsers, maskSensitiveFields, recordMasterVersion, resolveDataScope, resolveMasterVersion, resolveOrgScope, submitApprovalRequest, SYSTEM_USER, verifyAuditChain, writeAuditLog,
 } from './platform.js';
+import {
+  createWorkOrderFromProductionOrder, createWorkOrderInspection, createWorkOrderReceipt, decideWorkOrderDisposition, dispatchOperation,
+  getWorkOrderDetail, getWorkOrderWorkbench, issueWorkOrderMaterial, listWorkOrderDispositions, listWorkOrders, releaseWorkOrder,
+  reportOperation, returnWorkOrderMaterial, settleWorkOrder, splitWorkOrder, transitionWorkOrder, workOrderReadiness, changeOperationStatus,
+} from './work-order.js';
 
 await initializeDatabase();
 
@@ -89,8 +94,20 @@ app.use((request, response, next) => {
   next();
 });
 
+// 工单权限细分：查看 production:read / 创建拆分 production:write / 下达 production:release /
+// 现场执行（派工、开始、报工、领退料、完工入库） production:execute / 质量处置 production:quality / 结案 production:close
+function workOrderPermission(read, path) {
+  if (read) return 'production:read';
+  if (path === '/api/work-orders' || path.endsWith('/split')) return 'production:write';
+  if (path.endsWith('/release')) return 'production:release';
+  if (path.endsWith('/inspections') || path.endsWith('/dispositions')) return 'production:quality';
+  if (path.endsWith('/close')) return 'production:close';
+  return 'production:execute';
+}
+
 function requiredPermissionFor(method, path) {
   const read = method === 'GET';
+  if (path.startsWith('/api/work-orders')) return workOrderPermission(read, path);
   if (path.startsWith('/api/warehouse')) return read ? 'warehouse:read' : 'warehouse:write';
   if (path.startsWith('/api/production')) return read ? 'production:read' : 'production:write';
   if (path.startsWith('/api/quality')) return read ? 'quality:read' : 'quality:write';
@@ -694,6 +711,33 @@ app.post('/api/quality/supplier-claims/:id/decision', asyncRoute(async (request,
 app.post('/api/quality/supplier-performance/evaluate', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getSupplierPerformance({
   from: request.body?.from ? String(request.body.from) : null, to: request.body?.to ? String(request.body.to) : null, autoSuspend: request.body?.autoSuspend ?? true,
 }) })));
+
+// ---- v0.8.2: work order management (工单管理) ----
+const actorOf = (request) => request.user ?? SYSTEM_USER;
+app.get('/api/work-orders/workbench', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getWorkOrderWorkbench() })));
+app.get('/api/work-orders', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listWorkOrders({
+  workOrderNo: request.query.workOrderNo, itemId: request.query.itemId, productionOrderId: request.query.productionOrderId,
+  workCenterId: request.query.workCenterId, status: request.query.status, ownerName: request.query.ownerName,
+  plannedDateFrom: request.query.plannedDateFrom, plannedDateTo: request.query.plannedDateTo,
+}) })));
+app.post('/api/work-orders', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createWorkOrderFromProductionOrder(parse(orderSchemas.workOrderCreate, request.body).productionOrderId, parse(orderSchemas.workOrderCreate, request.body), actorOf(request)) })));
+app.get('/api/work-orders/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getWorkOrderDetail(idParam(request.params.id)) })));
+app.get('/api/work-orders/:id/readiness', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await workOrderReadiness(idParam(request.params.id)) })));
+app.post('/api/work-orders/:id/split', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await splitWorkOrder(idParam(request.params.id), parse(orderSchemas.workOrderSplit, request.body), actorOf(request)) })));
+app.post('/api/work-orders/:id/release', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await releaseWorkOrder(idParam(request.params.id), parse(orderSchemas.workOrderRelease, request.body ?? {}) ?? {}, actorOf(request)) })));
+app.post('/api/work-orders/:id/actions', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await transitionWorkOrder(idParam(request.params.id), parse(orderSchemas.workOrderAction, request.body), actorOf(request)) })));
+app.get('/api/work-orders/:id/dispositions', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listWorkOrderDispositions(idParam(request.params.id)) })));
+app.post('/api/work-orders/:id/operations/:opId/dispatch', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await dispatchOperation(idParam(request.params.opId), parse(orderSchemas.workOrderDispatch, request.body ?? {}) ?? {}, actorOf(request)) })));
+app.post('/api/work-orders/:id/operations/:opId/start', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await changeOperationStatus(idParam(request.params.opId), 'start', actorOf(request)) })));
+app.post('/api/work-orders/:id/operations/:opId/pause', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await changeOperationStatus(idParam(request.params.opId), 'pause', actorOf(request)) })));
+app.post('/api/work-orders/:id/operations/:opId/resume', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await changeOperationStatus(idParam(request.params.opId), 'resume', actorOf(request)) })));
+app.post('/api/work-orders/:id/operations/:opId/report', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await reportOperation(idParam(request.params.opId), parse(orderSchemas.workOrderReport, request.body ?? {}) ?? {}, actorOf(request)) })));
+app.post('/api/work-orders/:id/material-issue', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await issueWorkOrderMaterial(idParam(request.params.id), parse(orderSchemas.workOrderMaterialIssue, request.body), actorOf(request)) })));
+app.post('/api/work-orders/:id/material-return', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await returnWorkOrderMaterial(idParam(request.params.id), parse(orderSchemas.workOrderMaterialReturn, request.body), actorOf(request)) })));
+app.post('/api/work-orders/:id/inspections', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createWorkOrderInspection(idParam(request.params.id), parse(orderSchemas.workOrderInspection, request.body), actorOf(request)) })));
+app.post('/api/work-orders/:id/dispositions', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await decideWorkOrderDisposition(idParam(request.params.id), parse(orderSchemas.workOrderDisposition, request.body), actorOf(request)) })));
+app.post('/api/work-orders/:id/receipts', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createWorkOrderReceipt(idParam(request.params.id), parse(orderSchemas.workOrderReceipt, request.body), actorOf(request)) })));
+app.post('/api/work-orders/:id/close', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await settleWorkOrder(idParam(request.params.id), actorOf(request)) })));
 
 const frontendDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../frontend/dist');
 if (existsSync(join(frontendDist, 'index.html'))) {

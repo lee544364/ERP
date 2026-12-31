@@ -4,6 +4,24 @@
 
 ---
 
+## 2026-12-31 | v0.8.3 | 工单管理：工单台账与状态机、齐套下达、工序派工与现场报工、质量处置与返工、完工入库与成本结案
+
+- **菜单与页面**：生产管理下新增"工单工作台 / 工单台账 / 工单执行 / 工序派工 / 工单质量与处置 / 工单成本与结案"六个入口，"生产订单"更名为"生产计划与订单"；工单与生产订单职责划分明确（订单=制造需求/BOM/成本对象，工单=现场执行/工序状态/实际产出），详情页展示来源生产订单、父子工单与快照版本；全站去除"深化/深化 II"等版本化命名（改为计划策略与模拟、换型与委外计价、字段权限与审计、运输计划与预测分析等业务名称）。
+- **状态机与权限**：待下达→已下达→执行中→暂停/待质检→完工待结算→已结案；取消、拒绝、短关为独立状态且必须填写原因；状态转换由服务端 `TRANSITIONS` 强制（非法转换 409 并返回允许动作），全部转换写入状态日志；权限细分 `production:write/release/execute/quality/close`，路由层与模块内双重校验（`assertWorkOrderPermission`）。
+- **迭代一（台账与工作台）**：`createWorkOrderFromProductionOrder` 固化 BOM/工艺路线版本快照（后续主数据变更不改写已下达工单），同一生产订单不可重复生成（409 `WORK_ORDER_ALREADY_EXISTS`，取消/拒绝后可重建）；`splitWorkOrder` 按批次拆分保留父子关系；台账按工单号/物料/生产订单/工作中心/计划日期/负责人/状态筛选并显示计划量、已报工、合格、废品、待执行工序、欠料与成本状态；工作台聚合待下达、缺料预警、待报工、待质检、待结算。
+- **迭代二（齐套与下达）**：`workOrderReadiness` 检查 BOM/工艺快照、数量与日期、物料齐套（缺口与预计可用日期）、工作中心产能、上游审批、检验计划；未通过 409 `WORK_ORDER_NOT_READY` 返回阻塞项；强制下达必须填写理由并留审计（`force_flag`+`check_result`）；下达按快照生成工序任务。
+- **迭代三（派工与报工）**：工序派工（前道未完成 409 `OPERATION_PREDECESSOR_INCOMPLETE`）；开始/暂停/恢复；报工数量勾稽（合格+废品+返工+在制=投入，400 `REPORT_QUANTITY_MISMATCH`）、超计划 409 `REPORT_OVER_PLAN`、幂等键唯一索引防重复扣料记账（返回 `duplicate:true`）；人工/制费按工作中心费率凭证（借 5002 / 贷 5201+6201）；停机原因与时长留痕；末道工序按累计合格量反冲领料（缺料 409 `INSUFFICIENT_STOCK`）；领料/退料越界拦截；部分报工分批完成，工序累计达标自动完结。
+- **迭代四（质量与处置）**：`createWorkOrderInspection` 创建检验批（来源 WORK_ORDER）；`decideWorkOrderDisposition` 支持返工（生成子工单，BOM 按比例缩放）、报废（计入 `scrap_cents` 并扣减可入库量）、让步接收（计入可入库量）、退回（指定工序）；原因必填、类型与检验批归属校验；`holdWorkOrder` 置待质检并阻塞报工。
+- **迭代五（入库与结案）**：`createWorkOrderReceipt` 支持部分完工入库（可入库量=末道合格−报废−退回+让步−已入库，超量 409），检验物料入质检库存，完工入库借 1405 / 贷 5002；`settleWorkOrder` 结案前列出阻塞项（未完工序/未完检验批/未清材料/数量差异），结案归集材料/人工/制费/返工/报废成本并结转差异（凭证类型 `WV`，以 5002 清零为准），结案后禁止报工/领退料/入库/处置/重复结案。
+- **数据**：`V011__work_order_v082.sql`（SQLite/MySQL 双套）：9 张新表 `work_orders/work_order_operations/work_order_components/work_order_reports/work_order_issues/work_order_status_logs/work_order_dispositions/work_order_receipts/work_order_costs` + 10 个索引（`uniq_wo_reports_idem`/`uniq_wo_costs_wo`）+ 凭证类型 `WV 工单结转差异`；`db.js` 白名单加入 V011；V001–V010 未改写。
+- **测试结果**：
+  - SQLite：`npm test` 共 **155 项：154 通过、1 跳过（MySQL 集成默认跳过）、0 失败**。新增 `v082-workorder-ledger.test.js`（3）、`v082-workorder-release.test.js`（3）、`v082-workorder-execution.test.js`（6）、`v082-workorder-quality.test.js`（3）、`v082-workorder-close.test.js`（3）、`v082-workorder-server.test.js`（1，真实 HTTP 权限分离与全流程）；`migration.test.js` 扩展 V011 断言。
+  - MySQL 8.0.33 实机：重建 `erp_agent_test` 后 `npm run test:mysql` **1/1 通过（约 9.3s）**，覆盖 V001–V011 迁移、V011 9 表/10 索引/凭证类型断言、工单全流程（生成→齐套下达→派工→幂等报工反冲→完工入库→结案，材料成本 30×400 分勾稽）及历史回归，最终试算平衡。
+  - 前端 `npm run build` 通过。
+- **文档**：新增 `doc/prd/v0.8.3/prd.md`（含第 6 节未实现边界）；`review-response.md` 追加第十二节；`doc/prd/mrp/prd.md` 追加工单扩展；`README.md` 更新。
+
+---
+
 ## 2026-12-31 | v0.8.2 | 按业务域重组菜单与财务命名
 
 - 侧边栏改为按基础资料、采购、销售、生产、质量、仓储、计划、财务和平台治理分组，支持展开/折叠。
