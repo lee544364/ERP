@@ -69,6 +69,13 @@ test('purchase receipt with inspection required enters quality stock and creates
   assert.equal(lot.status, 'RESULTS_PENDING');
   assert.equal(Number(lot.quantity), 10);
   assert.equal(lot.source_type, 'PURCHASE_RECEIPT_LINE');
+  assert.equal(lot.recorded_sample_count, 0);
+  assert.equal(lot.required_sample_count, 2);
+  const lotList = await quality.listInspectionLots({ status: 'RESULTS_PENDING' });
+  assert.equal(lotList.length, 1);
+  assert.equal(Number(lotList[0].recorded_count), 0);
+  assert.equal(Number(lotList[0].required_sample_count), 2);
+  assert.equal(Number(lotList[0].fail_count), 0);
 
   const balance = await db.query('SELECT quantity, quality_quantity, blocked_quantity, average_cost_cents FROM inventory_balances WHERE item_id=? AND warehouse_id=1', [itemId]);
   assert.equal(Number(balance.rows[0].quantity), 0);
@@ -111,7 +118,7 @@ test('quality stock cannot be shipped before usage decision and failed results b
   assert.equal(second.lotStatus, 'UD_PENDING');
   assert.equal(second.failedCount, 1);
 
-  await assert.rejects(quality.decideInspectionLot(lot.id, { decision: 'ACCEPT' }), /存在不合格检验特性/);
+  await assert.rejects(quality.decideInspectionLot(lot.id, { decision: 'ACCEPT' }), /存在不合格检验样本/);
   const rejected = await quality.decideInspectionLot(lot.id, { decision: 'REJECT', reason: '强度不达标，隔离待供应商处理' });
   assert.equal(rejected.status, 'REJECTED');
   assert.ok(rejected.ncrNo?.startsWith('NCR-'));
@@ -173,6 +180,70 @@ test('accepted lot becomes available stock and can be delivered; scrapped lot wr
   assert.ok(ncrList.some((record) => record.lot_no === detail3.lot_no));
 });
 
+test('sample size requires every sample before decision and judges by latest result of each sample', async () => {
+  const itemId = await createQcItem('FG-QC3', '多样本检验');
+  await quality.createInspectionPlan({
+    planCode: 'IP-FGQC3', planName: '多样本检验', itemId,
+    characteristics: [{ code: 'THK', name: '厚度', lowerLimit: 1, upperLimit: 2, unit: 'mm', sampleSize: 3 }],
+  });
+  const { lotId } = await receiveNewLot(itemId, 4, 10);
+  let detail = await quality.getInspectionLot(lotId);
+  let characteristic = detail.characteristics[0];
+  assert.equal(characteristic.sample_size, 3);
+  assert.deepEqual(characteristic.samples.map((sample) => sample.sample_no), [1, 2, 3]);
+  assert.equal(characteristic.resultStatus, 'PENDING');
+  assert.equal(detail.required_sample_count, 3);
+
+  const first = await quality.recordInspectionResult(lotId, { characteristicId: Number(characteristic.id), sampleNo: 1, measuredValue: 1.5 });
+  assert.equal(first.resultStatus, 'PASS');
+  assert.equal(first.lotStatus, 'RESULTS_PENDING');
+  assert.equal(first.recordedSamples, 1);
+  assert.equal(first.requiredSamples, 3);
+  const second = await quality.recordInspectionResult(lotId, { characteristicId: Number(characteristic.id), sampleNo: 2, measuredValue: 1.2 });
+  assert.equal(second.lotStatus, 'RESULTS_PENDING');
+  await assert.rejects(quality.decideInspectionLot(lotId, { decision: 'ACCEPT' }), /检验结果尚未录入完整/);
+  await assert.rejects(
+    quality.recordInspectionResult(lotId, { characteristicId: Number(characteristic.id), sampleNo: 4, measuredValue: 1.5 }),
+    /样本编号必须在 1 到 3 之间/,
+  );
+
+  // One of three samples fails: the characteristic fails until that sample is retested and passes.
+  const third = await quality.recordInspectionResult(lotId, { characteristicId: Number(characteristic.id), sampleNo: 3, measuredValue: 2.5, remark: '厚度超上限' });
+  assert.equal(third.resultStatus, 'FAIL');
+  assert.equal(third.lotStatus, 'UD_PENDING');
+  assert.equal(third.failedCount, 1);
+  detail = await quality.getInspectionLot(lotId);
+  characteristic = detail.characteristics[0];
+  assert.equal(characteristic.resultStatus, 'FAIL');
+  assert.equal(characteristic.failedSamples, 1);
+  assert.equal(detail.failed_sample_count, 1);
+  await assert.rejects(quality.decideInspectionLot(lotId, { decision: 'ACCEPT' }), /存在不合格检验样本/);
+
+  const retest = await quality.recordInspectionResult(lotId, { characteristicId: Number(characteristic.id), sampleNo: 3, measuredValue: 1.8, remark: '复测合格' });
+  assert.equal(retest.resultStatus, 'PASS');
+  assert.equal(retest.failedCount, 0);
+  assert.equal(retest.lotStatus, 'UD_PENDING');
+  detail = await quality.getInspectionLot(lotId);
+  assert.equal(detail.characteristics[0].resultStatus, 'PASS');
+  assert.equal(detail.characteristics[0].samples[2].history.length, 2);
+  const accepted = await quality.decideInspectionLot(lotId, { decision: 'ACCEPT', reason: '三个样本复测全部合格' });
+  assert.equal(accepted.status, 'ACCEPTED');
+
+  const { lotId: rejectLotId } = await receiveNewLot(itemId, 2, 10);
+  const rejectDetail = await quality.getInspectionLot(rejectLotId);
+  const rejectCharacteristicId = Number(rejectDetail.characteristics[0].id);
+  await quality.recordInspectionResult(rejectLotId, { characteristicId: rejectCharacteristicId, sampleNo: 1, measuredValue: 1.5 });
+  const partial = await quality.recordInspectionResult(rejectLotId, { characteristicId: rejectCharacteristicId, sampleNo: 2, measuredValue: 2.4 });
+  assert.equal(partial.lotStatus, 'RESULTS_PENDING');
+  assert.equal(partial.failedCount, 1);
+  await assert.rejects(quality.decideInspectionLot(rejectLotId, { decision: 'REJECT' }), /检验结果尚未录入完整/);
+  const lastSample = await quality.recordInspectionResult(rejectLotId, { characteristicId: rejectCharacteristicId, sampleNo: 3, measuredValue: 1.6 });
+  assert.equal(lastSample.lotStatus, 'UD_PENDING');
+  assert.equal(lastSample.failedCount, 1);
+  const rejected = await quality.decideInspectionLot(rejectLotId, { decision: 'REJECT', reason: '样本 2 不合格' });
+  assert.equal(rejected.status, 'REJECTED');
+});
+
 test('production completion of an inspection item creates a quality lot before release', async () => {
   const itemId = await createQcItem('FG-QC2', '质检自制品');
   await operations.createMaster('boms', { code: 'BOM-FGQC2', outputItemId: itemId, lines: [{ itemId: 1, quantityPerUnit: 1 }] });
@@ -190,7 +261,8 @@ test('production completion of an inspection item creates a quality lot before r
   const lot = await quality.getInspectionLot(completed.inspectionLot.lotId);
   assert.equal(lot.source_type, 'PRODUCTION_ORDER');
   assert.equal(lot.production_order_no, completed.orderNo);
-  await quality.recordInspectionResult(lot.id, { characteristicId: Number(lot.characteristics[0].id), measuredValue: 1 });
+  await quality.recordInspectionResult(lot.id, { characteristicId: Number(lot.characteristics[0].id), sampleNo: 1, measuredValue: 1 });
+  await quality.recordInspectionResult(lot.id, { characteristicId: Number(lot.characteristics[0].id), sampleNo: 2, measuredValue: 1 });
   await quality.decideInspectionLot(lot.id, { decision: 'ACCEPT', reason: '完工检验合格' });
   balance = await db.query('SELECT quantity, quality_quantity FROM inventory_balances WHERE item_id=? AND warehouse_id=1', [itemId]);
   assert.equal(Number(balance.rows[0].quantity), 2);

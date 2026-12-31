@@ -1,6 +1,6 @@
 {
   "name": "erp-agent",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "description": "ERP agent MVP demo",
@@ -9,6 +9,7 @@
     "dev:frontend": "npm --prefix src/frontend run dev",
     "build": "npm --prefix src/frontend run build",
     "test": "npm --prefix src/backend test",
+    "test:mysql": "npm --prefix src/backend run test:mysql",
     "db:generate": "node src/database/generate.js",
     "db:seed": "npm --prefix src/backend run seed",
     "version:bump": "node scripts/version-bump.js"

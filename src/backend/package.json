@@ -1,13 +1,14 @@
 {
   "name": "erp-agent-backend",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
     "seed": "node src/seed.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:mysql": "node --test test/mysql.integration.test.js"
   },
   "dependencies": {
     "dotenv": "^16.6.1",

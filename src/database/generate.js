@@ -11,7 +11,7 @@ const monthStart = `${today.slice(0, 7)}-01`;
 const monthEndDate = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).toISOString().slice(0, 10);
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
-const CURRENT_VERSION = 'V003';
+const CURRENT_VERSION = 'V004';
 
 function schemaFor(client, version = CURRENT_VERSION, minVersion = 'V001') {
   const statements = client === 'sqlite' ? ['PRAGMA foreign_keys = ON;'] : [];
@@ -166,20 +166,19 @@ async function output(client) {
   const dir = join(root, client);
   await mkdir(join(dir, 'migrations'), { recursive: true });
   const schema = schemaFor(client, CURRENT_VERSION);
-  const v3Schema = schemaFor(client, CURRENT_VERSION, 'V003').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
-  const v3Alter = columnAdditions.V003.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
+  const v4Schema = schemaFor(client, 'V004', 'V004').filter((statement) => !statement.startsWith('PRAGMA') && !statement.includes('schema_migrations'));
+  const v4Alter = columnAdditions.V004.map((item) => `ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${client === 'sqlite' ? item.sqlite : item.sql};`);
   const seedDict = dictionarySql(client);
   const demo = demoSql(client);
   const config = configurationSql(client);
-  const v3Config = configurationSqlV3(client);
   const v3Defaults = v3ItemDefaultsSql();
   const insertVersion = (version) => `INSERT INTO schema_migrations (version, applied_at) VALUES ('${version}', '${utc}') ${client === 'mysql' ? 'ON DUPLICATE KEY UPDATE version=VALUES(version)' : 'ON CONFLICT(version) DO NOTHING'};`;
-  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n`, 'utf8');
+  await writeFile(join(dir, 'init.sql'), `${schema.join('\n')}\n${seedDict.join('\n')}\n${demo.join('\n')}\n${config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V001')}\n${insertVersion('V002')}\n${insertVersion('V003')}\n${insertVersion('V004')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-dict.sql'), `${seedDict.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-demo.sql'), `${demo.join('\n')}\n`, 'utf8');
   await writeFile(join(dir, 'seed-config.sql'), `${config.join('\n')}\n`, 'utf8');
-  // Published migrations V001/V002 are immutable and intentionally not regenerated.
-  await writeFile(join(dir, 'migrations', 'V003__quality_mrp_extension.sql'), `${v3Alter.join('\n')}\n${v3Schema.join('\n')}\n${v3Config.join('\n')}\n${v3Defaults.join('\n')}\n${insertVersion('V003')}\n`, 'utf8');
+  // Published migrations V001-V003 are immutable and intentionally not regenerated; only the new V004 is emitted.
+  await writeFile(join(dir, 'migrations', 'V004__review_fixes.sql'), `${v4Alter.join('\n')}\n${v4Schema.join('\n')}\n${insertVersion('V004')}\n`, 'utf8');
 }
 
 await Promise.all(['sqlite', 'mysql'].map(output));

@@ -99,7 +99,7 @@ export async function createSalesOrder(input) {
     const now = utcNow();
     const orderNo = documentNo('SO');
     const order = await tx.query('INSERT INTO sales_orders (order_no, customer_id, warehouse_id, status, order_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [orderNo, input.customerId, input.warehouseId, 'OPEN', input.orderDate ?? utcDate(), now, now]);
-    for (const line of input.lines) await tx.query('INSERT INTO sales_order_lines (order_id, item_id, ordered_quantity, shipped_quantity, unit_price_cents, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), now, now]);
+    for (const line of input.lines) await tx.query('INSERT INTO sales_order_lines (order_id, item_id, ordered_quantity, shipped_quantity, unit_price_cents, requested_date, confirmed_date, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), line.requestedDate ?? null, line.confirmedDate ?? null, now, now]);
     return order.insertId;
   });
 }

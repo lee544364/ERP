@@ -67,7 +67,7 @@ app.get('/api/orders/:type', asyncRoute(async (request, response) => {
   let query;
   if (config.line) {
     query = `SELECT o.*, p.name AS ${config.name}, w.name AS warehouse_name, COUNT(l.id) AS line_count,
-      SUM(l.ordered_quantity) AS order_quantity, SUM(l.${config.qty}) AS completed_quantity
+      SUM(l.ordered_quantity) AS order_quantity, SUM(l.${config.qty}) AS completed_quantity${request.params.type === 'sales' ? ', MIN(COALESCE(l.confirmed_date, l.requested_date, o.order_date)) AS delivery_date' : ''}
       FROM ${config.table} o JOIN ${config.party} p ON p.id=o.${config.partyField} JOIN warehouses w ON w.id=o.warehouse_id
       LEFT JOIN ${config.line} l ON l.order_id=o.id GROUP BY o.id ORDER BY o.id DESC LIMIT 200`;
   } else {

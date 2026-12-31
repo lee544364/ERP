@@ -4,6 +4,21 @@
 
 ---
 
+## 2026-12-31 | v0.4.1 | v0.4.0 评审修复：MRP 可行性/批量/firm 展开、销售交期、检验样本与 MySQL 测试入口
+
+- **变更摘要**：
+  - **MRP 可行性（评审 #1）**：新增 `mrp_proposals.feasible_flag`；下达日早于计划期起始日的建议标为不可行，不计入 `planned_receipt`/`projected_available`、不展开 BOM，保留未满足缺口与 `RELEASE_DATE_BEFORE_HORIZON` 例外；同一不可行缺口不逐日重复，可行日自动覆盖积压；不可行建议禁止 `firm`/`convert`（`PROPOSAL_INFEASIBLE`），前端提示不可行。
+  - **销售交期（评审 #2）**：`sales_order_lines` 新增 `requested_date`/`confirmed_date`，销售订单接口按行校验（确认日不得早于请求日）；MRP 需求日期取 `COALESCE(confirmed_date, requested_date, order_date)`；销售订单页支持录入两日期并显示交货日期列。
+  - **批量策略（评审 #3）**：明确优先级 固定批量 > 最小订货量 > 倍数 > 最大批量；固定批量按固定数量拆单（250/固定100 → 3×100），最大量始终限制每张建议，倍数与最大量冲突时最大量优先；主数据校验拒绝倍数>最大量、最小量>最大量；补齐组合边界单测与界面说明。
+  - **Firm 计划生产订单组件展开（评审 #4）**：已确认的 `PLANNED_ORDER` 建议在后续 MRP 中既作成品供应，又按 BOM 展开组件相关需求（`DEPENDENT_DEMAND` / `MRP_FIRM_PROPOSAL`），并补测试。
+  - **检验样本管理（评审 #5）**：`inspection_results` 新增 `sample_no`；按特性×样本录入/复测并保留历史；全部样本齐全才进入 `UD_PENDING` 并可决策（否则 `INSPECTION_RESULTS_INCOMPLETE`），任一样本最新结果 FAIL 即归属特性/批次不合格并禁止接受；前端按样本逐行录入并显示样本进度。
+  - **MySQL 测试入口（评审 #14）**：新增 `src/backend/test/mysql.integration.test.js`（默认跳过）与 `npm run test:mysql`，覆盖迁移、质检样本、销售交期、MRP 与试算平衡；当前环境无 MySQL/Docker，实机执行仍标记为未验证的补充验收项。
+  - **范围决策（评审 #6–#13）**：新增 `doc/prd/erp-complete/review-response.md`，逐项给出归属版本（v0.5.0 履约与质量闭环：QM 深化/NCR 关闭 CAPA/真实采购发票三单匹配/销售 ATP 信用退货贷项；v0.6.0 仓储执行与生产现场、计划深化；v0.7.0 财务资金深化、平台治理、MRP 预测时界）；未宣称这些能力已完成。
+- **架构及数据**：追加 V004（`sales_order_lines.requested_date/confirmed_date`、`inspection_results.sample_no`、`mrp_proposals.feasible_flag`），不改写 V001–V003；生成器开始仅输出 V004 迁移并保留历史迁移不变；更新 Vite 前端质量管理/MRP/销售订单页面。
+- **测试结果**：后端 SQLite 测试 24 项通过（新增批量边界/主数据校验、不可行缺口、销售交期、firm 组件展开、多样本检验及迁移列校验），MySQL 集成测试默认跳过；Vite 生产构建通过。MySQL 8.0 实机未验证。
+- **发布方式**：本地演示环境更新；版本号 0.4.1，提交附 `v0.4.1` 标签。
+- **边界**：同 v0.4.0；评审 #6–#13 为后续版本路线项，不在本补丁版本内。
+
 ## 2026-12-31 | v0.4.0 | 质量管理（QM）与 MRP 计划闭环（本地演示）
 
 - **变更摘要**：

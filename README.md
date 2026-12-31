@@ -1,6 +1,6 @@
 # ERP agent MVP
 
-**当前版本：v0.4.0（待验收）**
+**当前版本：v0.4.1（待验收）**
 
 ERP agent 是一个本地演示用业财一体化 ERP，覆盖主数据、采购与采购申请、销售、生产、质量管理（QM）、MRP 计划、库存管理与自动财务记账（FI/CO 与月结）。
 
@@ -32,15 +32,15 @@ npm run build
 npm start --prefix src/backend
 ```
 
-## 功能范围（v0.4.0）
+## 功能范围（v0.4.1）
 
 - **主数据**：物料（含采购类型、提前期、安全库存、批量策略与检验标识）、客户、供应商、仓库、BOM（重复组件与循环校验）。
 - **采购**：采购订单、分批收货（启用检验的物料先入质检库存）、供应商发票与应付开放项目。
 - **采购申请**：手工请购与 MRP 建议来源，整单转采购订单。
-- **销售**：分批交货（仅可用库存可发货）、销售发票与应收开放项目。
+- **销售**：分批交货（仅可用库存可发货）、订单行要求/确认交货日、销售发票与应收开放项目。
 - **生产**：按 BOM 领料、工序报工、完工入库（启用检验的产出先入质检库存）、生产订单成本对象。
-- **质量管理**：检验计划与特性、收货/完工检验批、测量值与判定、使用决策（接受→可用 / 拒收→冻结+NCR / 报废→扣减库存并过账 5303/1405）、不合格报告。
-- **MRP**：计划独立需求（PIR）、按日时间分桶净算、BOM 逐层展开、提前期倒排、批量策略、例外消息、firm/unfirm、建议转采购申请或生产订单、输入快照哈希与时间桶轨迹。
+- **质量管理**：检验计划与特性、收货/完工检验批、按样本编号录入测量值与复测、样本齐全后使用决策（接受→可用 / 拒收→冻结+NCR / 报废→扣减库存并过账 5303/1405）、不合格报告。
+- **MRP**：计划独立需求（PIR）、按日时间分桶净算、BOM 逐层展开、提前期倒排、批量策略（固定 > 最小 > 倍数 > 最大）、例外消息、firm/unfirm（已确认计划生产订单继续展开组件需求）、不可行建议不计入供应并保留缺口、建议转采购申请或生产订单、输入快照哈希与时间桶轨迹。
 - **库存**：可用/质检/冻结三状态余额、平均成本、价值和盘盈/盘亏调整。
 - **财务**：自动凭证、总账期间余额、科目明细与试算平衡、往来清账、成本中心与月结。
 
@@ -61,7 +61,16 @@ npm test
 npm run build
 ```
 
-产品需求、验收标准和接口设计见 [`doc/prd/mvp`](doc/prd/mvp)、[`doc/prd/fi-co`](doc/prd/fi-co)、[`doc/prd/qm`](doc/prd/qm)、[`doc/prd/mrp`](doc/prd/mrp) 与 [`doc/prd/procurement`](doc/prd/procurement)。
+MySQL 8.0 集成测试（可选，需要事先准备名称包含 `test` 的空测试库，并配置 `DB_HOST/DB_NAME/DB_USER/DB_PASSWORD`）：
+
+```powershell
+$env:RUN_MYSQL_INTEGRATION = "1"
+npm run test:mysql
+```
+
+本次环境未安装 MySQL，MySQL 实机执行结果待补充验收；未启用时该测试自动跳过。
+
+产品需求、验收标准和接口设计见 [`doc/prd/mvp`](doc/prd/mvp)、[`doc/prd/fi-co`](doc/prd/fi-co)、[`doc/prd/qm`](doc/prd/qm)、[`doc/prd/mrp`](doc/prd/mrp) 与 [`doc/prd/procurement`](doc/prd/procurement)。v0.4.0 评审 14 项问题的修复范围与后续版本归属见 [`doc/prd/erp-complete/review-response.md`](doc/prd/erp-complete/review-response.md)。
 
 ## 业财一体化知识图谱
 

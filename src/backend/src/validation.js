@@ -32,20 +32,33 @@ const inspectionPlanSchema = z.object({
   }
 });
 
+const itemSchema = z.object({
+  code, name, itemType: z.enum(['RAW', 'FINISHED', 'SEMI']),
+  unit: z.string().trim().min(1).max(16),
+  standardCost: z.number().finite().min(0).max(1_000_000),
+  procurementType: z.enum(['PURCHASE', 'MAKE']).optional(),
+  leadTimeDays: z.number().int().min(0).max(365).optional(),
+  safetyStock: nonNegativeNumber.optional(),
+  minOrderQty: nonNegativeNumber.optional(),
+  orderMultiple: nonNegativeNumber.optional(),
+  fixedOrderQty: nonNegativeNumber.optional(),
+  maxOrderQty: nonNegativeNumber.optional(),
+  inspectionRequired: z.boolean().optional(),
+}).superRefine((value, context) => {
+  const max = value.maxOrderQty ?? 0;
+  const multiple = value.orderMultiple ?? 0;
+  const minimum = value.minOrderQty ?? 0;
+  if (max > 0 && multiple > 0 && multiple > max) context.addIssue({ code: 'custom', message: '订货批量倍数不能大于最大批量', path: ['orderMultiple'] });
+  if (max > 0 && minimum > max) context.addIssue({ code: 'custom', message: '最小订货量不能大于最大批量', path: ['minOrderQty'] });
+});
+
+const salesLineSchema = z.object({
+  itemId: positiveId, quantity: positiveQuantity, unitPrice: z.number().finite().min(0).max(1_000_000),
+  requestedDate: date.optional(), confirmedDate: date.optional(),
+}).refine((line) => !line.requestedDate || !line.confirmedDate || line.confirmedDate >= line.requestedDate, { message: '承诺交货日不能早于请求交货日', path: ['confirmedDate'] });
+
 export const masterSchemas = {
-  item: z.object({
-    code, name, itemType: z.enum(['RAW', 'FINISHED', 'SEMI']),
-    unit: z.string().trim().min(1).max(16),
-    standardCost: z.number().finite().min(0).max(1_000_000),
-    procurementType: z.enum(['PURCHASE', 'MAKE']).optional(),
-    leadTimeDays: z.number().int().min(0).max(365).optional(),
-    safetyStock: nonNegativeNumber.optional(),
-    minOrderQty: nonNegativeNumber.optional(),
-    orderMultiple: nonNegativeNumber.optional(),
-    fixedOrderQty: nonNegativeNumber.optional(),
-    maxOrderQty: nonNegativeNumber.optional(),
-    inspectionRequired: z.boolean().optional(),
-  }),
+  item: itemSchema,
   customer: z.object({ code, name }),
   supplier: z.object({ code, name }),
   warehouse: z.object({ code, name }),
@@ -54,7 +67,7 @@ export const masterSchemas = {
 
 export const orderSchemas = {
   purchase: z.object({ supplierId: positiveId, warehouseId: positiveId, orderDate: date.optional(), expectedDate: date.optional(), lines: z.array(z.object({ itemId: positiveId, quantity: positiveQuantity, unitPrice: z.number().finite().min(0).max(1_000_000) })).min(1).max(200) }),
-  sales: z.object({ customerId: positiveId, warehouseId: positiveId, orderDate: date.optional(), lines: z.array(z.object({ itemId: positiveId, quantity: positiveQuantity, unitPrice: z.number().finite().min(0).max(1_000_000) })).min(1).max(200) }),
+  sales: z.object({ customerId: positiveId, warehouseId: positiveId, orderDate: date.optional(), lines: z.array(salesLineSchema).min(1).max(200) }),
   production: z.object({ outputItemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, orderDate: date.optional(), dueDate: date.optional() }),
   execution: z.object({ lines: z.array(z.object({ lineId: positiveId, quantity: positiveQuantity })).min(1).max(200) }).optional(),
   confirmation: z.object({ routingId: positiveId, quantity: positiveQuantity, laborMinutes: z.number().finite().positive().max(1_000_000), confirmationDate: date.optional() }),
@@ -65,7 +78,7 @@ export const orderSchemas = {
   internalOrder: z.object({ code, name, orderType: z.string().trim().min(2).max(32), costCenterId: positiveId, budget: z.number().finite().min(0), receiverType: z.enum(['COST_CENTER']).optional(), receiverId: positiveId.optional(), validFrom: date.optional() }),
   adjustment: z.object({ itemId: positiveId, warehouseId: positiveId, direction: z.enum(['IN', 'OUT']), quantity: positiveQuantity, unitCost: z.number().finite().min(0).max(1_000_000), reason: z.string().trim().min(3).max(200) }),
   inspectionPlan: inspectionPlanSchema,
-  inspectionResult: z.object({ characteristicId: positiveId, measuredValue: z.number().finite(), remark: z.string().trim().max(200).optional() }),
+  inspectionResult: z.object({ characteristicId: positiveId, sampleNo: z.number().int().positive().max(1000).optional(), measuredValue: z.number().finite(), remark: z.string().trim().max(200).optional() }),
   inspectionDecision: z.object({ decision: z.enum(['ACCEPT', 'REJECT', 'SCRAP']), reason: z.string().trim().min(2).max(200).optional() }),
   mrpRun: z.object({ horizonDays: z.number().int().min(1).max(365).optional(), warehouseId: positiveId.optional(), startDate: date.optional() }),
   plannedIndependentRequirement: z.object({ itemId: positiveId, warehouseId: positiveId, quantity: positiveQuantity, requirementDate: date, remark: z.string().trim().max(200).optional() }),

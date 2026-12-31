@@ -17,35 +17,43 @@ export const addDays = (date, days) => {
 };
 
 /**
- * Convert a net shortage into executable order quantities according to lot-sizing policy:
- * fixed order quantity, minimum order quantity, order multiple and maximum order quantity.
+ * Convert a net shortage into executable order quantities according to lot-sizing policy.
+ * Priority: (1) fixed order quantity overrides all other lot-size fields and splits the requirement into fixed-size orders;
+ * (2) minimum order quantity sets a floor for the total planned quantity;
+ * (3) order multiple rounds the total up to a multiple;
+ * (4) maximum order quantity caps each individual order (when multiple and maximum conflict, maximum wins).
  */
 export function computeLotChunks(shortage, { minimum = 0, maximum = 0, multiple = 0, fixed = 0 } = {}) {
   const need = roundQuantity(Number(shortage));
   if (!(need > 0)) return [];
-  const minQty = Number(minimum) || 0;
-  const maxQty = Number(maximum) || 0;
-  const multipleQty = Number(multiple) || 0;
-  const fixedQty = Number(fixed) || 0;
-  let target = fixedQty > 0 ? Math.max(need, fixedQty) : need;
-  if (minQty > 0) target = Math.max(target, minQty);
+  const minQty = Math.max(Number(minimum) || 0, 0);
+  const maxQty = Math.max(Number(maximum) || 0, 0);
+  const multipleQty = Math.max(Number(multiple) || 0, 0);
+  const fixedQty = Math.max(Number(fixed) || 0, 0);
+
+  if (fixedQty > 0) {
+    const count = Math.ceil(need / fixedQty - 1e-9);
+    return Array.from({ length: count }, () => roundQuantity(fixedQty));
+  }
+
+  let target = Math.max(need, minQty);
   if (multipleQty > 0) target = Math.ceil(target / multipleQty - 1e-9) * multipleQty;
   target = roundQuantity(target);
   if (!(maxQty > 0) || target <= maxQty + 1e-9) return [target];
+
+  let chunkSize = maxQty;
+  if (multipleQty > 0) {
+    const multipleChunk = Math.floor(maxQty / multipleQty + 1e-9) * multipleQty;
+    if (multipleChunk > 0) chunkSize = multipleChunk;
+  }
+  chunkSize = roundQuantity(chunkSize);
   const chunks = [];
   let remaining = target;
   while (remaining > maxQty + 1e-9) {
-    let chunk = maxQty;
-    if (multipleQty > 0) chunk = Math.floor(maxQty / multipleQty + 1e-9) * multipleQty;
-    if (!(chunk > 0)) chunk = maxQty;
-    chunk = roundQuantity(chunk);
-    chunks.push(chunk);
-    remaining = roundQuantity(remaining - chunk);
+    chunks.push(chunkSize);
+    remaining = roundQuantity(remaining - chunkSize);
   }
-  if (remaining > 0) {
-    if (multipleQty > 0) remaining = roundQuantity(Math.ceil(remaining / multipleQty - 1e-9) * multipleQty);
-    if (remaining > 0) chunks.push(remaining);
-  }
+  if (remaining > 1e-9) chunks.push(roundQuantity(remaining));
   return chunks;
 }
 
@@ -155,6 +163,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
 
     const balances = await rows(tx, 'SELECT id, item_id, warehouse_id, quantity, quality_quantity, blocked_quantity FROM inventory_balances ORDER BY item_id, warehouse_id');
     const salesDemands = await rows(tx, `SELECT l.id AS line_id, l.item_id, o.warehouse_id, o.order_no, o.order_date,
+      COALESCE(l.confirmed_date, l.requested_date, o.order_date) AS demand_date,
       (l.ordered_quantity - l.shipped_quantity) AS quantity
       FROM sales_order_lines l JOIN sales_orders o ON o.id=l.order_id
       WHERE o.status IN ('OPEN','PARTIAL') ORDER BY l.id`);
@@ -169,7 +178,7 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
     const productionOrderComponents = await rows(tx, `SELECT id AS order_id, order_no, output_item_id, warehouse_id, order_date,
       (planned_quantity - issued_quantity) AS remaining_to_issue
       FROM production_orders WHERE status IN ('OPEN','IN_PROGRESS') ORDER BY id`);
-    const firmProposals = await rows(tx, `SELECT p.id, p.item_id, p.warehouse_id, p.quantity, p.receipt_date, p.proposal_type
+    const firmProposals = await rows(tx, `SELECT p.id, p.item_id, p.warehouse_id, p.quantity, p.receipt_date, p.release_date, p.proposal_type
       FROM mrp_proposals p WHERE p.status='FIRMED' ORDER BY p.id`);
 
     const snapshotForHash = {
@@ -179,12 +188,12 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       items: items.map((item) => ({ id: item.id, code: item.code, procurementType: item.procurement_type, leadTimeDays: item.lead_time_days, safetyStock: item.safety_stock, minOrderQty: item.min_order_qty, orderMultiple: item.order_multiple, fixedOrderQty: item.fixed_order_qty, maxOrderQty: item.max_order_qty })),
       boms: [...bomByOutput.entries()].sort((a, b) => a[0] - b[0]).map(([outputId, bom]) => ({ outputId, bomId: bom.bomId, lines: bom.lines })),
       balances: balances.map((row) => ({ itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), qualityQuantity: toNumber(row.quality_quantity), blockedQuantity: toNumber(row.blocked_quantity), id: toNumber(row.id) })),
-      salesDemands: salesDemands.map((row) => ({ lineId: toNumber(row.line_id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.order_date })),
+      salesDemands: salesDemands.map((row) => ({ lineId: toNumber(row.line_id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.demand_date })),
       pirs: pirs.map((row) => ({ id: toNumber(row.id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.requirement_date })),
       purchaseSupplies: purchaseSupplies.map((row) => ({ lineId: toNumber(row.line_id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.due_date })),
       productionSupplies: productionSupplies.map((row) => ({ orderId: toNumber(row.order_id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.due_date })),
       productionOrderComponents: productionOrderComponents.map((row) => ({ orderId: toNumber(row.order_id), outputItemId: toNumber(row.output_item_id), warehouseId: toNumber(row.warehouse_id), remainingToIssue: toNumber(row.remaining_to_issue), date: row.order_date })),
-      firmProposals: firmProposals.map((row) => ({ id: toNumber(row.id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.receipt_date })),
+      firmProposals: firmProposals.map((row) => ({ id: toNumber(row.id), itemId: toNumber(row.item_id), warehouseId: toNumber(row.warehouse_id), quantity: toNumber(row.quantity), date: row.receipt_date, releaseDate: row.release_date, proposalType: row.proposal_type })),
     };
     const inputHash = createHash('sha256').update(JSON.stringify(snapshotForHash)).digest('hex');
     const now = utcNow();
@@ -233,7 +242,8 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       if (requestedItemIds && !requestedItemIds.has(itemId)) continue;
       const quantity = toNumber(row.quantity);
       if (!(quantity > 0)) continue;
-      const rawDate = String(row.order_date).slice(0, 10);
+      // Confirmed delivery date wins over requested date, which wins over order date.
+      const rawDate = String(row.demand_date).slice(0, 10);
       if (rawDate > horizonEnd) continue;
       const { date, reason } = effectiveDate(rawDate);
       bucketPush(demandsByKey, keyOf(itemId, whId), { quantity, dueDate: date, sourceType: 'SALES_ORDER_LINE', sourceId: toNumber(row.line_id), sourceNo: row.order_no });
@@ -310,17 +320,40 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
       const whId = toNumber(row.warehouse_id);
       if (requestedItemIds && !requestedItemIds.has(itemId)) continue;
       const quantity = toNumber(row.quantity);
-      if (!(quantity > 0)) continue;
+      if (quantity <= 0) continue;
       const rawDate = String(row.receipt_date).slice(0, 10);
-      if (rawDate > horizonEnd) continue;
-      const { date, reason } = effectiveDate(rawDate);
-      bucketPush(suppliesByKey, keyOf(itemId, whId), { quantity, dueDate: date, sourceType: 'MRP_FIRM_PROPOSAL', sourceId: toNumber(row.id), sourceNo: `MRP-${row.id}` });
-      addElement(itemId, whId, { elementType: 'FIRM_PROPOSAL', direction: 'SUPPLY', quantity, dueDate: date, sourceType: 'MRP_PROPOSAL', sourceId: toNumber(row.id), includedFlag: 1, reason });
+      if (rawDate <= horizonEnd) {
+        const { date } = effectiveDate(rawDate);
+        bucketPush(suppliesByKey, keyOf(itemId, whId), { quantity, dueDate: date, sourceType: 'MRP_FIRM_PROPOSAL', sourceId: toNumber(row.id), sourceNo: `MRP-${row.id}` });
+        addElement(itemId, whId, { elementType: 'FIRM_PROPOSAL', direction: 'SUPPLY', quantity, dueDate: date, sourceType: 'MRP_PROPOSAL', sourceId: toNumber(row.id), includedFlag: 1, reason: null });
+      }
+      // A firmed planned production order still consumes components; explode its BOM so lower-level shortages are planned.
+      if (row.proposal_type === 'PLANNED_ORDER') {
+        const bom = bomByOutput.get(itemId);
+        if (bom && bom.lines.length) {
+          const rawRelease = String(row.release_date).slice(0, 10);
+          const componentDue = rawRelease < horizonStart ? horizonStart : rawRelease;
+          if (componentDue <= horizonEnd) {
+            for (const line of bom.lines) {
+              const component = itemById.get(line.componentItemId);
+              if (!component) continue;
+              const componentQuantity = roundQuantity(quantity * line.quantityPerUnit);
+              if (!(componentQuantity > 0)) continue;
+              bucketPush(demandsByKey, keyOf(line.componentItemId, whId), { quantity: componentQuantity, dueDate: componentDue, sourceType: 'MRP_FIRM_PROPOSAL', sourceId: toNumber(row.id), sourceNo: `MRP-${row.id}` });
+              addElement(line.componentItemId, whId, { elementType: 'DEPENDENT_DEMAND', direction: 'DEMAND', quantity: componentQuantity, dueDate: componentDue, sourceType: 'MRP_FIRM_PROPOSAL', sourceId: toNumber(row.id), includedFlag: 1, reason: rawRelease < horizonStart ? 'COMPONENT_DATE_CLAMPED_TO_HORIZON' : null });
+            }
+          }
+        }
+      }
     }
 
     const levels = highestLevels(items, bomByOutput);
     const sortedItems = [...items].sort((a, b) => (levels.get(a.id) - levels.get(b.id)) || a.code.localeCompare(b.code));
-    const summary = { itemCount: 0, proposalCount: 0, purchaseProposalCount: 0, plannedOrderCount: 0, bucketCount: 0, exceptionCount: 0, exceptions: {} };
+    const summary = { itemCount: 0, proposalCount: 0, purchaseProposalCount: 0, plannedOrderCount: 0, infeasibleProposalCount: 0, bucketCount: 0, exceptionCount: 0, exceptions: {} };
+    // While a shortage can only be released before the horizon start it is reported once as infeasible and
+    // not counted as supply; later buckets reuse that held exception until a feasible release date is reached.
+    const infeasibleCoverage = new Map();
+    const exceptionLabels = { BOM_MISSING: '缺少有效 BOM', BOM_COMPONENT_INACTIVE: 'BOM 组件停用或不存在', LOT_SPLIT: '批量拆分' };
 
     for (const warehouse of warehouses) {
       for (const item of sortedItems) {
@@ -349,41 +382,56 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
           const supply = roundQuantity(supplyEntries.reduce((sum, entry) => sum + entry.quantity, 0));
           const availableBefore = roundQuantity(projected + supply);
           const shortage = roundQuantity(Math.max(0, demand + safety - availableBefore));
+          const releaseDate = addDays(date, -item.lead_time_days);
+          let shortageToPlan = shortage;
+          const heldInfeasible = infeasibleCoverage.get(key) ?? 0;
+          if (heldInfeasible > 0) {
+            if (releaseDate < horizonStart) shortageToPlan = roundQuantity(Math.max(0, shortage - heldInfeasible));
+            else infeasibleCoverage.delete(key);
+          }
           let plannedReceipt = 0;
-          if (shortage > 0) {
-            const chunks = computeLotChunks(shortage, {
+          if (shortageToPlan > 0) {
+            const chunks = computeLotChunks(shortageToPlan, {
               minimum: item.min_order_qty,
               maximum: item.max_order_qty,
               multiple: item.order_multiple,
               fixed: item.fixed_order_qty,
             });
             const proposalType = item.procurement_type === 'MAKE' ? 'PLANNED_ORDER' : 'PURCHASE_REQUISITION';
-            const releaseDate = addDays(date, -item.lead_time_days);
             const bom = bomByOutput.get(itemId);
             let baseException = null;
             if (proposalType === 'PLANNED_ORDER') {
               if (!bom || !bom.lines.length) baseException = 'BOM_MISSING';
               else if (bom.lines.some((line) => !itemById.has(line.componentItemId))) baseException = 'BOM_COMPONENT_INACTIVE';
             }
-            if (!baseException && releaseDate < horizonStart) baseException = 'RELEASE_DATE_BEFORE_HORIZON';
-            if (!baseException && chunks.length > 1) baseException = 'LOT_SPLIT';
+            const infeasible = releaseDate < horizonStart;
+            const exceptionCode = infeasible ? 'RELEASE_DATE_BEFORE_HORIZON' : (baseException ?? (chunks.length > 1 ? 'LOT_SPLIT' : null));
             const unit = item.unit;
+            const nestedException = infeasible && baseException ? `；${exceptionLabels[baseException] ?? baseException}` : '';
             for (const chunk of chunks) {
               if (!(chunk > 0)) continue;
-              const reason = `净需求 ${shortage}（需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}）`;
+              const reason = infeasible
+                ? `不可行：下达日 ${releaseDate} 早于计划期起始日 ${horizonStart}，未计入预计可用量（净需求 ${shortageToPlan}：需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}${nestedException}）`
+                : `净需求 ${shortageToPlan}（需求 ${demand} + 安全库存 ${safety} - 可用 ${availableBefore}）`;
               const coveredJson = JSON.stringify(demandEntries.map((entry) => ({ sourceType: entry.sourceType, sourceId: entry.sourceId, sourceNo: entry.sourceNo, quantity: entry.quantity })));
               const proposalInsert = await tx.query(
                 `INSERT INTO mrp_proposals
-                  (run_id, proposal_type, item_id, warehouse_id, quantity, unit, release_date, receipt_date, status, exception_code, reason, covered_json, created_at, updated_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [runId, proposalType, itemId, warehouse, chunk, unit, releaseDate, date, 'PROPOSED', baseException, reason, coveredJson, now, now],
+                  (run_id, proposal_type, item_id, warehouse_id, quantity, unit, release_date, receipt_date, status, feasible_flag, exception_code, reason, covered_json, created_at, updated_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [runId, proposalType, itemId, warehouse, chunk, unit, releaseDate, date, 'PROPOSED', infeasible ? 0 : 1, exceptionCode, reason, coveredJson, now, now],
               );
               const proposalId = proposalInsert.insertId;
               summary.proposalCount += 1;
               if (proposalType === 'PURCHASE_REQUISITION') summary.purchaseProposalCount += 1; else summary.plannedOrderCount += 1;
-              if (baseException) {
+              if (exceptionCode) {
                 summary.exceptionCount += 1;
-                summary.exceptions[baseException] = (summary.exceptions[baseException] ?? 0) + 1;
+                summary.exceptions[exceptionCode] = (summary.exceptions[exceptionCode] ?? 0) + 1;
+              }
+              if (infeasible) {
+                // Keep the unmet shortage visible in the trace and do not explode components for a release that cannot happen.
+                summary.infeasibleProposalCount += 1;
+                infeasibleCoverage.set(key, roundQuantity((infeasibleCoverage.get(key) ?? 0) + chunk));
+                continue;
               }
               if (proposalType === 'PLANNED_ORDER' && bom && bom.lines.length) {
                 for (const line of bom.lines) {
@@ -392,11 +440,9 @@ export async function runMrp({ horizonDays = 30, warehouseId = null, startDate =
                   if (!component) continue;
                   const componentQuantity = roundQuantity(chunk * line.quantityPerUnit);
                   if (!(componentQuantity > 0)) continue;
-                  const componentDue = releaseDate < horizonStart ? horizonStart : releaseDate;
-                  const lateReason = releaseDate < horizonStart ? 'COMPONENT_DATE_CLAMPED_TO_HORIZON' : null;
                   // Dependent demand is picked up when the lower-level component is processed later in the same run.
-                  bucketPush(demandsByKey, keyOf(componentItemId, warehouse), { quantity: componentQuantity, dueDate: componentDue, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
-                  addElement(componentItemId, warehouse, { elementType: 'DEPENDENT_DEMAND', direction: 'DEMAND', quantity: componentQuantity, dueDate: componentDue, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: lateReason });
+                  bucketPush(demandsByKey, keyOf(componentItemId, warehouse), { quantity: componentQuantity, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, sourceNo: `MRP-${proposalId}` });
+                  addElement(componentItemId, warehouse, { elementType: 'DEPENDENT_DEMAND', direction: 'DEMAND', quantity: componentQuantity, dueDate: releaseDate, sourceType: 'MRP_PROPOSAL', sourceId: proposalId, includedFlag: 1, reason: null });
                 }
               }
               plannedReceipt = roundQuantity(plannedReceipt + chunk);
@@ -471,6 +517,7 @@ export async function firmProposal(id) {
     if (!records.length) fail(404, 'MRP_PROPOSAL_NOT_FOUND', 'MRP 建议不存在');
     if (records[0].status === 'FIRMED') return { id, status: 'FIRMED' };
     if (records[0].status !== 'PROPOSED') fail(409, 'PROPOSAL_NOT_FIRMABLE', '只有待处理的建议可以确认冻结');
+    if (Number(records[0].feasible_flag) === 0) fail(409, 'PROPOSAL_INFEASIBLE', '建议不可行（下达日早于计划期起始日），不能确认冻结；请调整需求日期或提前期后重新运行 MRP');
     await tx.query('UPDATE mrp_proposals SET status=?, updated_at=? WHERE id=?', ['FIRMED', utcNow(), id]);
     return { id, status: 'FIRMED' };
   });
@@ -505,6 +552,7 @@ export async function convertProposal(id) {
       return { proposalId: proposal.id, status: 'CONVERTED', documentType: proposal.converted_document_type, documentId: Number(proposal.converted_document_id), documentNo: documentNoValue, existing: true };
     }
     if (['CANCELLED', 'OBSOLETE'].includes(proposal.status)) fail(409, 'PROPOSAL_NOT_CONVERTIBLE', '建议已失效或取消，请重新运行 MRP');
+    if (Number(proposal.feasible_flag) === 0) fail(409, 'PROPOSAL_INFEASIBLE', '建议不可行（下达日早于计划期起始日），不能转换；请调整需求日期或提前期后重新运行 MRP');
     if (!Number(proposal.active_flag)) fail(409, 'ITEM_INACTIVE', '物料已停用，不能转换建议');
     const warehouse = await rows(tx, 'SELECT id FROM warehouses WHERE id=? AND active_flag=1', [proposal.warehouse_id]);
     if (!warehouse.length) fail(409, 'WAREHOUSE_NOT_FOUND', '仓库不存在或已停用');

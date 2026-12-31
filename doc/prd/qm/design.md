@@ -26,7 +26,7 @@ tables.js → V003__quality_mrp_extension.sql
 | `inspection_plans` | 检验计划：`plan_code`、`plan_name`、`item_id`、`active_flag` |
 | `inspection_plan_characteristics` | 检验特性：`characteristic_code`、`characteristic_name`、`lower_limit`、`upper_limit`、`unit`、`sample_size` |
 | `inspection_lots` | 检验批：`lot_no`、`plan_id`、`item_id`、`warehouse_id`、`source_type/source_id`、`quantity`、`status`、`decision`、`decision_reason`、`decided_at` |
-| `inspection_results` | 结果历史：`lot_id`、`characteristic_id`、`measured_value`、`lower_limit/upper_limit`（快照）、`result_status`、`recorded_at` |
+| `inspection_results` | 结果历史：`lot_id`、`characteristic_id`、`sample_no`（V004，默认 1）、`measured_value`、`lower_limit/upper_limit`（快照）、`result_status`、`recorded_at` |
 | `quality_nonconformances` | 不合格报告：`ncr_no`、`lot_id`、`item_id`、`severity`、`description`、`quantity`、`status` |
 
 既有表扩展：
@@ -44,6 +44,14 @@ tables.js → V003__quality_mrp_extension.sql
 | 冻结 | `blocked_quantity` | 拒收隔离，不可用 |
 
 `applyInventory` 接收 `stockStatus` 参数决定增减列，总数量 `total = quantity + quality + blocked` 与平均成本逻辑保持一致；`transferStockStatus` 在同一事务中写入两条状态相反的事务，仅移动数量不改变持有总量。
+
+## 样本规则
+
+- 样本明细：每个检验特性需要 `sample_size` 个样本（编号 1..`sample_size`），结果记录在 `inspection_results.sample_no`；同一（特性，样本）可多次录入，最新记录生效并保留历史。
+- 样本完成条件：`sampleProgress` 统计每个特性的全部样本是否均有结果；仅当全部特性全部样本齐全时 `recordInspectionResult` 将检验批从 `RESULTS_PENDING` 置为 `UD_PENDING`；`decideInspectionLot` 再次校验完整性。
+- 汇总判定：单样本按上下限判定；特性结果 = 全部样本最新结果中任一个 FAIL 则 FAIL，全部 PASS 才 PASS（样本未齐为 PARTIAL/PENDING）；批次任一 FAIL 样本即禁止 ACCEPT。
+- 详情接口 `getInspectionLot` 的 `characteristics[].samples[]` 返回每个样本的 `latestResult` 与历史，`resultStatus` 为 PENDING/PARTIAL/PASS/FAIL；列表返回 `recorded_count`（已录样本数）、`required_sample_count`（所需样本总数）、`fail_count`（最新失败样本数）。
+- API 录入请求新增可选 `sampleNo`（默认 1，正整数且不超过 `sample_size`）。
 
 ## 检验批状态机
 
@@ -71,7 +79,7 @@ tables.js → V003__quality_mrp_extension.sql
 | POST | `/api/quality/inspection-lots/:id/decision` | 使用决策 `ACCEPT/REJECT/SCRAP` |
 | GET | `/api/quality/nonconformances` | 不合格报告列表 |
 
-业务错误码：`INSPECTION_PLAN_MISSING`、`INSPECTION_PLAN_EXISTS`、`INSPECTION_LOT_NOT_FOUND`、`INSPECTION_RESULTS_INCOMPLETE`、`QUALITY_INSPECTION_FAILED`、`LOT_ALREADY_DECIDED`、`CHARACTERISTIC_NOT_FOUND`、`INVALID_MEASUREMENT`、`ITEM_NOT_FOUND`。
+业务错误码：`INSPECTION_PLAN_MISSING`、`INSPECTION_PLAN_EXISTS`、`INSPECTION_LOT_NOT_FOUND`、`INSPECTION_RESULTS_INCOMPLETE`、`QUALITY_INSPECTION_FAILED`、`LOT_ALREADY_DECIDED`、`CHARACTERISTIC_NOT_FOUND`、`INVALID_MEASUREMENT`、`INVALID_SAMPLE_NO`、`ITEM_NOT_FOUND`。
 
 ## 前端
 

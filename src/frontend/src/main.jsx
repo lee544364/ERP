@@ -178,9 +178,10 @@ function Masters({ data, dicts, run }) {
               <Field label="订货批量倍数"><input type="number" min="0" step="0.001" value={form.orderMultiple} onChange={(e) => setForm({ ...form, orderMultiple: e.target.value })} /></Field>
             </div>
             <div className="form-row">
-              <Field label="固定批量"><input type="number" min="0" step="0.001" value={form.fixedOrderQty} onChange={(e) => setForm({ ...form, fixedOrderQty: e.target.value })} /></Field>
+              <Field label="固定批量（优先）"><input type="number" min="0" step="0.001" value={form.fixedOrderQty} onChange={(e) => setForm({ ...form, fixedOrderQty: e.target.value })} /></Field>
               <Field label="最大批量（0=不限）"><input type="number" min="0" step="0.001" value={form.maxOrderQty} onChange={(e) => setForm({ ...form, maxOrderQty: e.target.value })} /></Field>
             </div>
+            <div className="info-note"><span>ⓘ</span>批量策略优先级：固定批量（按固定数量拆单，覆盖其他规则）→ 最小订货量 → 订货批量倍数 → 最大批量（限制每张建议数量；倍数不得大于最大批量）。</div>
             <Field label="质量检验策略">
               <select value={form.inspectionRequired} onChange={(e) => setForm({ ...form, inspectionRequired: e.target.value })}>
                 <option value="0">免检（直接入库可用）</option>
@@ -226,21 +227,76 @@ function Field({ label, children }) { return <label className="field"><span>{lab
 function Select({ value, onChange, options, empty = '请选择' }) { return <select required value={value} onChange={onChange}><option value="">{empty}</option>{options.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>; }
 
 function OrderPage({ kind, title, data, dicts, run }) {
+  const isPurchase = kind === 'purchase';
   const [partyId, setPartyId] = useState('');
   const [itemId, setItemId] = useState('');
   const [warehouseId, setWarehouseId] = useState('');
   const [qty, setQty] = useState('1');
   const [price, setPrice] = useState('0');
-  const isPurchase = kind === 'purchase';
+  const [requestedDate, setRequestedDate] = useState('');
+  const [confirmedDate, setConfirmedDate] = useState('');
   const rows = data[kind] ?? [];
   const partyItems = isPurchase ? (data.suppliers ?? []) : (data.customers ?? []);
-  const itemItems = isPurchase ? (data.items ?? []) : (data.items ?? []).filter((item) => item.item_type !== 'RAW');
+  const itemItems = (data.items ?? []).filter((item) => isPurchase || item.item_type !== 'RAW');
   const submit = (event) => {
     event.preventDefault();
-    const body = { [isPurchase ? 'supplierId' : 'customerId']: Number(partyId), warehouseId: Number(warehouseId), lines: [{ itemId: Number(itemId), quantity: Number(qty), unitPrice: Number(price) }] };
+    const line = { itemId: Number(itemId), quantity: Number(qty), unitPrice: Number(price) };
+    if (!isPurchase) {
+      if (requestedDate) line.requestedDate = requestedDate;
+      if (confirmedDate) line.confirmedDate = confirmedDate;
+    }
+    const body = { [isPurchase ? 'supplierId' : 'customerId']: Number(partyId), warehouseId: Number(warehouseId), lines: [line] };
     run(() => api(`/orders/${kind}`, { method: 'POST', body }), `${title}已创建`);
   };
-  return <><SectionTitle title={title} description={isPurchase ? '订单、分批收货、发票校验与应付入账' : '订单、分批交货、发票开具与收入成本分录'}><span className="counter-chip">{rows.filter((row) => row.status !== 'COMPLETED').length} 笔待处理</span></SectionTitle><div className="workspace-grid"><section className="panel form-panel"><div className="panel-head"><div><h3>新建{title}</h3><p>按单行订单创建，可多次分批执行</p></div></div><form className="form-stack" onSubmit={submit}><Field label={isPurchase ? '供应商' : '客户'}><Select value={partyId} onChange={(e) => setPartyId(e.target.value)} options={partyItems.map((row) => [row.id, `${row.code} · ${row.name}`])} /></Field><Field label="物料"><Select value={itemId} onChange={(e) => setItemId(e.target.value)} options={itemItems.map((row) => [row.id, `${row.code} · ${row.name}`])} /></Field><Field label="收发仓库"><Select value={warehouseId} onChange={(e) => setWarehouseId(e.target.value)} options={(data.warehouses ?? []).map((row) => [row.id, `${row.code} · ${row.name}`])} /></Field><div className="form-row"><Field label="数量"><input type="number" min="0.001" step="0.001" required value={qty} onChange={(e) => setQty(e.target.value)} /></Field><Field label={isPurchase ? '采购单价（元）' : '销售单价（元）'}><input type="number" min="0" step="0.01" required value={price} onChange={(e) => setPrice(e.target.value)} /></Field></div><div className="info-note"><span>ⓘ</span>{isPurchase ? '收货形成库存和暂估应付；发票只能匹配已收货数量。' : '交货结转销售成本；发票按已交付数量确认收入与应收。'}</div><button className="button primary" type="submit">创建订单 <span>→</span></button></form></section><section className="panel table-panel"><div className="panel-head"><div><h3>订单执行</h3><p>{rows.length} 笔订单 · 最近创建的订单排在前面</p></div></div>{rows.length ? <div className="table-wrap"><table><thead><tr><th>订单编号</th><th>{isPurchase ? '供应商' : '客户'}</th><th>仓库</th><th>数量</th><th>状态</th><th>操作</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td className="code">{row.order_no}</td><td>{isPurchase ? row.supplier_name : row.customer_name}</td><td>{row.warehouse_name}</td><td>{quantity(row.order_quantity)}</td><td><Status value={row.status} dicts={dicts} /></td><td><button className="table-action" onClick={() => run(() => api(`/orders/${kind}/${row.id}/${isPurchase ? 'receive' : 'deliver'}`, { method: 'POST' }), isPurchase ? '收货入库完成' : '销售交货完成')}>{isPurchase ? '收货' : '交货'} →</button><button className="table-action" onClick={() => run(() => api(`/orders/${kind}/${row.id}/invoice`, { method: 'POST' }), isPurchase ? '采购发票已过账' : '销售发票已过账')}>{isPurchase ? '发票' : '开票'} →</button></td></tr>)}</tbody></table></div> : <Empty text="暂无订单" />}</section></div></>;
+  return <>
+    <SectionTitle title={title} description={isPurchase ? '订单、分批收货、发票校验与应付入账' : '订单、交货计划、分批交货、发票开具与收入成本分录'}>
+      <span className="counter-chip">{rows.filter((row) => row.status !== 'COMPLETED').length} 笔待处理</span>
+    </SectionTitle>
+    <div className="workspace-grid">
+      <section className="panel form-panel">
+        <div className="panel-head"><div><h3>新建{title}</h3><p>按单行订单创建，可多次分批执行</p></div></div>
+        <form className="form-stack" onSubmit={submit}>
+          <Field label={isPurchase ? '供应商' : '客户'}>
+            <Select value={partyId} onChange={(e) => setPartyId(e.target.value)} options={partyItems.map((row) => [row.id, `${row.code} · ${row.name}`])} />
+          </Field>
+          <Field label="物料">
+            <Select value={itemId} onChange={(e) => setItemId(e.target.value)} options={itemItems.map((row) => [row.id, `${row.code} · ${row.name}`])} />
+          </Field>
+          <Field label="收发仓库">
+            <Select value={warehouseId} onChange={(e) => setWarehouseId(e.target.value)} options={(data.warehouses ?? []).map((row) => [row.id, `${row.code} · ${row.name}`])} />
+          </Field>
+          <div className="form-row">
+            <Field label="数量"><input type="number" min="0.001" step="0.001" required value={qty} onChange={(e) => setQty(e.target.value)} /></Field>
+            <Field label={isPurchase ? '采购单价（元）' : '销售单价（元）'}><input type="number" min="0" step="0.01" required value={price} onChange={(e) => setPrice(e.target.value)} /></Field>
+          </div>
+          {!isPurchase && <div className="form-row">
+            <Field label="客户要求交货日（可选）"><input type="date" value={requestedDate} onChange={(e) => setRequestedDate(e.target.value)} /></Field>
+            <Field label="确认交货日（可选）"><input type="date" value={confirmedDate} onChange={(e) => setConfirmedDate(e.target.value)} /></Field>
+          </div>}
+          <div className="info-note"><span>ⓘ</span>{isPurchase ? '收货形成库存和暂估应付；发票只能匹配已收货数量。' : 'MRP 按确认交货日、要求交货日、订单日的顺序确定需求日期；交货结转销售成本，发票按已交付数量确认收入与应收。'}</div>
+          <button className="button primary" type="submit">创建订单 <span>→</span></button>
+        </form>
+      </section>
+      <section className="panel table-panel">
+        <div className="panel-head"><div><h3>订单执行</h3><p>{rows.length} 笔订单 · 最近创建的订单排在前面</p></div></div>
+        {rows.length ? <div className="table-wrap"><table>
+          <thead><tr><th>订单编号</th><th>{isPurchase ? '供应商' : '客户'}</th><th>仓库</th><th>数量</th>{!isPurchase && <th>交货日期</th>}<th>状态</th><th>操作</th></tr></thead>
+          <tbody>{rows.map((row) => <tr key={row.id}>
+            <td className="code">{row.order_no}</td>
+            <td>{isPurchase ? row.supplier_name : row.customer_name}</td>
+            <td>{row.warehouse_name}</td>
+            <td>{quantity(row.order_quantity)}</td>
+            {!isPurchase && <td>{row.delivery_date ?? '—'}</td>}
+            <td><Status value={row.status} dicts={dicts} /></td>
+            <td>
+              <button className="table-action" onClick={() => run(() => api(`/orders/${kind}/${row.id}/${isPurchase ? 'receive' : 'deliver'}`, { method: 'POST' }), isPurchase ? '收货入库完成' : '销售交货完成')}>{isPurchase ? '收货' : '交货'} →</button>
+              <button className="table-action" onClick={() => run(() => api(`/orders/${kind}/${row.id}/invoice`, { method: 'POST' }), isPurchase ? '采购发票已过账' : '销售发票已过账')}>{isPurchase ? '发票' : '开票'} →</button>
+            </td>
+          </tr>)}</tbody>
+        </table></div> : <Empty text="暂无订单" />}
+      </section>
+    </div>
+  </>;
 }
 
 function ProductionPage({ data, dicts, run }) {
@@ -324,7 +380,10 @@ function QualityPage({ run }) {
   const openLot = async (id) => {
     const data = await api(`/quality/inspection-lots/${id}`);
     setDetail(data);
-    setValues(Object.fromEntries(data.characteristics.map((characteristic) => [characteristic.id, characteristic.latestResult ? Number(characteristic.latestResult.measured_value) : ''])));
+    setValues(Object.fromEntries(data.characteristics.flatMap((characteristic) => characteristic.samples.map((sample) => [
+      `${characteristic.id}:${sample.sample_no}`,
+      sample.latestResult ? Number(sample.latestResult.measured_value) : '',
+    ]))));
   };
   const plannedItemIds = new Set(plans.map((plan) => Number(plan.item_id)));
   const availableItems = items.filter((item) => !plannedItemIds.has(Number(item.id)));
@@ -346,13 +405,14 @@ function QualityPage({ run }) {
       setPlanForm({ planCode: '', planName: '', itemId: '', characteristics: [newCharacteristic()] });
     }, '检验计划已创建，物料已启用检验');
   };
-  const recordResult = (characteristicId) => {
-    if (values[characteristicId] === '' || values[characteristicId] === undefined) { window.alert('请先输入测量值'); return; }
-    const measuredValue = Number(values[characteristicId]);
+  const recordResult = (characteristicId, sampleNo) => {
+    const valueKey = `${characteristicId}:${sampleNo}`;
+    if (values[valueKey] === '' || values[valueKey] === undefined) { window.alert('请先输入测量值'); return; }
+    const measuredValue = Number(values[valueKey]);
     run(async () => {
-      await api(`/quality/inspection-lots/${detail.id}/results`, { method: 'POST', body: { characteristicId: Number(characteristicId), measuredValue } });
+      await api(`/quality/inspection-lots/${detail.id}/results`, { method: 'POST', body: { characteristicId: Number(characteristicId), sampleNo: Number(sampleNo), measuredValue } });
       await load(); await openLot(detail.id);
-    }, '检验结果已录入');
+    }, `样本 ${sampleNo} 检验结果已录入`);
   };
   const decide = (decision) => {
     const defaultReason = decision === 'ACCEPT' ? '检验合格放行' : decision === 'REJECT' ? '检验不合格，隔离冻结' : '检验不合格，报废处理';
@@ -417,7 +477,7 @@ function QualityPage({ run }) {
             <td>{lot.item_code}<small className="cell-sub">{lot.item_name}</small></td>
             <td>{sourceText(lot)}</td>
             <td>{quantity(lot.quantity)}</td>
-            <td>{Number(lot.recorded_count)}/{Number(lot.characteristic_count)}{Number(lot.fail_count) > 0 ? <span className="status-pill status-cancelled" style={{ marginLeft: 6 }}>{Number(lot.fail_count)} 项不合格</span> : null}</td>
+            <td>{Number(lot.recorded_count)}/{Number(lot.required_sample_count ?? lot.characteristic_count)} 样本{Number(lot.fail_count) > 0 ? <span className="status-pill status-cancelled" style={{ marginLeft: 6 }}>{Number(lot.fail_count)} 个样本不合格</span> : null}</td>
             <td><span className={`status-pill status-${String(lot.status).toLowerCase()}`}>{qualityStatusLabels[lot.status] ?? lot.status}</span></td>
             <td><button className="table-action" onClick={() => openLot(lot.id)}>录入 / 查看 →</button></td>
           </tr>)}</tbody>
@@ -427,28 +487,35 @@ function QualityPage({ run }) {
     {detail && <section className="panel table-panel" style={{ marginTop: 18 }}>
       <div className="panel-head">
         <div><h3>检验批 {detail.lot_no} · {detail.item_code} {detail.item_name}</h3>
-          <p>来源：{sourceText(detail)} · 数量 {quantity(detail.quantity)} · 检验计划 {detail.plan_code} · 状态：{qualityStatusLabels[detail.status] ?? detail.status}</p></div>
+          <p>来源：{sourceText(detail)} · 数量 {quantity(detail.quantity)} · 检验计划 {detail.plan_code} · 样本进度 {Number(detail.recorded_sample_count)}/{Number(detail.required_sample_count)}{Number(detail.failed_sample_count) > 0 ? ` · ${Number(detail.failed_sample_count)} 个样本不合格` : ''} · 状态：{qualityStatusLabels[detail.status] ?? detail.status}</p></div>
         <span className={`status-pill status-${String(detail.status).toLowerCase()}`}>{qualityStatusLabels[detail.status] ?? detail.status}</span>
       </div>
       <div className="table-wrap"><table>
-        <thead><tr><th>特性</th><th>规格范围</th><th>样本量</th><th>最新结果</th><th>判定</th><th>录入测量值</th></tr></thead>
-        <tbody>{detail.characteristics.map((characteristic) => {
+        <thead><tr><th>特性</th><th>规格范围</th><th>样本</th><th>最新结果</th><th>判定</th><th>录入测量值</th></tr></thead>
+        <tbody>{detail.characteristics.flatMap((characteristic) => {
           const editable = ['RESULTS_PENDING', 'UD_PENDING'].includes(detail.status);
-          return <tr key={characteristic.id}>
-            <td><b>{characteristic.characteristic_code}</b> · {characteristic.characteristic_name}{characteristic.unit ? `（${characteristic.unit}）` : ''}</td>
-            <td>{limitText(characteristic)}</td>
-            <td>{characteristic.sample_size}</td>
-            <td>{characteristic.latestResult ? `${Number(characteristic.latestResult.measured_value)}` : '未录入'}{characteristic.history.length > 1 ? <small className="cell-sub">含 {characteristic.history.length} 次记录</small> : null}</td>
-            <td>{characteristic.latestResult ? <span className={`status-pill ${characteristic.latestResult.result_status === 'PASS' ? 'status-completed' : 'status-cancelled'}`}>{characteristic.latestResult.result_status === 'PASS' ? '合格' : '不合格'}</span> : '—'}</td>
-            <td>{editable ? <div style={{ display: 'flex', gap: 6 }}>
-              <input type="number" step="0.0001" style={{ width: 96 }} value={values[characteristic.id] ?? ''} onChange={(e) => setValues({ ...values, [characteristic.id]: e.target.value })} />
-              <button className="table-action" onClick={() => recordResult(characteristic.id)}>保存结果</button>
-            </div> : '—'}</td>
-          </tr>;
+          return characteristic.samples.map((sample, sampleIndex) => {
+            const valueKey = `${characteristic.id}:${sample.sample_no}`;
+            const latest = sample.latestResult;
+            const characteristicBadge = characteristic.resultStatus === 'PASS' ? '合格' : characteristic.resultStatus === 'FAIL' ? '不合格' : characteristic.resultStatus === 'PARTIAL' ? '部分录入' : '未录入';
+            return <tr key={valueKey}>
+              {sampleIndex === 0 && <>
+                <td rowSpan={characteristic.samples.length}><b>{characteristic.characteristic_code}</b> · {characteristic.characteristic_name}{characteristic.unit ? `（${characteristic.unit}）` : ''}<small className="cell-sub">{characteristicBadge}（样本量 {characteristic.sample_size}）</small></td>
+                <td rowSpan={characteristic.samples.length}>{limitText(characteristic)}</td>
+              </>}
+              <td>样本 {sample.sample_no}</td>
+              <td>{latest ? `${Number(latest.measured_value)}` : '未录入'}{sample.history.length > 1 ? <small className="cell-sub">含 {sample.history.length} 次记录</small> : null}</td>
+              <td>{latest ? <span className={`status-pill ${latest.result_status === 'PASS' ? 'status-completed' : 'status-cancelled'}`}>{latest.result_status === 'PASS' ? '合格' : '不合格'}</span> : '—'}</td>
+              <td>{editable ? <div style={{ display: 'flex', gap: 6 }}>
+                <input type="number" step="0.0001" style={{ width: 96 }} value={values[valueKey] ?? ''} onChange={(e) => setValues({ ...values, [valueKey]: e.target.value })} />
+                <button className="table-action" onClick={() => recordResult(characteristic.id, sample.sample_no)}>保存结果</button>
+              </div> : '—'}</td>
+            </tr>;
+          });
         })}</tbody>
       </table></div>
       {['RESULTS_PENDING', 'UD_PENDING'].includes(detail.status) && <div className="form-stack" style={{ marginTop: 14 }}>
-        <div className="info-note"><span>ⓘ</span>全部特性录入后状态变为“待使用决策”。存在不合格特性时禁止接受；接受→转为可用库存，拒收→转入冻结并生成不合格报告，报废→减少库存并生成报废凭证。</div>
+        <div className="info-note"><span>ⓘ</span>每个特性必须录入全部样本（按样本编号保存，可对单一样本复测并保留历史）后才会进入“待使用决策”。任一样本最新结果不合格时禁止接受；接受→转为可用库存，拒收→转入冻结并生成不合格报告，报废→减少库存并生成报废凭证。</div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <button className="button primary" onClick={() => decide('ACCEPT')}>接受放行 →</button>
           <button className="button" onClick={() => decide('REJECT')}>拒收并冻结 →</button>
@@ -531,7 +598,7 @@ function MrpPage({ run }) {
       <span className="counter-chip">{runs.length} 次运行</span>
     </SectionTitle>
     <div className="metric-grid">
-      <Metric label="当前运行建议" value={summary.proposalCount ?? 0} detail={`采购申请 ${summary.purchaseProposalCount ?? 0} · 生产建议 ${summary.plannedOrderCount ?? 0}`} icon="计" tone="blue" />
+      <Metric label="当前运行建议" value={summary.proposalCount ?? 0} detail={`采购申请 ${summary.purchaseProposalCount ?? 0} · 生产建议 ${summary.plannedOrderCount ?? 0}${Number(summary.infeasibleProposalCount) > 0 ? ` · 不可行 ${summary.infeasibleProposalCount}` : ''}`} icon="计" tone="blue" />
       <Metric label="例外消息" value={summary.exceptionCount ?? 0} detail={Object.keys(exceptions).length ? Object.entries(exceptions).map(([key, value]) => `${mrpExceptionLabels[key] ?? key} ${value}`).join(' · ') : '无例外'} icon="!" tone="amber" />
       <Metric label="开放独立需求" value={pirs.filter((pir) => pir.status === 'OPEN').length} detail={`共 ${pirs.length} 条 PIR`} icon="需" tone="green" />
       <Metric label="计划覆盖天数" value={detail?.horizon_start ? `${detail.horizon_start} ~ ${detail.horizon_end}` : '—'} detail={`算法版本 ${detail?.algorithm_version ?? 'MRP-1.0'}`} icon="期" tone="violet" />
@@ -598,15 +665,17 @@ function MrpPage({ run }) {
             <td>{proposal.item_code}<small className="cell-sub">{proposal.item_name} · {proposal.warehouse_code}</small></td>
             <td className="strong">{quantity(proposal.quantity)} {proposal.unit}</td>
             <td>{proposal.release_date}</td><td>{proposal.receipt_date}</td>
-            <td><span className={`status-pill status-${String(proposal.status).toLowerCase()}`}>{mrpStatusLabels[proposal.status] ?? proposal.status}</span></td>
+            <td><span className={`status-pill status-${String(proposal.status).toLowerCase()}`}>{mrpStatusLabels[proposal.status] ?? proposal.status}</span>{Number(proposal.feasible_flag) === 0 && <span className="status-pill status-cancelled" style={{ marginLeft: 6 }} title="下达日早于计划期起始日，未计入预计可用量">不可行</span>}</td>
             <td>{proposal.exception_code ? <span className="event-chip">{mrpExceptionLabels[proposal.exception_code] ?? proposal.exception_code}</span> : '—'}</td>
             <td>{proposal.reason}</td>
             <td>
-              {proposal.status === 'PROPOSED' && <button className="table-action" onClick={() => proposalAction(proposal.id, 'firm', '建议已确认冻结，后续运行将作为供应')}>确认</button>}
-              {proposal.status === 'FIRMED' && <button className="table-action" onClick={() => proposalAction(proposal.id, 'unfirm', '已取消确认')}>取消确认</button>}
-              {['PROPOSED', 'FIRMED'].includes(proposal.status) && <button className="table-action" onClick={() => proposalAction(proposal.id, 'convert', proposal.proposal_type === 'PURCHASE_REQUISITION' ? '建议已转为采购申请' : '建议已转为生产订单')}>转单 →</button>}
-              {proposal.status === 'CONVERTED' && <span className="muted">已转 {mrpTypeLabels[proposal.converted_document_type] ?? proposal.converted_document_type} #{proposal.converted_document_id}</span>}
-              {['OBSOLETE', 'CANCELLED'].includes(proposal.status) && <span className="muted">—</span>}
+              {Number(proposal.feasible_flag) === 0 ? <span className="muted">不可行，需调整日期后重跑</span> : <>
+                {proposal.status === 'PROPOSED' && <button className="table-action" onClick={() => proposalAction(proposal.id, 'firm', '建议已确认冻结，后续运行将作为供应')}>确认</button>}
+                {proposal.status === 'FIRMED' && <button className="table-action" onClick={() => proposalAction(proposal.id, 'unfirm', '已取消确认')}>取消确认</button>}
+                {['PROPOSED', 'FIRMED'].includes(proposal.status) && <button className="table-action" onClick={() => proposalAction(proposal.id, 'convert', proposal.proposal_type === 'PURCHASE_REQUISITION' ? '建议已转为采购申请' : '建议已转为生产订单')}>转单 →</button>}
+                {proposal.status === 'CONVERTED' && <span className="muted">已转 {mrpTypeLabels[proposal.converted_document_type] ?? proposal.converted_document_type} #{proposal.converted_document_id}</span>}
+                {['OBSOLETE', 'CANCELLED'].includes(proposal.status) && <span className="muted">—</span>}
+              </>}
             </td>
           </tr>)}</tbody>
         </table></div>

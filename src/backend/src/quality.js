@@ -66,10 +66,11 @@ export async function listInspectionLots({ status } = {}) {
   if (status) parameters.push(status);
   return (await db.query(`SELECT l.*, i.code AS item_code, i.name AS item_name, i.unit, w.code AS warehouse_code, w.name AS warehouse_name,
     p.plan_code, p.plan_name, pr.receipt_no, po.order_no AS production_order_no,
-    (SELECT COUNT(DISTINCT r.characteristic_id) FROM inspection_results r WHERE r.lot_id=l.id) AS recorded_count,
+    (SELECT COUNT(*) FROM (SELECT r.characteristic_id, r.sample_no FROM inspection_results r WHERE r.lot_id=l.id GROUP BY r.characteristic_id, r.sample_no) recorded) AS recorded_count,
     (SELECT COUNT(*) FROM inspection_plan_characteristics c WHERE c.plan_id=l.plan_id) AS characteristic_count,
-    (SELECT COUNT(*) FROM inspection_results r2 WHERE r2.lot_id=l.id AND r2.result_status='FAIL'
-      AND r2.id=(SELECT MAX(r3.id) FROM inspection_results r3 WHERE r3.lot_id=l.id AND r3.characteristic_id=r2.characteristic_id)) AS fail_count
+    (SELECT COALESCE(SUM(c.sample_size),0) FROM inspection_plan_characteristics c WHERE c.plan_id=l.plan_id) AS required_sample_count,
+    (SELECT COUNT(*) FROM inspection_results r WHERE r.lot_id=l.id AND r.result_status='FAIL'
+      AND r.id=(SELECT MAX(r3.id) FROM inspection_results r3 WHERE r3.lot_id=l.id AND r3.characteristic_id=r.characteristic_id AND r3.sample_no=r.sample_no)) AS fail_count
     FROM inspection_lots l JOIN items i ON i.id=l.item_id JOIN warehouses w ON w.id=l.warehouse_id
     JOIN inspection_plans p ON p.id=l.plan_id
     LEFT JOIN purchase_receipt_lines prl ON l.source_type='PURCHASE_RECEIPT_LINE' AND prl.id=l.source_id
@@ -78,11 +79,31 @@ export async function listInspectionLots({ status } = {}) {
     ${where} ORDER BY l.id DESC LIMIT 200`, parameters)).rows;
 }
 
-async function latestResultMap(tx, lotId) {
-  const results = await rows(tx, 'SELECT characteristic_id, result_status FROM inspection_results WHERE lot_id=? ORDER BY id DESC', [lotId]);
+async function sampleProgress(tx, lotId, planId) {
+  const characteristics = await rows(tx, 'SELECT id, characteristic_code, characteristic_name, sample_size FROM inspection_plan_characteristics WHERE plan_id=? ORDER BY sort_order, id', [planId]);
+  const latest = await latestSampleMap(tx, lotId);
+  let requiredSamples = 0;
+  let recordedSamples = 0;
+  let failedCount = 0;
+  let missingSamples = 0;
+  for (const characteristic of characteristics) {
+    const size = Math.max(1, Number(characteristic.sample_size) || 1);
+    requiredSamples += size;
+    for (let sampleNo = 1; sampleNo <= size; sampleNo += 1) {
+      const status = latest.get(`${Number(characteristic.id)}:${sampleNo}`);
+      if (!status) { missingSamples += 1; continue; }
+      recordedSamples += 1;
+      if (status === 'FAIL') failedCount += 1;
+    }
+  }
+  return { characteristics, latest, requiredSamples, recordedSamples, failedCount, missingSamples, complete: missingSamples === 0 };
+}
+
+async function latestSampleMap(tx, lotId) {
+  const results = await rows(tx, 'SELECT characteristic_id, sample_no, result_status FROM inspection_results WHERE lot_id=? ORDER BY id DESC', [lotId]);
   const latest = new Map();
   for (const result of results) {
-    const key = Number(result.characteristic_id);
+    const key = `${Number(result.characteristic_id)}:${Math.max(1, Number(result.sample_no) || 1)}`;
     if (!latest.has(key)) latest.set(key, result.result_status);
   }
   return latest;
@@ -102,14 +123,27 @@ export async function getInspectionLot(lotId) {
   const characteristics = (await db.query('SELECT * FROM inspection_plan_characteristics WHERE plan_id=? ORDER BY sort_order, id', [lot.plan_id])).rows;
   const results = (await db.query('SELECT * FROM inspection_results WHERE lot_id=? ORDER BY id DESC', [lotId])).rows;
   const nonconformances = (await db.query('SELECT * FROM quality_nonconformances WHERE lot_id=? ORDER BY id DESC', [lotId])).rows;
+  const summary = characteristics.map((characteristic) => {
+    const size = Math.max(1, Number(characteristic.sample_size) || 1);
+    const history = results.filter((result) => Number(result.characteristic_id) === Number(characteristic.id));
+    const samples = Array.from({ length: size }, (_, index) => {
+      const sampleNo = index + 1;
+      const sampleHistory = history.filter((result) => Math.max(1, Number(result.sample_no) || 1) === sampleNo);
+      return { sample_no: sampleNo, latestResult: sampleHistory[0] ?? null, history: sampleHistory };
+    });
+    const recordedSamples = samples.filter((sample) => sample.latestResult).length;
+    const failedSamples = samples.filter((sample) => sample.latestResult?.result_status === 'FAIL').length;
+    const resultStatus = recordedSamples < size ? (recordedSamples === 0 ? 'PENDING' : 'PARTIAL') : (failedSamples > 0 ? 'FAIL' : 'PASS');
+    return { ...characteristic, sample_size: size, samples, history, recordedSamples, failedSamples, resultStatus };
+  });
   return {
     ...lot,
-    characteristics: characteristics.map((characteristic) => {
-      const history = results.filter((result) => Number(result.characteristic_id) === Number(characteristic.id));
-      return { ...characteristic, latestResult: history[0] ?? null, history };
-    }),
+    characteristics: summary,
     results,
     nonconformances,
+    required_sample_count: summary.reduce((sum, characteristic) => sum + characteristic.sample_size, 0),
+    recorded_sample_count: summary.reduce((sum, characteristic) => sum + characteristic.recordedSamples, 0),
+    failed_sample_count: summary.reduce((sum, characteristic) => sum + characteristic.failedSamples, 0),
   };
 }
 
@@ -122,26 +156,31 @@ export async function recordInspectionResult(lotId, input) {
     const characteristics = await rows(tx, 'SELECT * FROM inspection_plan_characteristics WHERE id=? AND plan_id=?', [input.characteristicId, lot.plan_id]);
     if (!characteristics.length) fail(400, 'CHARACTERISTIC_NOT_FOUND', '检验特性不属于该检验批的检验计划');
     const characteristic = characteristics[0];
+    const sampleSize = Math.max(1, Number(characteristic.sample_size) || 1);
+    const sampleNo = Number(input.sampleNo ?? 1);
+    if (!Number.isInteger(sampleNo) || sampleNo < 1 || sampleNo > sampleSize) fail(400, 'INVALID_SAMPLE_NO', `样本编号必须在 1 到 ${sampleSize} 之间`);
     const resultStatus = evaluateMeasurement(input.measuredValue, characteristic.lower_limit, characteristic.upper_limit);
     const now = utcNow();
     const inserted = await tx.query(
-      `INSERT INTO inspection_results (lot_id, characteristic_id, characteristic_name, measured_value, lower_limit, upper_limit, result_status, remark, recorded_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [lotId, characteristic.id, characteristic.characteristic_name, input.measuredValue, characteristic.lower_limit, characteristic.upper_limit, resultStatus, input.remark ?? null, now, now],
+      `INSERT INTO inspection_results (lot_id, characteristic_id, characteristic_name, sample_no, measured_value, lower_limit, upper_limit, result_status, remark, recorded_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [lotId, characteristic.id, characteristic.characteristic_name, sampleNo, input.measuredValue, characteristic.lower_limit, characteristic.upper_limit, resultStatus, input.remark ?? null, now, now],
     );
-    const latest = await latestResultMap(tx, lotId);
-    const totalCharacteristics = await rows(tx, 'SELECT COUNT(*) AS count FROM inspection_plan_characteristics WHERE plan_id=?', [lot.plan_id]);
-    const complete = latest.size >= Number(totalCharacteristics[0].count);
-    const nextStatus = complete ? 'UD_PENDING' : 'RESULTS_PENDING';
+    const progress = await sampleProgress(tx, lotId, lot.plan_id);
+    const nextStatus = progress.complete ? 'UD_PENDING' : 'RESULTS_PENDING';
     await tx.query('UPDATE inspection_lots SET status=?, updated_at=? WHERE id=?', [nextStatus, now, lotId]);
     return {
       lotId,
       resultId: inserted.insertId,
+      sampleNo,
+      sampleSize,
       resultStatus,
       lotStatus: nextStatus,
-      recordedCount: latest.size,
-      characteristicCount: Number(totalCharacteristics[0].count),
-      failedCount: [...latest.values()].filter((value) => value === 'FAIL').length,
+      recordedSamples: progress.recordedSamples,
+      requiredSamples: progress.requiredSamples,
+      recordedCount: progress.recordedSamples,
+      characteristicCount: progress.requiredSamples,
+      failedCount: progress.failedCount,
     };
   });
 }
@@ -153,9 +192,10 @@ export async function decideInspectionLot(lotId, input) {
     const lot = lots[0];
     if (lot.status === 'RESULTS_PENDING') fail(409, 'INSPECTION_RESULTS_INCOMPLETE', '检验结果尚未录入完整，不能做使用决策');
     if (!['UD_PENDING'].includes(lot.status)) fail(409, 'LOT_ALREADY_DECIDED', '检验批已完成使用决策');
-    const latest = await latestResultMap(tx, lotId);
-    const failedCount = [...latest.values()].filter((value) => value === 'FAIL').length;
-    if (failedCount > 0 && input.decision === 'ACCEPT') fail(409, 'QUALITY_INSPECTION_FAILED', '存在不合格检验特性，不能判定为接受', { failedCount });
+    const progress = await sampleProgress(tx, lotId, lot.plan_id);
+    if (!progress.complete) fail(409, 'INSPECTION_RESULTS_INCOMPLETE', `检验样本尚未录入完整（已录 ${progress.recordedSamples}/${progress.requiredSamples}），不能做使用决策`);
+    const failedCount = progress.failedCount;
+    if (failedCount > 0 && input.decision === 'ACCEPT') fail(409, 'QUALITY_INSPECTION_FAILED', '存在不合格检验样本，不能判定为接受', { failedCount });
     const quantity = Number(lot.quantity);
     const now = utcNow();
     const reason = input.reason?.trim() || '检验使用决策';

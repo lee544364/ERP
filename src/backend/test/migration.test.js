@@ -13,7 +13,7 @@ async function runSqlFile(path) {
   for (const statement of sql.split(';').map((part) => part.trim()).filter(Boolean)) await db.query(statement);
 }
 
-test('V001 database upgrades to V003 without losing transactions and seeds FI/CO, QM and MRP structures', async () => {
+test('V001 database upgrades to latest schema without losing transactions and seeds FI/CO, QM, MRP and review fixes', async () => {
   try {
     await runSqlFile('../database/sqlite/migrations/V001__init.sql');
     await runSqlFile('../database/sqlite/seed-demo.sql');
@@ -21,7 +21,7 @@ test('V001 database upgrades to V003 without losing transactions and seeds FI/CO
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003', 'V004']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
     assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
@@ -38,6 +38,13 @@ test('V001 database upgrades to V003 without losing transactions and seeds FI/CO
     assert.equal(tables.rows.length, 4);
     const scrapMapping = await db.query("SELECT COUNT(*) AS count FROM account_mappings WHERE event_type='QUALITY_SCRAP'");
     assert.equal(Number(scrapMapping.rows[0].count), 2);
+    const salesColumns = (await db.query('PRAGMA table_info(sales_order_lines)')).rows.map((row) => row.name);
+    assert.ok(salesColumns.includes('requested_date'));
+    assert.ok(salesColumns.includes('confirmed_date'));
+    const resultColumns = (await db.query('PRAGMA table_info(inspection_results)')).rows.map((row) => row.name);
+    assert.ok(resultColumns.includes('sample_no'));
+    const proposalColumns = (await db.query('PRAGMA table_info(mrp_proposals)')).rows.map((row) => row.name);
+    assert.ok(proposalColumns.includes('feasible_flag'));
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });
