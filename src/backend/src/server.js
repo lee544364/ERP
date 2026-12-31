@@ -1,4 +1,7 @@
 import express from 'express';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { closeDatabase, db, dbClient, initializeDatabase } from './db.js';
 import { AppError, asyncRoute, errorHandler, fail } from './errors.js';
 import { currentPeriod, moneyFromCents, utcDate } from './accounting.js';
@@ -6,6 +9,9 @@ import { getInventory } from './inventory.js';
 import { adjustInventory, completeProductionOrder, confirmProductionActivity, createMaster, createProductionOrder, createPurchaseOrder, createSalesOrder, deliverSalesOrder, invoicePurchaseOrder, invoiceSalesOrder, issueProductionOrder, listMasters, receivePurchaseOrder, shipSalesOrder } from './operations.js';
 import { closeAccountingPeriod, createManualVoucher, createCashDocument, createCostCenter, createInternalOrder, createWorkCenter, getAccountLedger, getCostAnalysis, getPeriodCloseRuns, getTrialBalance, listAccounts, listCostCenters, listSubledgerItems, listWorkCenters, openNextPeriod, runPeriodClose } from './finance.js';
 import { masterSchemas, orderSchemas, parse } from './validation.js';
+import { createInspectionPlan, decideInspectionLot, getInspectionLot, listInspectionLots, listInspectionPlans, listNonconformances, recordInspectionResult } from './quality.js';
+import { cancelPlannedIndependentRequirement, convertProposal, createPlannedIndependentRequirement, firmProposal, getMrpRun, listMrpProposals, listMrpRuns, listPlannedIndependentRequirements, runMrp, unfirmProposal } from './mrp.js';
+import { convertRequisitionToPurchaseOrder, createPurchaseRequisition, listRequisitions } from './procurement.js';
 
 await initializeDatabase();
 
@@ -149,11 +155,57 @@ app.get('/api/dashboard', asyncRoute(async (_request, response) => {
   response.json({ code: 'OK', data: { inventory: inventory.rows[0], openOrders: orders.rows[0], todayVouchers: vouchers.rows[0], period, recentVouchers: recent.rows } });
 }));
 
+// Quality management (QM)
+app.get('/api/quality/inspection-plans', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listInspectionPlans() })));
+app.post('/api/quality/inspection-plans', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createInspectionPlan(parse(orderSchemas.inspectionPlan, request.body)) })));
+app.get('/api/quality/inspection-lots', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listInspectionLots({ status: request.query.status }) })));
+app.get('/api/quality/inspection-lots/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getInspectionLot(idParam(request.params.id)) })));
+app.post('/api/quality/inspection-lots/:id/results', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await recordInspectionResult(idParam(request.params.id), parse(orderSchemas.inspectionResult, request.body)) })));
+app.post('/api/quality/inspection-lots/:id/decision', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await decideInspectionLot(idParam(request.params.id), parse(orderSchemas.inspectionDecision, request.body)) })));
+app.get('/api/quality/nonconformances', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listNonconformances() })));
+
+// Material requirements planning (MRP)
+app.get('/api/mrp/runs', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listMrpRuns() })));
+app.post('/api/mrp/runs', asyncRoute(async (request, response) => {
+  const input = parse(orderSchemas.mrpRun, request.body ?? {});
+  const horizonDays = input.horizonDays ?? 30;
+  const data = await runMrp({ horizonDays, warehouseId: input.warehouseId ?? null, startDate: input.startDate ?? null });
+  response.status(201).json({ code: 'CREATED', data });
+}));
+app.get('/api/mrp/runs/:id', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await getMrpRun(idParam(request.params.id)) })));
+app.get('/api/mrp/proposals', asyncRoute(async (request, response) => {
+  const query = {};
+  if (request.query.runId) query.runId = idParam(request.query.runId);
+  if (request.query.status) query.status = String(request.query.status);
+  response.json({ code: 'OK', data: await listMrpProposals(query) });
+}));
+app.post('/api/mrp/proposals/:id/firm', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await firmProposal(idParam(request.params.id)) })));
+app.post('/api/mrp/proposals/:id/unfirm', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await unfirmProposal(idParam(request.params.id)) })));
+app.post('/api/mrp/proposals/:id/convert', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await convertProposal(idParam(request.params.id)) })));
+app.get('/api/mrp/pirs', asyncRoute(async (_request, response) => response.json({ code: 'OK', data: await listPlannedIndependentRequirements() })));
+app.post('/api/mrp/pirs', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createPlannedIndependentRequirement(parse(orderSchemas.plannedIndependentRequirement, request.body)) })));
+app.post('/api/mrp/pirs/:id/cancel', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await cancelPlannedIndependentRequirement(idParam(request.params.id)) })));
+
+// Procurement requisitions
+app.get('/api/procurement/requisitions', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await listRequisitions({ status: request.query.status }) })));
+app.post('/api/procurement/requisitions', asyncRoute(async (request, response) => response.status(201).json({ code: 'CREATED', data: await createPurchaseRequisition(parse(orderSchemas.purchaseRequisition, request.body)) })));
+app.post('/api/procurement/requisitions/:id/convert', asyncRoute(async (request, response) => response.json({ code: 'OK', data: await convertRequisitionToPurchaseOrder(idParam(request.params.id), parse(orderSchemas.requisitionConvert, request.body)) })));
+
+const frontendDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../frontend/dist');
+if (existsSync(join(frontendDist, 'index.html'))) {
+  app.use(express.static(frontendDist));
+  app.use((request, response, next) => {
+    if (request.method === 'GET' && !request.path.startsWith('/api')) return response.sendFile(join(frontendDist, 'index.html'));
+    return next();
+  });
+}
+
 app.use((_request, _response, next) => next(new AppError(404, 'ROUTE_NOT_FOUND', '接口不存在')));
 app.use(errorHandler);
 
 const port = Number(process.env.PORT ?? 3001);
-const server = app.listen(port, '127.0.0.1', () => console.log(`ERP agent API listening at http://127.0.0.1:${port} (${dbClient})`));
+const host = process.env.HOST ?? '127.0.0.1';
+const server = app.listen(port, host, () => console.log(`ERP agent API listening at http://${host}:${port} (${dbClient})`));
 
 async function shutdown() {
   server.close();

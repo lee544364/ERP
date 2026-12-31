@@ -13,7 +13,7 @@ async function runSqlFile(path) {
   for (const statement of sql.split(';').map((part) => part.trim()).filter(Boolean)) await db.query(statement);
 }
 
-test('V001 database upgrades to V002 without losing transactions and seeds FI/CO masters', async () => {
+test('V001 database upgrades to V003 without losing transactions and seeds FI/CO, QM and MRP structures', async () => {
   try {
     await runSqlFile('../database/sqlite/migrations/V001__init.sql');
     await runSqlFile('../database/sqlite/seed-demo.sql');
@@ -21,17 +21,25 @@ test('V001 database upgrades to V002 without losing transactions and seeds FI/CO
     await initializeDatabase();
 
     const migrations = await db.query('SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002']);
+    assert.deepEqual(migrations.rows.map((row) => row.version), ['V001', 'V002', 'V003']);
     const accounts = await db.query('SELECT COUNT(*) AS count FROM gl_accounts');
-    assert.ok(Number(accounts.rows[0].count) >= 18);
+    assert.ok(Number(accounts.rows[0].count) >= 19);
     const balance = await db.query("SELECT debit_cents, credit_cents FROM account_period_balances WHERE account_code='1405' AND period_code='2026-12'");
     assert.equal(Number(balance.rows[0].debit_cents), 40000);
     assert.equal(Number(balance.rows[0].credit_cents), 0);
-    const stock = await db.query('SELECT quantity FROM inventory_balances WHERE item_id=1 AND warehouse_id=1');
+    const stock = await db.query('SELECT quantity, quality_quantity, blocked_quantity FROM inventory_balances WHERE item_id=1 AND warehouse_id=1');
     assert.equal(Number(stock.rows[0].quantity), 50);
+    assert.equal(Number(stock.rows[0].quality_quantity), 0);
+    assert.equal(Number(stock.rows[0].blocked_quantity), 0);
+    const item = await db.query("SELECT procurement_type, lead_time_days, inspection_required FROM items WHERE code='FG-UNIT'");
+    assert.equal(item.rows[0].procurement_type, 'MAKE');
+    assert.equal(Number(item.rows[0].lead_time_days), 1);
+    const tables = await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('inspection_lots','mrp_runs','mrp_proposals','purchase_requisitions') ORDER BY name");
+    assert.equal(tables.rows.length, 4);
+    const scrapMapping = await db.query("SELECT COUNT(*) AS count FROM account_mappings WHERE event_type='QUALITY_SCRAP'");
+    assert.equal(Number(scrapMapping.rows[0].count), 2);
   } finally {
     await closeDatabase();
     await rm(temporaryDirectory, { recursive: true, force: true });
   }
 });
-

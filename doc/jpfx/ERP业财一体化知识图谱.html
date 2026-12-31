@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="ERP业财一体化架构、FI/CO记账与成本归集、应收应付、采购销售、生产和MRP运行机制知识图谱">
+  <title>ERP 业财一体化知识图谱与运行机制</title>
+  <style>
+    :root{--ink:#182638;--muted:#62748a;--line:#dce5ef;--paper:#f5f8fc;--white:#fff;--navy:#10243d;--blue:#2764d8;--blue2:#eaf1ff;--teal:#087f83;--teal2:#e8f7f5;--orange:#b75a16;--orange2:#fff3e8;--purple:#7444b5;--purple2:#f3edff;--green:#237a4a;--green2:#e8f6ee;--red:#ae3747;--shadow:0 16px 42px #1e34500c;--radius:16px}
+    *{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:24px}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.7 "Segoe UI","Microsoft YaHei",system-ui,sans-serif}a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}button{font:inherit}.layout{display:grid;grid-template-columns:290px minmax(0,1fr);min-height:100vh}.sidebar{position:sticky;top:0;height:100vh;overflow:auto;background:var(--navy);color:#dce8f7;padding:22px 18px 28px}.brand{display:flex;gap:12px;align-items:center;padding:5px 8px 20px;border-bottom:1px solid #ffffff1c}.brand-mark{display:grid;place-items:center;width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,#38b6bd,#2d68d6);font-weight:800;font-size:21px;color:#fff}.brand strong{display:block;color:#fff;font-size:14px;letter-spacing:.04em}.brand small{display:block;color:#98aec8;font-size:11px}.nav-caption{color:#7f99b8;font-size:10px;letter-spacing:.15em;margin:22px 9px 7px;text-transform:uppercase}.nav{display:grid;gap:3px}.nav a{display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:9px;color:#c5d6e9;font-size:13px}.nav a:hover,.nav a.active{background:#ffffff14;color:#fff;text-decoration:none}.nav em{font-style:normal;color:#7fa2c9;font:10px ui-monospace,monospace;min-width:19px}.side-note{margin:24px 5px 0;padding:12px;border:1px solid #ffffff1a;border-radius:12px;color:#9db0c6;font-size:11px}.side-note b{color:#dce8f7}.main{min-width:0}.top{background:radial-gradient(ellipse at 80% 5%,#3569ad 0,#17395e 30%,#10243d 78%);color:#fff;padding:48px clamp(24px,5vw,78px) 52px}.top-inner{max-width:1280px;margin:auto}.eyebrow{color:#9cc5fa;text-transform:uppercase;letter-spacing:.18em;font-size:11px;font-weight:700}.top h1{max-width:920px;font-size:clamp(31px,4vw,51px);line-height:1.12;margin:14px 0}.top p{max-width:900px;color:#c6d7eb;font-size:16px;margin:0}.top-meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}.pill{border:1px solid #ffffff28;background:#ffffff0e;border-radius:999px;padding:4px 10px;color:#d8e8fa;font-size:11px}.actions{display:flex;gap:8px;margin-top:24px}.action{cursor:pointer;border:1px solid #ffffff38;border-radius:9px;padding:8px 12px;color:#fff;background:#ffffff10;font-size:12px}.action:hover{background:#ffffff20}.content{max-width:1440px;margin:auto;padding:30px clamp(18px,4vw,60px) 80px}.callout{border:1px solid #d8e5f5;border-left:4px solid var(--blue);border-radius:12px;background:#fff;padding:17px 20px;margin:0 0 24px;box-shadow:var(--shadow)}.callout strong{color:#153a6b}.callout p{margin:4px 0 0;color:var(--muted)}section{margin:34px 0 50px}.section-head{display:flex;gap:18px;align-items:flex-start;justify-content:space-between;margin-bottom:16px}.section-head h2{font-size:25px;line-height:1.25;margin:0;color:#142a43}.section-head p{margin:6px 0 0;color:var(--muted);max-width:930px}.section-no{flex:none;border-radius:10px;background:#e9eff8;color:#3b5e86;padding:3px 9px;font:700 12px ui-monospace,monospace}.subhead{font-size:18px;margin:24px 0 10px;color:#19324d}.grid{display:grid;gap:13px}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}.grid.four{grid-template-columns:repeat(4,minmax(0,1fr))}.card{background:var(--white);border:1px solid var(--line);border-radius:var(--radius);padding:17px 18px;box-shadow:var(--shadow);min-width:0}.card h3{font-size:15px;margin:0 0 7px;color:#19324d}.card p{margin:4px 0;color:#596d83}.card ul,.card ol{padding-left:19px;margin:8px 0;color:#50647a}.card li{margin:4px 0}.accent{border-top:3px solid var(--blue)}.accent.teal{border-color:var(--teal)}.accent.orange{border-color:var(--orange)}.accent.purple{border-color:var(--purple)}.accent.green{border-color:var(--green)}.micro{font-size:12px;color:var(--muted)}.tag{display:inline-block;background:#eef3f9;color:#486078;border-radius:6px;padding:1px 7px;font-size:10px;margin:2px 3px 2px 0}.tag.b{background:var(--blue2);color:#2456a7}.tag.t{background:var(--teal2);color:#126a70}.tag.o{background:var(--orange2);color:#97470c}.tag.p{background:var(--purple2);color:#6839a6}.tag.g{background:var(--green2);color:#1b6840}.flow{display:flex;align-items:stretch;gap:8px;overflow:auto;padding:7px 2px 13px}.flow-step{flex:1;min-width:140px;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 13px;box-shadow:var(--shadow)}.flow-step b{display:block;font-size:13px;color:#18324d}.flow-step small{display:block;color:var(--muted);font-size:11px;line-height:1.45;margin-top:4px}.arrow{align-self:center;flex:none;color:#8aa1ba;font-size:19px}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:13px;background:#fff;box-shadow:var(--shadow)}table{border-collapse:collapse;width:100%;min-width:680px}th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #e8edf3;vertical-align:top}th{position:sticky;top:0;background:#f0f4f9;color:#4a617b;font-size:11px;letter-spacing:.02em}td{font-size:12px;color:#334a61}tr:last-child td{border-bottom:0}.code{font-family:ui-monospace,Consolas,monospace;color:#1f579e}.money{font-variant-numeric:tabular-nums;white-space:nowrap}.entry{display:grid;grid-template-columns:1fr 1fr;gap:0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff;margin:10px 0}.entry-title{grid-column:1/-1;background:#eaf0f7;padding:7px 12px;font-size:11px;font-weight:700;color:#3c5876}.entry div:not(.entry-title){padding:8px 12px;border-top:1px solid #eef2f6;font-size:12px}.entry .dr{border-right:1px solid #eef2f6}.entry span{display:block;color:#74869a;font-size:10px}.formula{background:#132944;color:#e4effc;border-radius:12px;padding:15px 17px;font:13px/1.7 ui-monospace,Consolas,monospace;overflow:auto}.formula b{color:#8edbd7}.graph-box{background:#fff;border:1px solid var(--line);border-radius:16px;padding:8px;overflow:auto;box-shadow:var(--shadow)}svg.graph{display:block;min-width:900px;width:100%;height:auto}.graph .edge{fill:none;stroke:#9eb1c6;stroke-width:1.6;marker-end:url(#arr)}.graph .edge.dash{stroke-dasharray:5 4}.graph .node rect{stroke-width:1.4;rx:10}.graph .node text{font-family:"Segoe UI","Microsoft YaHei",sans-serif;fill:#17304b;text-anchor:middle}.graph .node .title{font-size:12px;font-weight:700}.graph .node .sub{font-size:9px;fill:#65788e}.graph .node{cursor:pointer;transition:opacity .18s,transform .18s}.graph .node:hover{transform:translateY(-2px)}.graph .node.active rect{stroke:#1d62cb;stroke-width:3}.legend{display:flex;gap:13px;flex-wrap:wrap;padding:10px 12px;font-size:11px;color:#566b81}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:5px}.node-info{min-height:44px;background:#f5f8fc;border-radius:9px;padding:9px 12px;color:#536a82;font-size:12px}.note{border-left:3px solid #e1a039;background:#fff8eb;padding:11px 14px;border-radius:0 9px 9px 0;color:#775019;font-size:12px;margin:12px 0}.good{border-left-color:#24946b;background:#eff9f3;color:#285e44}.bad{border-left-color:#cc6270;background:#fff3f4;color:#793b43}.step-list{counter-reset:steps;display:grid;gap:9px}.step{position:relative;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 14px 12px 48px}.step:before{counter-increment:steps;content:counter(steps);position:absolute;left:13px;top:12px;display:grid;place-items:center;width:24px;height:24px;border-radius:8px;background:var(--blue2);color:#2558a6;font-size:11px;font-weight:800}.step b{display:block;color:#17314c;font-size:13px}.step p{margin:3px 0 0;color:#5d7085;font-size:12px}.state{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.state span{font-size:11px;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:#fff}.state i{font-style:normal;color:#90a2b5}.split{display:grid;grid-template-columns:1fr 1fr;gap:14px}.mini-title{font-size:11px;text-transform:uppercase;color:#76889a;letter-spacing:.11em;margin:0 0 8px}.details{border:1px solid var(--line);border-radius:11px;background:#fff;margin:8px 0;overflow:hidden}.details summary{cursor:pointer;padding:10px 13px;font-weight:650;font-size:12px;color:#2c4d70;background:#f6f8fb}.details>div{padding:12px 14px;color:#536a80;font-size:12px}.searchbar{display:flex;gap:8px;margin:0 0 20px}.searchbar input{width:min(420px,100%);border:1px solid #cbd8e6;border-radius:9px;padding:9px 12px;background:#fff;color:var(--ink)}.searchbar button{border:1px solid #cbd8e6;border-radius:9px;background:#fff;padding:8px 12px;color:#365675;cursor:pointer}.match{outline:2px solid #f1b743;outline-offset:2px}.footer{border-top:1px solid var(--line);padding:20px 0;color:#7d8ca0;font-size:11px}.dim{color:#72859b}.nowrap{white-space:nowrap}.hidden{display:none!important}
+    .mobile-graph{display:none}.mg-node{position:relative;margin:0 0 10px;padding:12px 13px 12px 42px;border:1px solid var(--line);border-left:4px solid #6492df;border-radius:11px;background:#fff}.mg-node:nth-child(3n+2){border-left-color:#56aaa3}.mg-node:nth-child(3n){border-left-color:#a785d6}.mg-node:not(:last-child):after{content:"↓";position:absolute;left:15px;bottom:-17px;z-index:1;color:#8ea2b9;font-weight:700}.mg-node summary{cursor:pointer;list-style:none;font-size:13px;font-weight:700;color:#17304b}.mg-node summary::-webkit-details-marker{display:none}.mg-node summary:before{content:"";position:absolute;left:13px;top:15px;width:15px;height:15px;border-radius:5px;background:#eaf1ff;border:1px solid #c7d8f1}.mg-node[open] summary:before{background:#d7e6ff}.mg-node .mg-sub{display:block;margin-top:2px;color:#73869a;font-size:10px;font-weight:400}.mg-node p{margin:9px 0 1px;padding-top:8px;border-top:1px solid #edf1f5;color:#52677e;font-size:12px}
+    @media(max-width:1050px){.layout{grid-template-columns:230px minmax(0,1fr)}.grid.four{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.three{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:760px){.layout{display:block}.sidebar{position:relative;height:auto;padding:10px 12px 8px}.brand{padding:2px 5px 9px}.brand-mark{width:34px;height:34px;border-radius:10px;font-size:18px}.brand strong{font-size:12px}.nav-caption,.side-note{display:none}.nav{display:flex;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;gap:4px;padding:8px 0 4px}.nav a{flex:none;white-space:nowrap;font-size:11px;padding:7px 9px}.nav em{min-width:16px}.top{padding:27px 17px 30px}.top h1{font-size:34px}.top p{font-size:14px}.content{padding:17px 12px 42px}.callout{padding:13px 14px}.searchbar input{min-width:0}.grid.two,.grid.three,.grid.four,.split{grid-template-columns:1fr}.section-head{gap:9px}.section-head h2{font-size:21px}.section-head p{font-size:12px}.section-no{font-size:10px}.card{padding:14px;border-radius:13px}.flow{gap:6px}.flow-step{min-width:124px;padding:10px}.flow-step b{font-size:12px}.flow-step small{font-size:10px}.graph-box{padding:7px}.graph-box>svg.graph{display:none}.mobile-graph{display:block;padding:8px 5px 0}.legend{font-size:10px;padding:7px}.node-info{display:none}.table-wrap{overflow:visible;border:0;border-radius:0;background:transparent;box-shadow:none;margin:10px 0}table{display:block;min-width:0;width:100%}table thead{display:none}table tbody{display:grid;gap:10px}table tr{display:block;overflow:hidden;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:var(--shadow)}table td{display:grid;grid-template-columns:minmax(78px,26%) minmax(0,1fr);gap:9px;padding:8px 10px;border-bottom:1px solid #edf1f5;font-size:11px;overflow-wrap:anywhere}table td:last-child{border-bottom:0}table td:before{content:attr(data-label);color:#71849a;font-size:10px;font-weight:650}table td:empty{display:none}.entry{grid-template-columns:1fr}.entry-title{grid-column:1}.entry .dr{border-right:0}.formula{font-size:11px;padding:12px}.step{padding:10px 11px 10px 42px}.step:before{left:10px;top:10px}.actions{margin-top:17px}.action{font-size:11px}.footer{font-size:10px}}
+    @media(max-width:420px){.top h1{font-size:30px}.top-meta{gap:5px}.pill{font-size:9px;padding:3px 7px}.content{padding-left:10px;padding-right:10px}.section-head h2{font-size:19px}.section-no{padding:3px 6px}table td{grid-template-columns:70px minmax(0,1fr);gap:7px;padding:7px 8px}.searchbar{gap:5px}.searchbar button{padding:7px 9px}.mg-node{padding-right:10px}}
+    @media print{body{background:#fff;font-size:11px}.layout{display:block}.sidebar,.actions,.searchbar{display:none!important}.top{padding:20px;background:#17324f!important;print-color-adjust:exact}.content{max-width:none;padding:12px}.card,.table-wrap,.graph-box{box-shadow:none;break-inside:avoid}section{break-before:auto;margin:18px 0 26px}.section-head{break-after:avoid}a{color:inherit}.details>div{display:block}.footer{display:none}}
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">E</span><span><strong>ERP AGENT · KNOWLEDGE MAP</strong><small>业财一体化运行机制</small></span></div>
+    <div class="nav-caption">知识导航</div>
+    <nav class="nav" id="nav">
+      <a href="#overview"><em>00</em>一张图看懂业财</a><a href="#architecture"><em>01</em>总体架构与对象</a><a href="#posting"><em>02</em>财务如何自动记账</a><a href="#cost"><em>03</em>成本如何归集</a><a href="#ar"><em>04</em>应收与销售回款</a><a href="#ap"><em>05</em>应付与采购付款</a><a href="#procurement"><em>06</em>采购执行闭环</a><a href="#sales"><em>07</em>销售执行闭环</a><a href="#production"><em>08</em>生产订单与成本</a><a href="#mrp"><em>09</em>MRP 如何运行</a><a href="#close"><em>10</em>月结与对账</a><a href="#data"><em>11</em>数据知识图谱</a><a href="#sapmap"><em>12</em>SAP 概念映射与边界</a>
+    </nav>
+    <div class="side-note"><b>阅读方式</b><br>图中节点可点击查看定义；可搜索本页内容；打印按钮会生成适合保存为 PDF 的版式。</div>
+  </aside>
+  <main class="main">
+    <header class="top"><div class="top-inner">
+      <div class="eyebrow">Integrated ERP · FI / CO · Supply Chain</div>
+      <h1>ERP 业财一体化<br>知识图谱与运行机制</h1>
+      <p>从需求、订单、库存和生产事件出发，沿着单据、会计事件、凭证、子账、总账、成本对象和月结一路追踪。说明“业务做了什么、财务何时记、成本落在哪、余额如何清、MRP 怎样算”。</p>
+      <div class="top-meta"><span class="pill">版本：ERP agent v0.3.0</span><span class="pill">单组织 · 单账簿 · CNY 教学模型</span><span class="pill">对象图可交互</span><span class="pill">独立 HTML · 无外部资源</span></div>
+      <div class="actions"><button class="action" onclick="window.print()">打印 / 保存 PDF</button><button class="action" onclick="document.getElementById('search').focus()">搜索知识点</button></div>
+    </div></header>
+    <div class="content">
+      <div class="callout"><strong>核心原则：业务是凭证的来源，凭证是总账的来源，成本对象是经营分析的归属。</strong><p>业务人员处理采购、销售、生产和收付款单据；系统依据过账规则在同一事务中形成库存/子账/总账变化。每个财务数字都应能沿单据链追溯到来源，也能由总账余额反查到明细。</p></div>
+      <div class="searchbar"><input id="search" type="search" placeholder="搜索：MRP、GR/IR、WIP、清账、成本中心……"><button id="clearSearch">清除</button><span id="searchResult" class="micro" style="align-self:center"></span></div>
+
+      <section id="overview">
+        <div class="section-head"><div><h2>一张图看懂业财一体化</h2><p>同一笔业务会经过多个账本视角，但应有一个可追溯的事实链。点击节点查看对象职责。</p></div><span class="section-no">MAP · 00</span></div>
+        <div class="graph-box">
+          <svg class="graph" viewBox="0 0 1120 530" role="img" aria-label="ERP业务与财务知识图谱">
+            <defs><marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9eb1c6"/></marker></defs>
+            <path class="edge" d="M175 85 C215 85 215 165 255 165"/><path class="edge" d="M175 165 H255"/><path class="edge" d="M175 245 C215 245 215 165 255 165"/>
+            <path class="edge" d="M400 165 H475"/><path class="edge" d="M625 165 H705"/><path class="edge" d="M855 165 H935"/>
+            <path class="edge" d="M550 210 C550 270 410 265 410 325"/><path class="edge" d="M780 210 V325"/><path class="edge" d="M1008 210 C1008 275 860 265 860 325"/>
+            <path class="edge dash" d="M480 370 H405 C320 370 320 250 330 212"/><path class="edge dash" d="M645 370 H785"/><path class="edge dash" d="M405 410 C405 465 550 465 550 465 H715 C760 465 785 420 785 410"/>
+            <g class="node" data-info="业务单据是源头：采购订单、收货/发票、销售订单、交货/开票、生产订单、报工和收付款。单据状态与数量约束决定哪些后续动作可以执行。"><rect x="35" y="52" width="140" height="62" fill="#eaf1ff" stroke="#6492df"/><text x="105" y="78" class="title">业务单据</text><text x="105" y="96" class="sub">PO · SO · MO · 收付款</text></g>
+            <g class="node" data-info="库存子账记录物料、仓库、数量和移动平均成本；每次移动有库存事务行。它和总账价值需定期核对。"><rect x="35" y="134" width="140" height="62" fill="#e8f7f5" stroke="#56aaa3"/><text x="105" y="160" class="title">库存台账</text><text x="105" y="178" class="sub">数量 · 仓库 · 移动平均价</text></g>
+            <g class="node" data-info="生产与成本对象承接材料、人工、制造费用和差异。成本中心代表持续负责的组织单元，生产订单代表一次制造活动。"><rect x="35" y="216" width="140" height="62" fill="#f3edff" stroke="#a785d6"/><text x="105" y="242" class="title">成本对象</text><text x="105" y="260" class="sub">成本中心 · 生产订单</text></g>
+            <g class="node" data-info="会计事件说明为何记账，携带事件类型、来源对象、金额和过账日。规则引擎确定科目及借贷。事件是业务到财务的桥接记录。"><rect x="255" y="134" width="145" height="62" fill="#fff3e8" stroke="#e5a56b"/><text x="327" y="160" class="title">会计事件</text><text x="327" y="178" class="sub">来源 · 金额 · 过账日期</text></g>
+            <g class="node" data-info="FI 凭证由多条借贷行组成。凭证必须平衡、期间开放、科目可过账。行项目保留来源物料、仓库和成本维度。"><rect x="475" y="134" width="150" height="62" fill="#eaf1ff" stroke="#6492df"/><text x="550" y="160" class="title">FI 会计凭证</text><text x="550" y="178" class="sub">凭证头 + 借贷行</text></g>
+            <g class="node" data-info="应收/应付控制科目在总账形成统驭余额，客户/供应商子账保存逐笔发票、到期日、未清金额和清账关系。"><rect x="705" y="134" width="150" height="62" fill="#e8f7f5" stroke="#56aaa3"/><text x="780" y="160" class="title">子账 / 总账</text><text x="780" y="178" class="sub">AR · AP · G/L</text></g>
+            <g class="node" data-info="月结对成本中心费用做分摊，对未完成生产订单计算 WIP，对已完成订单结算差异，并运行试算、挂接和子账核对。"><rect x="935" y="134" width="150" height="62" fill="#f3edff" stroke="#a785d6"/><text x="1010" y="160" class="title">CO 月结分析</text><text x="1010" y="178" class="sub">分摊 · WIP · 差异</text></g>
+            <g class="node" data-info="业务执行日志是库存变化事实，金额通过库存计价规则转为价值分录。数量账和价值账需要有一致的业务来源。"><rect x="330" y="325" width="160" height="74" fill="#eff8f4" stroke="#6eaf8e"/><text x="410" y="352" class="title">物料凭证 / 库存事务</text><text x="410" y="372" class="sub">收货 · 发货 · 领料 · 入库</text></g>
+            <g class="node" data-info="会计科目余额按期间、科目归集借贷发生额和期末余额。汇总余额应可由凭证明细重算并对平。"><rect x="705" y="325" width="160" height="74" fill="#eef3fa" stroke="#87a0bd"/><text x="785" y="352" class="title">总账期间余额</text><text x="785" y="372" class="sub">科目 × 期间</text></g>
+            <g class="node" data-info="分析层组合总账科目与 CO 维度：产品毛利、库存价值、订单实际/计划成本、应收账龄、采购承诺和生产差异。报表不另造一套金额事实。"><rect x="480" y="445" width="240" height="62" fill="#fff7e9" stroke="#dda750"/><text x="600" y="471" class="title">管理分析与经营报表</text><text x="600" y="489" class="sub">来源透明 · 按期间 · 按成本对象</text></g>
+          </svg>
+          <div id="mobileGraph" class="mobile-graph" aria-label="业财一体化对象关系"></div>
+          <div class="legend"><span><i style="background:#eaf1ff"></i>FI/业务对象</span><span><i style="background:#e8f7f5"></i>库存/子账</span><span><i style="background:#f3edff"></i>CO/分析</span><span><i style="background:#fff3e8"></i>事件与过账桥</span></div><div id="nodeInfo" class="node-info">点击任一图中节点，查看该对象的职责与控制点。</div>
+        </div>
+        <div class="grid four" style="margin-top:14px">
+          <article class="card accent"><h3>物流事实</h3><p>物料在哪、数量变化多少、何时发生、以什么成本计价。</p><span class="tag b">库存子账</span><span class="tag">物料事务</span></article>
+          <article class="card accent teal"><h3>资金债权事实</h3><p>谁欠谁、依据哪张发票、何时到期、已清多少、还差多少。</p><span class="tag t">AR / AP 子账</span></article>
+          <article class="card accent orange"><h3>法定账务事实</h3><p>借什么科目、贷什么科目、金额多少、属于哪个会计期间。</p><span class="tag o">FI / G/L</span></article>
+          <article class="card accent purple"><h3>管理成本事实</h3><p>成本由哪个部门、生产订单、产品或内部项目承担。</p><span class="tag p">CO 对象</span></article>
+        </div>
+      </section>
+
+      <section id="architecture">
+        <div class="section-head"><div><h2>01 · 总体架构与关键对象</h2><p>理解业财集成先分清单据、事件、凭证、子账、总账、成本对象和期间余额的职责。</p></div><span class="section-no">ARCH · 01</span></div>
+        <div class="flow"><div class="flow-step"><b>渠道与业务工作台</b><small>主数据、需求、订单、仓储、生产、财务审批</small></div><span class="arrow">→</span><div class="flow-step"><b>领域服务</b><small>状态机、库存计价、订单履约、MRP、收付款</small></div><span class="arrow">→</span><div class="flow-step"><b>事件与过账规则</b><small>业务事件 → 凭证模板 → 科目确定 → 维度分派</small></div><span class="arrow">→</span><div class="flow-step"><b>统一账务核心</b><small>FI 凭证、子账、总账余额、CO 成本对象</small></div><span class="arrow">→</span><div class="flow-step"><b>结账和分析</b><small>对账、分摊、WIP、差异、账龄、毛利</small></div></div>
+        <div class="grid three">
+          <article class="card"><h3>主数据（先定义“谁/什么/在哪里”）</h3><ul><li>物料：类型、单位、采购/生产属性、标准成本、计价策略</li><li>客户/供应商：信用/付款条件、统驭科目、币种和结算资料</li><li>仓库/库存地点：库存归属与业务可用性</li><li>会计科目：账户类型、正常余额方向、统驭属性、是否按未清项管理</li><li>成本中心、利润中心、内部订单、工作中心、BOM、工艺路线</li><li>日历、期间、计量单位、采购提前期、生产提前期、安全库存、批量策略</li></ul></article>
+          <article class="card"><h3>交易对象（记录“发生了什么”）</h3><ul><li>业务单据头/行：主体、日期、数量、价格、组织、状态</li><li>交货/收货：实际履约数量、仓库、批次或序列号（进阶）</li><li>发票：应收/应付来源、金额、税额、到期日</li><li>库存事务：入出数量、单位成本、事务前后库存</li><li>会计事件：来源单据、事件类型、金额、发生/过账时间</li><li>付款、收款、清账分配、冲销关系</li></ul></article>
+          <article class="card"><h3>会计与控制对象（解释金额归属）</h3><ul><li>凭证头：凭证号、凭证类型、过账日期、币种、摘要、状态</li><li>凭证行：科目、借贷金额、税码、客户/供应商、成本对象</li><li>总账余额：科目与会计期间汇总；从凭证明细归集</li><li>子账：客户/供应商开放项目和清账状态</li><li>成本对象：成本中心、生产订单、内部订单、产品/获利段</li><li>月结运行：步骤、结果、错误、重试/冲销记录</li></ul></article>
+        </div>
+        <h3 class="subhead">三条平行但必须勾稽的账</h3>
+        <div class="table-wrap"><table><thead><tr><th>账本视角</th><th>粒度</th><th>典型问题</th><th>系统控制</th></tr></thead><tbody>
+          <tr><td><b>数量账 / 库存子账</b></td><td>物料 × 仓库 × 批次/库存状态</td><td>账面有多少，在哪，是否可用？</td><td>库存事务不可直接改余额；退货、盘点、转储要留事务来源。</td></tr>
+          <tr><td><b>财务总账 G/L</b></td><td>公司代码/账簿 × 科目 × 期间 × 币种</td><td>库存、应收、现金、收入、费用金额是多少？</td><td>凭证借贷平衡；统驭科目由子账控制；关账期间拒绝过账。</td></tr>
+          <tr><td><b>管理会计 CO</b></td><td>成本中心/订单/产品/利润中心 × 期间</td><td>成本谁承担，计划与实际差多少？</td><td>必须指定成本对象；分摊前后核对发送方与接收方金额。</td></tr>
+        </tbody></table></div>
+        <div class="note"><b>一致性原则：</b>同一业务事务中，业务状态、库存移动、会计事件、凭证、子账项目和总账归集应整体成功或整体回滚。跨服务/跨库场景可用 Outbox + 消费确认，避免数据库提交成功但凭证事件丢失。</div>
+      </section>
+
+      <section id="posting">
+        <div class="section-head"><div><h2>02 · 财务如何自动记账</h2><p>“自动记账”不是系统猜科目，而是事件、组织、物料/客商属性、科目确定规则和维度规则共同决定的一组受控分录。</p></div><span class="section-no">FI · 02</span></div>
+        <div class="step-list">
+          <div class="step"><b>业务动作形成不可歧义的过账事件</b><p>例如采购收货、供应商发票、销售交货、客户发票、生产领料、生产报工、生产入库、收款、付款。事件至少带来源单据、事件类型、过账日期、金额、币种和操作者。</p></div>
+          <div class="step"><b>校验业务条件与期间</b><p>单据允许执行、数量不超限、库存不为负、主数据有效、过账日期处于开放会计期间。需按凭证日期而非“当前系统日期”确定期间。</p></div>
+          <div class="step"><b>确定科目与控制科目</b><p>依据科目表、业务事件、公司/工厂、物料组、客商统驭科目、移动类型、估价类和科目修正键取借贷科目。规则缺失应报错，不应悄悄用默认科目。</p></div>
+          <div class="step"><b>生成借贷行并分派成本对象</b><p>每行包含科目、借/贷金额、税码（适用时）、币种、物料/仓库、客户/供应商、成本中心/订单/利润中心维度。校验借贷总额相等。</p></div>
+          <div class="step"><b>同事务持久化并返回凭证号</b><p>更新源单状态、库存或子账、会计事件、FI 凭证及总账期间余额；全事务成功后才对用户返回“已过账”。过账后原则上不可直接编辑，应以冲销和重过账修正。</p></div>
+          <div class="step"><b>对账和审计追溯</b><p>凭证可反查来源单、库存事务和清账；总账可下钻凭证行；系统保留创建人、过账人、时间、规则版本和修改/冲销历史。</p></div>
+        </div>
+        <h3 class="subhead">过账规则的输入与输出</h3>
+        <div class="grid two">
+          <article class="card accent"><h3>规则输入（科目确定的上下文）</h3><p>事件类型 + 法人/账簿 + 工厂/库存地点 + 物料类型/估价类 + 业务伙伴统驭属性 + 移动类型 + 交易币种 + 税码 + 成本对象。</p><div class="formula">postingContext = { event, company, plant, materialValuation, partner, movement, tax, currency, dimensions }</div></article>
+          <article class="card accent teal"><h3>规则输出（可解释的分录草稿）</h3><p>账户、借贷方向、金额来源、币种换算、税行、成本对象、业务来源和校验消息。需可解释“为何选此科目、金额为何如此”。</p><div class="formula">journal = resolveRules(postingContext)<br>assert Σ(debit) = Σ(credit)<br>post(journal, source, period)</div></article>
+        </div>
+        <h3 class="subhead">常见业务事件自动凭证矩阵</h3>
+        <div class="table-wrap"><table><thead><tr><th>事件 / 过账时点</th><th>借方</th><th>贷方</th><th>子账 / CO 维度</th><th>关键注意点</th></tr></thead><tbody>
+          <tr><td>采购收货（GR）</td><td>原材料/库存商品</td><td>收货暂估 GR/IR</td><td>物料、工厂、仓库、采购订单</td><td>先收货未拿供应商发票；按采购订单价或估价价计量。</td></tr>
+          <tr><td>供应商发票（IR）</td><td>GR/IR；差额进价格差异/库存等</td><td>应付账款统驭科目</td><td>供应商开放项目、发票号、到期日</td><td>三单匹配：PO、收货、发票；另校验税、币种和容差。</td></tr>
+          <tr><td>采购付款</td><td>应付账款</td><td>银行存款 / 在途清算</td><td>供应商清账项目、付款批次</td><td>预付款、付款折扣、汇兑差额需另有规则。</td></tr>
+          <tr><td>销售交货 / 发货（PGI）</td><td>销售成本 / 商品销售成本</td><td>库存商品</td><td>物料、库存地点、销售订单、利润中心</td><td>数量减少和成本结转同时发生；收入通常尚未确认。</td></tr>
+          <tr><td>客户发票</td><td>应收账款统驭科目</td><td>主营业务收入 + 销项税</td><td>客户开放项目、收入维度、到期日</td><td>收入确认时点按履约/合同和会计政策设置；本知识图采用开票示例。</td></tr>
+          <tr><td>客户收款</td><td>银行存款 / 收款清算</td><td>应收账款</td><td>客户清账项目、银行流水</td><td>按客户和发票分配；差额进入折扣、手续费或未分配收款。</td></tr>
+          <tr><td>生产领料</td><td>生产订单在制成本</td><td>原材料库存</td><td>生产订单、物料、工序/成本中心</td><td>按实际发料数量 × 估价单价；应支持退料和替代料。</td></tr>
+          <tr><td>工序报工/活动分配</td><td>生产订单成本</td><td>活动分摊 / 成本中心贷记</td><td>生产订单、活动类型、工作中心</td><td>活动数量 × 作业费率；人工和制造费用分开可分析。</td></tr>
+          <tr><td>产成品入库</td><td>产成品库存</td><td>生产订单 / 在制结算</td><td>生产订单、产品、仓库</td><td>标准成本或实际成本计价；两者差额需在结算时处理。</td></tr>
+          <tr><td>盘盈 / 盘亏</td><td>库存 / 盘亏损失</td><td>盘盈收益 / 库存</td><td>物料、仓库、盘点凭证</td><td>必须有原因码、审批阈值和盘点审计记录。</td></tr>
+        </tbody></table></div>
+        <h3 class="subhead">示例：采购收货再转应付</h3>
+        <div class="split"><div><div class="entry"><div class="entry-title">第 1 步 · 仓库收货：10 件 × ¥50 = ¥500</div><div class="dr">借：原材料库存<div><span>资产增加，数量账 +10</span></div></div><div>贷：GR/IR 收货暂估<div><span>先形成待发票结算义务</span></div></div></div></div><div><div class="entry"><div class="entry-title">第 2 步 · 收到供应商发票：¥500</div><div class="dr">借：GR/IR 收货暂估<div><span>冲掉收货暂估</span></div></div><div>贷：应付账款<div><span>生成供应商开放项目和到期日</span></div></div></div></div></div>
+        <div class="note good">分录示意省略进项/销项税、运费、汇率、价格差异、预付款和会计政策差异。生产环境必须按法人、准则、税务及估价配置确定具体科目。</div>
+      </section>
+
+      <section id="cost">
+        <div class="section-head"><div><h2>03 · 成本如何归集</h2><p>成本归集回答“花了多少钱、由谁承担、为什么发生、产品实际成本多少”。FI 保存法定金额，CO 保存管理归属，两者通过同一凭证行及成本对象维度联动。</p></div><span class="section-no">CO · 03</span></div>
+        <div class="grid three">
+          <article class="card accent purple"><h3>直接成本 → 成本对象</h3><p>可以直接辨认对象的成本直接挂到生产订单/内部订单：生产领料、外协加工、专属工装或项目人员成本。</p><span class="tag p">直接归集</span><span class="tag">材料/活动</span></article>
+          <article class="card accent orange"><h3>间接成本 → 成本中心</h3><p>无法直接辨认产品的水电、维修、管理人员、折旧等先归集到责任部门成本中心。</p><span class="tag o">责任中心</span><span class="tag">原始成本要素</span></article>
+          <article class="card accent teal"><h3>分摊 → 受益对象</h3><p>按面积、工时、产量、机器时或比例，把共享费用转给生产成本中心、产品订单或其他受益方。</p><span class="tag t">分配/分摊</span><span class="tag">发送方贷记</span></article>
+        </div>
+        <h3 class="subhead">成本对象、层级和用途</h3>
+        <div class="table-wrap"><table><thead><tr><th>对象</th><th>生命周期</th><th>典型成本</th><th>管理问题</th><th>SAP 常见概念</th></tr></thead><tbody>
+          <tr><td>成本中心</td><td>长期组织责任单元</td><td>部门工资、折旧、维修、公共耗材</td><td>部门预算/实际偏差？谁超支？</td><td>Cost Center / KOSTL</td></tr>
+          <tr><td>内部订单</td><td>临时、跨周期的小项目或专项</td><td>展会、设备改造、研发试制、专项费用</td><td>项目总投入多少？最终结算到哪？</td><td>Internal Order / AUFNR（对象类型相关）</td></tr>
+          <tr><td>生产订单</td><td>一个生产批次或制造任务</td><td>BOM 材料、人工活动、机器费用、间接费</td><td>计划和实际成本多少？WIP/差异多少？</td><td>Production Order / PP-CO</td></tr>
+          <tr><td>产品 / 物料</td><td>库存及销售生命周期</td><td>标准价、实际价、销售成本、存货价值</td><td>单位毛利和存货估价是多少？</td><td>Material Ledger / 估价视图（功能范围依版本）</td></tr>
+          <tr><td>获利段 / 利润中心</td><td>经营责任/市场维度</td><td>收入、销售成本、费用、资产负债指标</td><td>哪个产品线、区域或渠道盈利？</td><td>Profit Center / Profitability Analysis</td></tr>
+        </tbody></table></div>
+        <h3 class="subhead">生产成本构成与订单成本流</h3>
+        <div class="formula">生产订单实际成本 = 实际材料耗用 + 实际作业活动 + 间接费用吸收 + 外协服务 ± 退料/调整<br>订单差异 = 生产订单实际成本 − 已入库产成品价值 − 期末在制品（按选定结算逻辑）</div>
+        <div class="flow"><div class="flow-step"><b>计划订单成本</b><small>BOM 标准用量 × 标准/计划价 + 路线标准工时 × 活动费率 + 间接费</small></div><span class="arrow">→</span><div class="flow-step"><b>发料 / 报工</b><small>真实材料数量、活动数量、费率和过账日期进入订单</small></div><span class="arrow">→</span><div class="flow-step"><b>订单累计实际</b><small>按成本要素、物料、活动类型和成本对象分解</small></div><span class="arrow">→</span><div class="flow-step"><b>完工入库</b><small>贷记订单成本，借记产成品库存</small></div><span class="arrow">→</span><div class="flow-step"><b>WIP / 差异结算</b><small>未完工留 WIP；完工订单将残余差异结算到存货/损益</small></div></div>
+        <h3 class="subhead">成本归集与分摊的控制点</h3>
+        <div class="grid two">
+          <article class="card"><h3>原始成本 vs 次级分摊</h3><p>原始成本来自外部交易（工资、采购、折旧、材料）；内部活动分配/分摊是成本对象之间的转移。需保留原始来源和次级分摊规则，避免把一个成本误算两次。</p></article>
+          <article class="card"><h3>费用分配基础</h3><p>优先使用可解释的因果驱动量：机器小时、人工小时、面积、工单数、工序数量。只按比例分摊容易让产品成本失真；每个发送方周期内应校验分摊比例和金额闭合。</p></article>
+          <article class="card"><h3>标准价与实际价</h3><p>标准成本用于稳定估价、计划和差异分析；实际成本用于解释真实资源耗用。差异应区分价格、数量、效率、产能、汇率和废品来源。</p></article>
+          <article class="card"><h3>成本层级</h3><p>材料成本按 BOM 多层展开；半成品成本向上卷积；制造成本按路线和活动类型归集；销售成本在交货时按存货计价规则结转。</p></article>
+        </div>
+      </section>
+
+      <section id="ar">
+        <div class="section-head"><div><h2>04 · 应收账款与销售回款</h2><p>应收账款（AR）既有总账统驭余额，也有客户逐笔开放项目。发票产生债权，收款凭证减少债权，清账把资金和发票逐笔匹配。</p></div><span class="section-no">AR · 04</span></div>
+        <div class="state"><span>已发货 / 已履约</span><i>→</i><span>客户发票已过账</span><i>→</i><span>应收开放项目 OPEN</span><i>→</i><span>部分清账 PARTIAL</span><i>→</i><span>全部清账 CLEARED</span></div>
+        <div class="grid two" style="margin-top:13px">
+          <article class="card accent teal"><h3>发票过账：产生客户债权</h3><ol><li>核对销售订单、交货、定价、税码、客户付款条件。</li><li>确定收入确认日期、发票金额、币种、到期日和应收统驭科目。</li><li>借记应收账款；贷记主营收入/其他收入及销项税（如适用）。</li><li>建立客户子账开放项目：原始金额、未清金额、到期日、发票引用。</li><li>总账应收控制科目余额与客户子账合计保持一致。</li></ol></article>
+          <article class="card accent"><h3>回款清账：把银行流水分配给发票</h3><ol><li>导入或录入银行收款，识别客户、金额、价值日和银行账户。</li><li>根据汇款附言、发票号、客户和金额建议匹配开放项目。</li><li>确认清账金额，可一笔收款匹配多张发票，也可一张发票分多次收款。</li><li>借记银行存款/收款清算；贷记应收账款。</li><li>剩余金额进未分配收款/预收；差异进折扣、手续费、汇兑或争议处理。</li></ol></article>
+        </div>
+        <div class="entry"><div class="entry-title">示例 · 销售含税前发票 ¥1,000；客户先付 ¥600，后付 ¥400</div><div class="dr">开票借：应收账款 1,000<span>子账建立 OPEN 项目 1,000</span></div><div>开票贷：主营业务收入 1,000<span>实际应用需追加税额与收入科目规则</span></div><div class="dr">首笔收款借：银行存款 600<span>清账后剩余未清 400，状态 PARTIAL</span></div><div>首笔收款贷：应收账款 600<span>再次收款 400 后状态 CLEARED</span></div></div>
+        <div class="grid three">
+          <article class="card"><h3>账龄与催收</h3><p>以到期日计算未到期、逾期 1–30/31–60/61–90/90+ 天；按客户、业务员、争议原因和信用额度分析。收款承诺日期与催收动作需留痕。</p></article>
+          <article class="card"><h3>收款差异</h3><p>短款、汇兑、银行手续费、折扣、扣款争议不可直接抹平。按容差规则自动处理或转人工工作清单。</p></article>
+          <article class="card"><h3>月末核对</h3><p>客户子账合计 = 应收统驭科目余额；核对未分配收款、贷方余额、逾期账龄、发票/贷项通知单期间和银行对账。</p></article>
+        </div>
+      </section>
+
+      <section id="ap">
+        <div class="section-head"><div><h2>05 · 应付账款与采购付款</h2><p>应付账款（AP）从供应商发票形成开放项目。采购收货先记录暂估义务，发票确认最终应付；付款批次和清账管理实际资金流。</p></div><span class="section-no">AP · 05</span></div>
+        <div class="state"><span>采购订单</span><i>→</i><span>收货 GR / 暂估</span><i>→</i><span>发票 IR / 三单匹配</span><i>→</i><span>应付 OPEN</span><i>→</i><span>付款建议</span><i>→</i><span>支付与清账</span></div>
+        <div class="grid two" style="margin-top:13px">
+          <article class="card accent orange"><h3>应付发票登记与校验</h3><ul><li>匹配 PO 数量/价格/币种、收货数量、供应商发票金额和税额。</li><li>数量匹配：已开票数量 ≤ 已收货数量（或政策允许的发票先到容差）。</li><li>价格匹配：订单净价与发票净价差额在容差内；超差入价格差异/冻结发票。</li><li>过账：借 GR/IR、库存/费用、可抵扣税或差异；贷供应商统驭应付。</li><li>创建 AP 开放项目，计算基准日、付款条件、现金折扣窗口和到期日。</li></ul></article>
+          <article class="card accent"><h3>采购付款执行</h3><ol><li>按到期日、付款方式、供应商和可用现金生成付款建议。</li><li>排除冻结发票、争议项、已付款项；检查重复发票和收款方银行资料。</li><li>生成付款批次/付款文件，经审批后送银行或人工付款。</li><li>银行确认后记账：借应付统驭；贷银行存款/银行清算。</li><li>清账供应商开放项目；处理折扣、手续费、部分付款、预付款和付款失败。</li></ol></article>
+        </div>
+        <h3 class="subhead">GR/IR 暂估为什么必要</h3>
+        <p class="dim">仓库可能先收货，供应商发票数天后才到。若等发票到才入库存，库存数量/价值会滞后；若收货直接贷应付又把尚未审核的供应商账款当成最终应付。GR/IR 将“已收货未开票”单独承接，之后由发票清掉暂估并形成真实应付。</p>
+        <div class="grid three">
+          <article class="card"><h3>收货大于发票</h3><p>未开票收货仍留在 GR/IR；按账龄追供应商发票，检查漏票和退货。</p></article>
+          <article class="card"><h3>发票大于收货</h3><p>按政策冻结、暂挂或允许容差；没有匹配的实物/服务验收不应无控制入账。</p></article>
+          <article class="card"><h3>价格不一致</h3><p>差额依存货状态和政策进入库存重估、价格差异、费用或发票冻结；避免全部差异永久残留 GR/IR。</p></article>
+        </div>
+        <div class="note">预付款是特殊路径：先付款时借预付账款、贷银行；后续发票过账后把预付款清到供应商应付。不得把预付款简单当成已清应付发票。</div>
+      </section>
+
+      <section id="procurement">
+        <div class="section-head"><div><h2>06 · 采购执行如何连接财务</h2><p>采购管理从需求、供应商选择和承诺开始；收货影响库存与 GR/IR，发票建立 AP，付款最终影响现金。</p></div><span class="section-no">P2P · 06</span></div>
+        <div class="flow"><div class="flow-step"><b>需求 / MRP 建议</b><small>缺料、补库或服务申请</small></div><span class="arrow">→</span><div class="flow-step"><b>采购申请 PR</b><small>数量、需求日、组织、预算/成本对象</small></div><span class="arrow">→</span><div class="flow-step"><b>询报价 / 采购订单 PO</b><small>供应商、价格、交期、付款条件、税</small></div><span class="arrow">→</span><div class="flow-step"><b>收货 / 服务验收 GR</b><small>实际到货、质量/数量、库存地点</small></div><span class="arrow">→</span><div class="flow-step"><b>发票校验 IR</b><small>PO × GR × Invoice 匹配</small></div><span class="arrow">→</span><div class="flow-step"><b>付款与清账</b><small>付款建议、审批、银行执行、AP 清账</small></div></div>
+        <div class="table-wrap"><table><thead><tr><th>阶段</th><th>业务状态变化</th><th>财务/库存影响</th><th>常见控制</th></tr></thead><tbody>
+          <tr><td>采购申请</td><td>待审批 → 已批准 / 拒绝</td><td>通常不产生总账凭证；可占用预算或承诺额</td><td>需求来源、预算、重复申请、供应商合规</td></tr>
+          <tr><td>采购订单</td><td>已下单 → 部分收货 → 完成/关闭</td><td>多数模式下是承诺额，不是实际应付；可影响采购承诺分析</td><td>审批、价格、供应商、交期、税、交货容差</td></tr>
+          <tr><td>收货</td><td>按行记录实际到货数量、仓库、批次</td><td>借库存/费用，贷 GR/IR；更新数量账与估价价值</td><td>超收容差、重复收货、质量冻结、退货、仓库权限</td></tr>
+          <tr><td>供应商发票</td><td>已校验/冻结/已过账</td><td>清 GR/IR，确认税、价格差异和 AP 开放项目</td><td>重复发票校验、三单匹配、差异容差、发票日期期间</td></tr>
+          <tr><td>付款</td><td>建议 → 审批 → 已支付/失败</td><td>银行减少、AP 清账或预付款变化</td><td>银行账号验证、付款审批、支付文件签名、银行回执</td></tr>
+        </tbody></table></div>
+      </section>
+
+      <section id="sales">
+        <div class="section-head"><div><h2>07 · 销售执行如何连接财务</h2><p>销售订单代表客户需求与价格约定；交货减少库存并结转成本，开票确认应收/收入，回款按客户和发票清账。</p></div><span class="section-no">O2C · 07</span></div>
+        <div class="flow"><div class="flow-step"><b>报价 / 销售订单 SO</b><small>客户、价格、产品、交期、付款条件</small></div><span class="arrow">→</span><div class="flow-step"><b>信用与 ATP</b><small>库存可承诺量、信用额度、需求日期</small></div><span class="arrow">→</span><div class="flow-step"><b>拣配 / 交货</b><small>仓库实际数量、批次、承运信息</small></div><span class="arrow">→</span><div class="flow-step"><b>发货过账 PGI</b><small>库存减少；销售成本确认</small></div><span class="arrow">→</span><div class="flow-step"><b>开票 Billing</b><small>收入、税额、应收开放项</small></div><span class="arrow">→</span><div class="flow-step"><b>收款 / 清账</b><small>银行对账、到账分配、逾期管理</small></div></div>
+        <div class="grid two">
+          <article class="card accent"><h3>交货 / 发货过账</h3><p>拣货数量经仓库确认后，发货过账扣减可用库存并锁定实际成本。典型分录为借销售成本、贷库存商品。未交付部分保留未履约数量。</p><div class="entry"><div class="entry-title">库存账与 FI 价值同步移动</div><div class="dr">借：销售成本<span>按移动平均/标准/实际估价</span></div><div>贷：产成品库存<span>库存数量减少，价值减少</span></div></div></article>
+          <article class="card accent teal"><h3>开票与收入确认</h3><p>计费根据交付/合同/服务进度和收入政策生成发票。典型为借应收，贷收入和税项。销售退货、折让、贷项通知单应以冲销/贷项单表达，不应直接修改原发票。</p><div class="entry"><div class="entry-title">发票假设金额 ¥1,000（示例未含税）</div><div class="dr">借：客户应收 1,000<span>建立客户开放项目</span></div><div>贷：主营收入 1,000<span>实际需按政策拆收入与销项税</span></div></div></article>
+        </div>
+        <div class="note good">库存已出库 ≠ 收入必然已确认。履约、控制权转移、合同和适用会计政策决定收入确认时点。这里把“交货结成本、开票确认收入”作为清晰的教学型分离流程。</div>
+      </section>
+
+      <section id="production">
+        <div class="section-head"><div><h2>08 · 生产订单与成本实际发生</h2><p>生产订单是制造活动的成本容器。物料、作业活动和间接费用分别记入订单，入库和月结再把订单余额转为库存、WIP 或差异。</p></div><span class="section-no">PP / CO · 08</span></div>
+        <div class="step-list">
+          <div class="step"><b>创建生产订单</b><p>选择成品/半成品、数量、工厂、BOM、工艺路线、计划开工/完工日期；系统估算标准材料成本、活动成本和制造费用，形成订单计划成本。</p></div>
+          <div class="step"><b>生产订单释放</b><p>校验物料、能力、工艺和权限；订单从创建转为可执行，触发领料、工序确认和完工入库。</p></div>
+          <div class="step"><b>组件领料</b><p>按 BOM 计划领料或按实际数量发料。原材料库存减少、生产订单成本增加。超耗/替代料记录原因和版本，退料反向冲减订单成本。</p></div>
+          <div class="step"><b>工序报工与活动分配</b><p>报告合格量/废品量、人工/机器小时、确认日期、工作中心和活动类型。活动量 × 作业费率将成本分配给生产订单，成本中心作为发送方。</p></div>
+          <div class="step"><b>完工入库与订单成本贷记</b><p>确认完工量并入库；成品库存增加，生产订单被贷记。入库价值按标准价或实际成本计算，系统保留计划/实际差异。</p></div>
+          <div class="step"><b>结算、关闭和分析</b><p>部分完工订单留 WIP；最终完工/技术完成订单经过 WIP 取消、差异计算和结算。检查订单状态、未清预留、未过账工时和剩余余额后关闭。</p></div>
+        </div>
+        <h3 class="subhead">生产订单生命周期与过账</h3>
+        <div class="state"><span>创建 / 计划成本</span><i>→</i><span>释放</span><i>→</i><span>领料 / 实际材料</span><i>→</i><span>报工 / 活动成本</span><i>→</i><span>完工入库</span><i>→</i><span>WIP / 差异结算</span><i>→</i><span>技术完成 / 关闭</span></div>
+        <div class="table-wrap" style="margin-top:13px"><table><thead><tr><th>生产事件</th><th>借方</th><th>贷方</th><th>生产订单余额影响</th></tr></thead><tbody>
+          <tr><td>原材料领用</td><td>生产订单材料成本</td><td>原材料库存</td><td>订单借方成本增加</td></tr><tr><td>人工/机器活动确认</td><td>生产订单活动成本</td><td>成本中心活动分摊</td><td>订单借方成本增加；成本中心贷记</td></tr><tr><td>制造费用吸收</td><td>生产订单制造费用</td><td>制造费用吸收/次级成本</td><td>订单借方成本增加</td></tr><tr><td>产成品入库</td><td>产成品库存</td><td>生产订单</td><td>订单贷方增加，订单剩余余额下降</td></tr><tr><td>期末在制品</td><td>在制资产/存货</td><td>在制品变动/生产订单</td><td>未完成生产的合规成本保留为 WIP</td></tr><tr><td>完工差异结算</td><td>生产差异/存货/损益</td><td>生产订单</td><td>订单清零或转为可解释的结算余额</td></tr>
+        </tbody></table></div>
+      </section>
+
+      <section id="mrp">
+        <div class="section-head"><div><h2>09 · MRP 如何运行</h2><p>物料需求计划（MRP）根据独立需求、销售订单、生产计划、BOM、库存、已确认供应和提前期，计算每个物料“需要多少、何时需要、由谁供应”。MRP 输出是建议，不等于自动下单或自动记账。</p></div><span class="section-no">MRP · 09</span></div>
+        <div class="flow"><div class="flow-step"><b>需求输入</b><small>预测、销售订单、生产订单、售后备件、安全库存</small></div><span class="arrow">→</span><div class="flow-step"><b>时段化净算</b><small>按日/周 bucket 抵扣库存和已确认供应</small></div><span class="arrow">→</span><div class="flow-step"><b>批量与提前期</b><small>补货策略取整，按生产/采购提前期排程</small></div><span class="arrow">→</span><div class="flow-step"><b>BOM 展开</b><small>计划订单量按组件用量形成相关需求，逐层再净算</small></div><span class="arrow">→</span><div class="flow-step"><b>供应建议</b><small>计划订单、采购申请、调拨建议、异常信息</small></div><span class="arrow">→</span><div class="flow-step"><b>人工/自动转单</b><small>审批后转生产订单或采购订单</small></div></div>
+        <h3 class="subhead">MRP 的核心计算逻辑</h3>
+        <div class="formula"><b>可用量 projected_available(t)</b> = 期初库存 + 到期前已确认收货 − 已预留/其他需求消耗<br><b>净需求 net_requirement(t)</b> = max(0, 毛需求 + 安全库存目标 − projected_available(t))<br><b>计划收货量 planned_receipt</b> = 按批量策略对净需求取整（最小批量 / 固定批量 / 倍数 / 补至最高库存）<br><b>计划下达日期 release_date</b> = 需求日期 − 采购/生产提前期 − 收货处理时间 − 安全时间</div>
+        <div class="grid three" style="margin-top:13px">
+          <article class="card accent"><h3>需求（Demand）</h3><ul><li>独立需求：预测、计划独立需求、备件计划</li><li>相关需求：上层 BOM 爆炸产生的子件需要量</li><li>销售/交货需求：客户订单占用或需求传递</li><li>预留、维修工单、项目需求、调拨需求</li><li>安全库存/再订货点目标</li></ul></article>
+          <article class="card accent teal"><h3>供应（Supply）</h3><ul><li>现有库存：按工厂/库存地点/库存状态</li><li>采购申请、采购订单已确认交货计划</li><li>生产订单/计划订单入库计划</li><li>在途调拨、外协收货、退货预计</li><li>冻结/质检/受限库存是否可用由策略决定</li></ul></article>
+          <article class="card accent orange"><h3>主数据和参数</h3><ul><li>BOM 有效期、替代项、损耗率、反冲标志</li><li>MRP 类型、批量大小、最小/最大量、安全库存</li><li>采购类型：自制/外购/自制外购/调拨</li><li>采购/制造提前期、工厂日历、收货处理时间</li><li>策略组、需求类型、计划时界、固定订单区</li></ul></article>
+        </div>
+        <h3 class="subhead">逐层 BOM 爆炸：数值例子</h3>
+        <div class="table-wrap"><table><thead><tr><th>物料/层级</th><th>毛需求</th><th>库存与供应</th><th>安全/预留</th><th>净需求</th><th>批量后建议</th><th>日期逻辑</th></tr></thead><tbody>
+          <tr><td>成品 FG-A（0 层）</td><td>销售需求 100 件</td><td>现货 15 + 已排产入库 20</td><td>安全库存 10，预留 0</td><td>100 + 10 − 15 − 20 = 75</td><td>固定批量 25 → 75 件</td><td>客户要货日倒排制造提前期 8 个工作日</td></tr>
+          <tr><td>原料 RM-X（1 层）</td><td>BOM：2 个/成品 × 75 = 150 个</td><td>现货 60 + 采购确认 20</td><td>安全 5，其他预留 10</td><td>150 + 5 + 10 − 60 − 20 = 85</td><td>固定采购批量 50 → 100 个</td><td>生产计划开工日倒排采购提前期 10 天</td></tr>
+          <tr><td>包材 PK-1（1 层）</td><td>BOM：1 套/成品 × 75 = 75 套</td><td>现货 30 + 无确认供应</td><td>安全 10，预留 0</td><td>75 + 10 − 30 = 55</td><td>最小量 20、倍数 10 → 60 套</td><td>生产订单组件需求日期向前偏置领料时间</td></tr>
+        </tbody></table></div>
+        <p class="micro">例子仅说明概念；真实净算需要按时间桶滚动，避免把晚于需求日的采购订单算作有效供应。</p>
+        <h3 class="subhead">完整运行步骤（从计划到可执行供应）</h3>
+        <div class="step-list">
+          <div class="step"><b>1. 确定计划范围</b><p>选择工厂、MRP 控制器、物料、计划时界和运行模式；定义是否只重算变更物料，还是全量净算。</p></div>
+          <div class="step"><b>2. 生成需求时间线</b><p>把预测、销售订单、交货计划、生产订单组件预留等按日期分桶；按计划策略决定预测与销售订单如何消耗/冲减，避免双重计算。</p></div>
+          <div class="step"><b>3. 加入供应时间线</b><p>读取可用库存和按日期到货的采购订单、计划订单、生产订单、调拨在途；扣除冻结/检验/质量状态不可用库存。</p></div>
+          <div class="step"><b>4. 执行净需求计算</b><p>逐日期推进 projected available。首次低于安全库存/需求时生成短缺；批量规则把净需求变成可执行建议数量。</p></div>
+          <div class="step"><b>5. 依据批量策略确定建议数量</b><p>将短缺转成最小量、固定量、批量倍数或补到最高库存的供应建议；计划订单数量可能大于净需求。</p></div>
+          <div class="step"><b>6. 按采购/生产提前期排程</b><p>外购按采购处理、供应提前期和收货处理时间定建议下单日；自制按生产提前期/路线工作日历计算开工与完工日期。</p></div>
+          <div class="step"><b>7. 对自制建议逐层 BOM 展开后重新计划组件</b><p>按有效 BOM、损耗率和组件需求偏置生成相关需求；组件进入下一层净算循环。处理替代料、联产品、副产品、虚拟件和循环 BOM 校验。</p></div>
+          <div class="step"><b>8. 输出例外和建议</b><p>建议采购申请、计划订单、调拨；报告提前/延迟、取消/调整现有订单、缺少 BOM、能力过载、过期主数据和不可满足需求。</p></div>
+          <div class="step"><b>9. 转换、审批与重新计划</b><p>计划员检查建议后转换为采购订单/生产订单。订单确认后成为下次 MRP 的已确认供应；需求、供应、BOM 或提前期变化时重新运行。</p></div>
+        </div>
+        <div class="grid two" style="margin-top:13px">
+          <article class="card"><h3>MRP ≠ ATP</h3><p>MRP 解决未来物料供需计划与补货建议；ATP（可承诺量）回答某个客户订单是否能在指定日期承诺。ATP 通常逐订单确认，MRP 面向计划周期和整体供应平衡。</p></article>
+          <article class="card"><h3>MRP ≠ 会计过账</h3><p>MRP 创建的是需求/供应建议，通常不直接形成 FI 凭证。采购收货、发票、生产领料、报工和完工实际发生后才触发库存/财务过账。订单承诺可供管理分析。</p></article>
+        </div>
+        <div class="note bad"><b>当前产品边界：</b>ERP agent v0.3.0 已有 BOM、生产订单、采购订单、库存和成本过账，但尚未实现完整的需求时间线、分层 BOM 时段净算、批量策略、提前期排程、产能排程和 MRP 建议/异常工作台。上面是目标能力蓝图，不应误读为现有程序已提供的 MRP 功能。</div>
+      </section>
+
+      <section id="close">
+        <div class="section-head"><div><h2>10 · 月结、对账和管理分析</h2><p>月结是可重复检查、可审计的结账工作流，不只是“把期间标为关闭”。要先确保子账、库存和总账一致，再把暂估、WIP 和差异结转到正确期间。</p></div><span class="section-no">CLOSE · 10</span></div>
+        <div class="step-list">
+          <div class="step"><b>期间准备与锁定</b><p>确认所有业务单据日期、审批状态和接口任务；提醒用户未完成订单/未开票收货；控制期间开放范围。</p></div>
+          <div class="step"><b>库存截止与估价</b><p>处理未过账收发、盘点差异、负库存、在途/寄售/质检库存；检查数量账与库存总账价值。</p></div>
+          <div class="step"><b>采购 GR/IR 与 AP</b><p>清理长期未匹配收货/发票，计提未到票项目，检查供应商子账与应付统驭科目、预付款和贷方余额。</p></div>
+          <div class="step"><b>销售 AR 与收入</b><p>确认交付和开票完整性，处理未开票交货/合同负债，核对客户子账与应收控制科目，评估坏账与逾期风险。</p></div>
+          <div class="step"><b>成本中心费用分摊</b><p>验证发送方/接收方、分摊基础、周期和比例；先检查可分配金额，再生成可追溯的内部转移凭证。</p></div>
+          <div class="step"><b>生产 WIP 与差异</b><p>对在制订单计算可资本化 WIP；对完工订单清理残余余额，计算数量/价格/效率差异并按政策结算。</p></div>
+          <div class="step"><b>折旧、应计、递延、汇兑等关账调整</b><p>生成调整分录，复核会计估计、税额、外币重估、预提/递延、坏账准备和内部交易抵销（超出当前 MVP）。</p></div>
+          <div class="step"><b>勾稽检查、报表、关闭期间</b><p>检查凭证借贷、事件挂接、总账试算、子账对总账、库存对总账、GR/IR、生产订单清零；全部通过后关闭并打开下一期间。</p></div>
+        </div>
+        <h3 class="subhead">核心勾稽关系</h3>
+        <div class="grid two">
+          <article class="card accent"><h3>总账试算</h3><div class="formula">Σ 所有借方发生额 = Σ 所有贷方发生额<br>每张已过账凭证：借方合计 = 贷方合计</div></article>
+          <article class="card accent teal"><h3>应收/应付统驭</h3><div class="formula">AR 控制科目余额 = 客户子账开放项目净额<br>AP 控制科目余额 = 供应商子账开放项目净额</div></article>
+          <article class="card accent orange"><h3>库存价值</h3><div class="formula">库存明细价值（按估价口径） ≈ 库存总账余额<br>需解释质检/寄售/在途/未过账和舍入差异</div></article>
+          <article class="card accent purple"><h3>生产订单</h3><div class="formula">订单余额 = 实际材料 + 活动 + 间接费 − 入库价值 − 已结算额<br>未完工 → 合理 WIP；已完工 → 已结算或有解释差异</div></article>
+        </div>
+      </section>
+
+      <section id="data">
+        <div class="section-head"><div><h2>11 · 数据知识图谱与追溯路径</h2><p>系统数据模型应支持从运营对象到会计事实的双向导航。以下是逻辑关系，不等于特定厂商的物理表映射。</p></div><span class="section-no">DATA · 11</span></div>
+        <div class="table-wrap"><table><thead><tr><th>起点对象</th><th>关联对象</th><th>关联语义</th><th>可回答的问题</th></tr></thead><tbody>
+          <tr><td>销售订单 / 行</td><td>交货 / 行 → 库存事务 → 销售成本凭证行</td><td>履约和成本结转链</td><td>这张发票的货从哪个仓库出？成本用什么估价？</td></tr>
+          <tr><td>销售订单 / 行</td><td>客户发票 / 行 → AR 开放项目 → 收款清账</td><td>收入和债权链</td><td>订单开了多少票？未清金额多少？到账被分到哪张票？</td></tr>
+          <tr><td>采购订单 / 行</td><td>收货 / 行 → 库存事务 → GR/IR 凭证</td><td>采购到货和估价链</td><td>收了多少？还有多少未收？暂估金额多少？</td></tr>
+          <tr><td>采购订单 / 行</td><td>供应商发票 / 行 → AP 开放项目 → 付款清账</td><td>采购债务和资金链</td><td>发票对应哪些收货？付款何时到期？是否重复付款？</td></tr>
+          <tr><td>生产订单</td><td>BOM/预留 → 领料 → 报工 → 完工入库 → WIP/差异</td><td>成本对象生命周期</td><td>计划与实际成本差在哪里？产品入库价值多少？</td></tr>
+          <tr><td>会计事件</td><td>来源单据 → FI 凭证头/行 → 总账期间余额</td><td>自动过账与汇总</td><td>业务事件为什么产生这张凭证？余额能否逐笔重算？</td></tr>
+          <tr><td>凭证行</td><td>客户/供应商/物料/仓库/成本中心/生产订单/利润中心</td><td>多维会计归属</td><td>这笔费用属于哪个部门/产品/订单/区域？</td></tr>
+        </tbody></table></div>
+        <h3 class="subhead">ERP agent v0.3.0 逻辑表映射</h3>
+        <div class="table-wrap"><table><thead><tr><th>领域对象</th><th>当前实现表</th><th>职责</th><th>追溯字段/约束</th></tr></thead><tbody>
+          <tr><td>会计事件和凭证</td><td><code>accounting_events</code>、<code>vouchers</code>、<code>voucher_lines</code></td><td>来源事件、凭证头与借贷行</td><td>event_type、source_type/source_id、voucher_date、line_no</td></tr>
+          <tr><td>维度和总账汇总</td><td><code>voucher_dimensions</code>、<code>gl_accounts</code>、<code>account_period_balances</code></td><td>成本对象维度、科目属性、期间借贷/期末余额</td><td>account_code + period_code；凭证行为汇总来源</td></tr>
+          <tr><td>采购/应付</td><td><code>purchase_orders</code>、<code>purchase_receipts</code>、<code>purchase_invoices</code>、<code>subledger_items</code></td><td>订单、分批收货、发票、开放应付</td><td>订单行数量、已收/已开票数量、party_type/party_id</td></tr>
+          <tr><td>销售/应收</td><td><code>sales_orders</code>、<code>sales_deliveries</code>、<code>sales_invoices</code>、<code>subledger_items</code></td><td>订单、分批交货、开票和开放应收</td><td>订单行数量、已交付/已开票数量、到期日</td></tr>
+          <tr><td>CO 与生产</td><td><code>cost_centers</code>、<code>internal_orders</code>、<code>work_centers</code>、<code>production_order_costs</code></td><td>成本责任、订单、工作中心费率、计划/实际/WIP/差异</td><td>生产订单 ID、routing ID、费用科目与凭证维度</td></tr>
+          <tr><td>清账和月结</td><td><code>cash_documents</code>、<code>subledger_clearings</code>、<code>period_close_runs</code>、<code>period_close_steps</code></td><td>收付款/核销和可审计关账作业</td><td>开放项余额、清账金额、运行号、步骤结果 JSON</td></tr>
+        </tbody></table></div>
+        <div class="note">实现注意：应收应付统驭控制科目在正式系统中不应允许任意手工直接记账；更合理的控制是只从子账过账，并通过对账作业解释差异。</div>
+      </section>
+
+      <section id="sapmap">
+        <div class="section-head"><div><h2>12 · SAP 概念映射、实现边界与后续路线</h2><p>将本图谱作为学习 SAP FI/CO 的参照框架，不应把教学型 MVP 视作 SAP 的同构实现。不同 SAP 版本、部署模式和配置会影响具体字段、程序与过账时点。</p></div><span class="section-no">SAP · 12</span></div>
+        <div class="table-wrap"><table><thead><tr><th>知识主题</th><th>SAP 常见概念</th><th>学习时应抓住的逻辑</th><th>当前 MVP / 下一步</th></tr></thead><tbody>
+          <tr><td>FI 组织与期间</td><td>Company Code、Ledger、Fiscal Year Variant、Posting Period</td><td>法人/账簿/会计年度决定记账范围、期间和报表口径。</td><td>单组织单账簿、按日期查开放期间；尚无多账簿/替代期间变式。</td></tr>
+          <tr><td>凭证与科目确定</td><td>Journal Entry、Document Type、Account Determination</td><td>来源事件、凭证类型、科目规则、税、货币与会计维度共同决定分录。</td><td>已有事件到科目映射和凭证；规则维度与税务配置仍简化。</td></tr>
+          <tr><td>应收应付</td><td>Business Partner、Open Item、Clearing、Payment Run</td><td>统驭科目与明细客户/供应商的控制关系，付款建议和清账。</td><td>发票开放项目、部分/全额清账；尚无完整自动付款批次与银行接口。</td></tr>
+          <tr><td>物料移动与估价</td><td>Material Document、Movement Type、Valuation Class、GR/IR</td><td>数量移动触发库存价值和科目确定；收货/发票时差由 GR/IR 处理。</td><td>移动平均成本和暂估模型；未实现完整移动类型、税费、批次和 Material Ledger。</td></tr>
+          <tr><td>成本中心会计</td><td>Cost Center、Activity Type、Assessment/Distribution Cycle</td><td>原始成本归集、活动费率、周期发送方/接收方和分摊追溯。</td><td>成本中心、费率、百分比分摊；驱动量周期、分摊循环版本仍需扩展。</td></tr>
+          <tr><td>产品成本与生产订单</td><td>Product Cost by Order、WIP、Variance、Settlement</td><td>计划成本估算、实际成本收集、在制品、差异类别和结算规则。</td><td>已实现简化的实际材料/报工、WIP 和总差异结算；未覆盖完整差异类别与 settlement profile。</td></tr>
+          <tr><td>计划与供应</td><td>MRP Live / Classic MRP、Planned Order、Purchase Requisition、ATP</td><td>需求/供应时间线、净算、BOM 展开、批量、提前期和计划员例外。</td><td>MRP 是目标蓝图；当前尚未开发净算引擎。</td></tr>
+        </tbody></table></div>
+        <h3 class="subhead">产品分阶段路线建议</h3>
+        <div class="grid four">
+          <article class="card accent"><span class="tag b">阶段 1 · 已有 v0.3.0</span><h3>事务级业财闭环</h3><p>库存与凭证同事务，采购/销售分批执行，FI 凭证、应收应付、基本 CO 归集与月结检查。</p></article>
+          <article class="card accent teal"><span class="tag t">阶段 2 · 供应计划</span><h3>需求管理与 MRP</h3><p>需求时间桶、BOM 版本/损耗、供应合并、批量策略、提前期、计划订单/采购建议和异常消息。</p></article>
+          <article class="card accent orange"><span class="tag o">阶段 3 · 运营控制</span><h3>仓储、质量与能力</h3><p>批次/序列号、质量检验、库位拣配、工作中心能力、报工校验、采购和信用审批。</p></article>
+          <article class="card accent purple"><span class="tag p">阶段 4 · 完整 FI/CO</span><h3>法定核算和多维盈利</h3><p>税务、多币种、多账簿、汇兑、固定资产、银行接口、标准成本卷积、差异类别、产品实际成本和获利分析。</p></article>
+        </div>
+        <h3 class="subhead">推荐进一步阅读</h3>
+        <ul class="micro">
+          <li>SAP Help Portal：<a href="https://help.sap.com/docs/SAP_S4HANA_CLOUD/4032610758dc437089f0c28320eec93f/a5787e40787a4b4eb7c8c69d1faeba38.html" target="_blank" rel="noreferrer">Posting Periods</a>，按过账日期确定期间并检查期间开放。</li>
+          <li>SAP Help Portal：<a href="https://help.sap.com/docs/SAP_S4HANA_ON-PREMISE/651d8af3ea974ad1a4d74449122c620e/1352d7531a4d424de10000000a174cb4.html" target="_blank" rel="noreferrer">Product Cost by Order</a>，生产订单成本对象、WIP 与差异的基础概念。</li>
+          <li>SAP Help Portal：<a href="https://help.sap.com/docs/SAP_S4HANA_ON-PREMISE/5e23dc8fe9be4fd496f8ab556667ea05/5c35d85275c8d142e10000000a4450e5.html" target="_blank" rel="noreferrer">Period-End Closing for Production Orders</a>，生产订单期末处理过程。</li>
+          <li>SAP Help Portal：<a href="https://help.sap.com/doc/95adce5314894208e10000000a174cb4/700_SFIN3E%20006/en-US/d5aace5314894208e10000000a174cb4.html" target="_blank" rel="noreferrer">Material Requirements Planning Procedure</a>，净需求、批量、计划日期和 BOM 相关需求的运行顺序。</li>
+          <li>SAP Help Portal：<a href="https://help.sap.com/docs/SAP_ERP/b704a8db767040a08100adc846218964/be5eb6531de6b64ce10000000a174cb4.html" target="_blank" rel="noreferrer">Invoices for Purchase Orders</a>，收货与发票使用 GR/IR 清账、不同到达顺序下的发票校验逻辑。</li>
+        </ul>
+      </section>
+      <footer class="footer">ERP agent · 业财一体化知识图谱 · v0.3.0 · 教学与架构说明文档。业务规则、估价方法、收入确认、税务和法定报表必须按企业适用准则、政策及配置确认。</footer>
+    </div>
+  </main>
+</div>
+<script>
+  const nodes=[...document.querySelectorAll('.graph .node')];
+  const info=document.getElementById('nodeInfo');
+  nodes.forEach(node=>node.addEventListener('click',()=>{nodes.forEach(n=>n.classList.remove('active'));node.classList.add('active');info.textContent=node.dataset.info;}));
+  const mobileGraph=document.getElementById('mobileGraph');
+  nodes.forEach(node=>{const item=document.createElement('details');item.className='mg-node';const summary=document.createElement('summary');summary.append(document.createTextNode(node.querySelector('.title').textContent));const sub=document.createElement('span');sub.className='mg-sub';sub.textContent=node.querySelector('.sub').textContent;summary.append(sub);const description=document.createElement('p');description.textContent=node.dataset.info;item.append(summary,description);mobileGraph.append(item);});
+  document.querySelectorAll('table').forEach(table=>{const labels=[...table.querySelectorAll('thead th')].map(th=>th.textContent.trim());table.querySelectorAll('tbody tr').forEach(row=>[...row.children].forEach((cell,index)=>cell.dataset.label=labels[index]||'信息'));});
+  const navLinks=[...document.querySelectorAll('#nav a')];
+  const sections=navLinks.map(a=>document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entry.isIntersecting){navLinks.forEach(a=>a.classList.toggle('active',a.getAttribute('href')==='#'+entry.target.id));}}),{rootMargin:'-15% 0px -72% 0px'});
+  sections.forEach(section=>observer.observe(section));
+  const search=document.getElementById('search'), result=document.getElementById('searchResult');
+  function doSearch(){document.querySelectorAll('.match').forEach(el=>el.classList.remove('match'));const q=search.value.trim().toLowerCase();if(!q){result.textContent='';return;}let count=0;document.querySelectorAll('section .card,section .step,section .table-wrap,section .note,section .formula,.mg-node').forEach(el=>{if(el.textContent.toLowerCase().includes(q)){el.classList.add('match');count++;}});result.textContent=`匹配 ${count} 个内容块`;document.querySelector('.match')?.scrollIntoView({behavior:'smooth',block:'center'});}
+  search.addEventListener('keydown',e=>{if(e.key==='Enter')doSearch();});
+  search.addEventListener('input',()=>{if(!search.value){document.querySelectorAll('.match').forEach(el=>el.classList.remove('match'));result.textContent='';}});
+  document.getElementById('clearSearch').addEventListener('click',()=>{search.value='';document.querySelectorAll('.match').forEach(el=>el.classList.remove('match'));result.textContent='';search.focus();});
+</script>
+</body>
+</html>

@@ -7,3 +7,5 @@ data/*.db-shm
 data/*.db-wal
 .env
 npm-debug.log*
+
+.workbuddy/

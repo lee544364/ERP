@@ -2,6 +2,7 @@ import { db } from './db.js';
 import { fail } from './errors.js';
 import { utcNow, utcDate, documentNo, moneyCents, numericSourceId, postJournal } from './accounting.js';
 import { applyInventory } from './inventory.js';
+import { createInspectionLot } from './quality.js';
 
 const rows = async (tx, sql, parameters = []) => (await tx.query(sql, parameters)).rows;
 
@@ -26,7 +27,7 @@ export const listMasters = async (name) => {
 
 export async function createMaster(name, input) {
   const now = utcNow();
-  if (name === 'items') return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), now, now]);
+  if (name === 'items') return insertMaster('items', ['code', 'name', 'item_type', 'unit', 'standard_cost_cents', 'procurement_type', 'lead_time_days', 'safety_stock', 'min_order_qty', 'order_multiple', 'fixed_order_qty', 'max_order_qty', 'inspection_required', 'created_at', 'updated_at'], [input.code, input.name, input.itemType, input.unit, moneyCents(input.standardCost), input.procurementType ?? 'PURCHASE', input.leadTimeDays ?? 0, input.safetyStock ?? 0, input.minOrderQty ?? 0, input.orderMultiple ?? 0, input.fixedOrderQty ?? 0, input.maxOrderQty ?? 0, input.inspectionRequired ? 1 : 0, now, now]);
   if (name === 'customers') return insertMaster('customers', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
   if (name === 'suppliers') return insertMaster('suppliers', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
   if (name === 'warehouses') return insertMaster('warehouses', ['code', 'name', 'created_at', 'updated_at'], [input.code, input.name, now, now]);
@@ -35,10 +36,14 @@ export async function createMaster(name, input) {
       const output = await rows(tx, 'SELECT id, item_type FROM items WHERE id=? AND active_flag=1', [input.outputItemId]);
       if (!output.length || output[0].item_type === 'RAW') fail(400, 'INVALID_BOM_OUTPUT', 'BOM 产出物料必须是产成品或半成品');
       const componentIds = new Set(input.lines.map((line) => line.itemId));
+      if (componentIds.size !== input.lines.length) fail(400, 'DUPLICATE_BOM_COMPONENT', '同一组件物料不能重复出现在 BOM 中');
       if (componentIds.has(input.outputItemId)) fail(400, 'BOM_CYCLE', 'BOM 不能包含自身');
       for (const itemId of componentIds) {
         const found = await rows(tx, 'SELECT id FROM items WHERE id=? AND active_flag=1', [itemId]);
         if (!found.length) fail(400, 'ITEM_NOT_FOUND', `物料 ${itemId} 不存在或已停用`);
+      }
+      for (const itemId of componentIds) {
+        if (await bomReaches(tx, itemId, input.outputItemId, new Set())) fail(400, 'BOM_CYCLE', 'BOM 不能形成循环引用');
       }
       const bom = await tx.query('INSERT INTO bills_of_material (code, output_item_id, active_flag, created_at, updated_at) VALUES (?, ?, 1, ?, ?)', [input.code, input.outputItemId, now, now]);
       for (const line of input.lines) await tx.query('INSERT INTO bill_of_material_lines (bom_id, component_item_id, quantity_per_unit, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', [bom.insertId, line.itemId, line.quantityPerUnit, now, now]);
@@ -46,6 +51,18 @@ export async function createMaster(name, input) {
     });
   }
   fail(404, 'RESOURCE_NOT_FOUND', '主数据类型不存在');
+}
+
+async function bomReaches(tx, fromItemId, targetItemId, visited) {
+  if (visited.has(fromItemId)) return false;
+  visited.add(fromItemId);
+  const lines = await rows(tx, `SELECT bl.component_item_id FROM bills_of_material b JOIN bill_of_material_lines bl ON bl.bom_id=b.id WHERE b.output_item_id=? AND b.active_flag=1`, [fromItemId]);
+  for (const line of lines) {
+    const componentId = Number(line.component_item_id);
+    if (componentId === targetItemId) return true;
+    if (await bomReaches(tx, componentId, targetItemId, visited)) return true;
+  }
+  return false;
 }
 
 async function assertRefs(tx, table, id, name) {
@@ -68,7 +85,7 @@ export async function createPurchaseOrder(input) {
     await assertOrderItems(tx, input.lines, ['RAW', 'SEMI', 'FINISHED']);
     const now = utcNow();
     const orderNo = documentNo('PO');
-    const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', input.orderDate ?? utcDate(), now, now]);
+    const order = await tx.query('INSERT INTO purchase_orders (order_no, supplier_id, warehouse_id, status, order_date, expected_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [orderNo, input.supplierId, input.warehouseId, 'OPEN', input.orderDate ?? utcDate(), input.expectedDate ?? null, now, now]);
     for (const line of input.lines) await tx.query('INSERT INTO purchase_order_lines (order_id, item_id, ordered_quantity, received_quantity, unit_price_cents, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)', [order.insertId, line.itemId, line.quantity, moneyCents(line.unitPrice), now, now]);
     return order.insertId;
   });
@@ -87,25 +104,26 @@ export async function createSalesOrder(input) {
   });
 }
 
+export async function createProductionOrderInTx(tx, input) {
+  await assertRefs(tx, 'warehouses', input.warehouseId, 'warehouse');
+  const boms = await rows(tx, 'SELECT id FROM bills_of_material WHERE output_item_id=? AND active_flag=1 ORDER BY id DESC LIMIT 1', [input.outputItemId]);
+  if (!boms.length) fail(400, 'BOM_NOT_FOUND', '该产成品尚未配置有效 BOM');
+  const components = await rows(tx, `SELECT bl.component_item_id, bl.quantity_per_unit, COALESCE(ib.average_cost_cents, i.standard_cost_cents) AS unit_cost_cents
+    FROM bill_of_material_lines bl JOIN items i ON i.id=bl.component_item_id LEFT JOIN inventory_balances ib ON ib.item_id=i.id AND ib.warehouse_id=? WHERE bl.bom_id=?`, [input.warehouseId, boms[0].id]);
+  const route = await rows(tx, `SELECT pr.id, pr.standard_minutes_per_unit, wc.labor_rate_cents_per_hour, wc.overhead_rate_cents_per_hour
+    FROM product_routings pr JOIN work_centers wc ON wc.id=pr.work_center_id WHERE pr.output_item_id=? AND pr.active_flag=1 AND wc.active_flag=1`, [input.outputItemId]);
+  const plannedMaterial = components.reduce((sum, part) => sum + Math.round(Number(part.quantity_per_unit) * input.quantity * Number(part.unit_cost_cents ?? 0)), 0);
+  const plannedLabor = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.labor_rate_cents_per_hour), 0));
+  const plannedOverhead = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.overhead_rate_cents_per_hour), 0));
+  const now = utcNow();
+  const orderNo = documentNo('MO');
+  const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, due_date, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), input.dueDate ?? null, now, now]);
+  await tx.query('INSERT INTO production_order_costs (production_order_id, planned_material_cents, planned_labor_cents, planned_overhead_cents, updated_at) VALUES (?, ?, ?, ?, ?)', [order.insertId, plannedMaterial, plannedLabor, plannedOverhead, now]);
+  return order.insertId;
+}
+
 export async function createProductionOrder(input) {
-  return db.transaction(async (tx) => {
-    await assertRefs(tx, 'warehouses', input.warehouseId, 'warehouse');
-    const boms = await rows(tx, 'SELECT id FROM bills_of_material WHERE output_item_id=? AND active_flag=1 ORDER BY id DESC LIMIT 1', [input.outputItemId]);
-    if (!boms.length) fail(400, 'BOM_NOT_FOUND', '该产成品尚未配置有效 BOM');
-    const components = await rows(tx, `SELECT bl.component_item_id, bl.quantity_per_unit, COALESCE(ib.average_cost_cents, i.standard_cost_cents) AS unit_cost_cents
-      FROM bill_of_material_lines bl JOIN items i ON i.id=bl.component_item_id LEFT JOIN inventory_balances ib ON ib.item_id=i.id AND ib.warehouse_id=? WHERE bl.bom_id=?`, [input.warehouseId, boms[0].id]);
-    const route = await rows(tx, `SELECT pr.id, pr.standard_minutes_per_unit, wc.labor_rate_cents_per_hour, wc.overhead_rate_cents_per_hour
-      FROM product_routings pr JOIN work_centers wc ON wc.id=pr.work_center_id WHERE pr.output_item_id=? AND pr.active_flag=1 AND wc.active_flag=1`, [input.outputItemId]);
-    const plannedMaterial = components.reduce((sum, part) => sum + Math.round(Number(part.quantity_per_unit) * input.quantity * Number(part.unit_cost_cents ?? 0)), 0);
-    const plannedMinutes = route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity, 0);
-    const plannedLabor = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.labor_rate_cents_per_hour), 0));
-    const plannedOverhead = Math.round(route.reduce((sum, operation) => sum + Number(operation.standard_minutes_per_unit) * input.quantity / 60 * Number(operation.overhead_rate_cents_per_hour), 0));
-    const now = utcNow();
-    const orderNo = documentNo('MO');
-    const order = await tx.query('INSERT INTO production_orders (order_no, output_item_id, warehouse_id, planned_quantity, issued_quantity, issued_cost_cents, completed_quantity, status, order_date, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)', [orderNo, input.outputItemId, input.warehouseId, input.quantity, 'OPEN', input.orderDate ?? utcDate(), now, now]);
-    await tx.query('INSERT INTO production_order_costs (production_order_id, planned_material_cents, planned_labor_cents, planned_overhead_cents, updated_at) VALUES (?, ?, ?, ?, ?)', [order.insertId, plannedMaterial, plannedLabor, plannedOverhead, now]);
-    return order.insertId;
-  });
+  return db.transaction((tx) => createProductionOrderInTx(tx, input));
 }
 
 export async function receivePurchaseOrder(orderId, requestedLines = null) {
@@ -123,6 +141,7 @@ export async function receivePurchaseOrder(orderId, requestedLines = null) {
     const now = utcNow();
     const receipt = await tx.query('INSERT INTO purchase_receipts (receipt_no, purchase_order_id, warehouse_id, receipt_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [receiptNo, orderId, order.warehouse_id, utcDate(), 'POSTED', now, now]);
     let total = 0;
+    const inspectionLots = [];
     for (const requested of quantities) {
       const line = lineById.get(Number(requested.lineId));
       if (!line) fail(400, 'PURCHASE_LINE_NOT_FOUND', `采购订单 ${order.order_no} 不包含行 ${requested.lineId}`);
@@ -131,14 +150,20 @@ export async function receivePurchaseOrder(orderId, requestedLines = null) {
       if (received > outstanding + 0.0001) fail(409, 'RECEIPT_OVER_ORDER', `物料 ${line.item_id} 收货数量超过订单未收数量`);
       const amount = Math.round(received * Number(line.unit_price_cents));
       const receiptLine = await tx.query('INSERT INTO purchase_receipt_lines (receipt_id, purchase_order_line_id, item_id, received_quantity, unit_cost_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)', [receipt.insertId, line.id, line.item_id, received, line.unit_price_cents, now]);
-      await applyInventory(tx, { eventType: 'PURCHASE_RECEIPT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: received, unitCostCents: Number(line.unit_price_cents), sourceType: 'PURCHASE_LINE', sourceId: receiptLine.insertId, journalEventType: 'PURCHASE_RECEIPT', summary: `采购收货 ${order.order_no}` });
+      const itemRows = await rows(tx, 'SELECT id, inspection_required FROM items WHERE id=?', [line.item_id]);
+      const requiresInspection = Number(itemRows[0]?.inspection_required ?? 0) === 1;
+      if (requiresInspection) {
+        const lot = await createInspectionLot(tx, { itemId: line.item_id, warehouseId: order.warehouse_id, quantity: received, sourceType: 'PURCHASE_RECEIPT_LINE', sourceId: receiptLine.insertId });
+        inspectionLots.push({ lotId: lot.id, lotNo: lot.lotNo, itemId: Number(line.item_id) });
+      }
+      await applyInventory(tx, { eventType: 'PURCHASE_RECEIPT', itemId: line.item_id, warehouseId: order.warehouse_id, quantityDelta: received, unitCostCents: Number(line.unit_price_cents), stockStatus: requiresInspection ? 'QUALITY' : 'UNRESTRICTED', sourceType: 'PURCHASE_LINE', sourceId: receiptLine.insertId, journalEventType: 'PURCHASE_RECEIPT', summary: `采购收货 ${order.order_no}` });
       await tx.query('UPDATE purchase_order_lines SET received_quantity=received_quantity+?, updated_at=? WHERE id=?', [received, now, line.id]);
       total += amount;
     }
     const updatedLines = await rows(tx, 'SELECT ordered_quantity, received_quantity FROM purchase_order_lines WHERE order_id=?', [orderId]);
     const completed = updatedLines.every((line) => Number(line.received_quantity) >= Number(line.ordered_quantity) - 0.0001);
     await tx.query('UPDATE purchase_orders SET status=?, updated_at=? WHERE id=?', [completed ? 'COMPLETED' : 'PARTIAL', now, orderId]);
-    return { orderNo: order.order_no, receiptNo, amountCents: total, status: completed ? 'COMPLETED' : 'PARTIAL' };
+    return { orderNo: order.order_no, receiptNo, amountCents: total, status: completed ? 'COMPLETED' : 'PARTIAL', inspectionLots };
   });
 }
 
@@ -316,16 +341,22 @@ export async function completeProductionOrder(orderId) {
     if (order.status !== 'IN_PROGRESS') fail(409, 'ORDER_NOT_EXECUTABLE', '生产订单必须先完成领料');
     const costRows = await rows(tx, 'SELECT * FROM production_order_costs WHERE production_order_id=?', [orderId]);
     const costs = costRows[0];
-    const outputItem = await rows(tx, 'SELECT standard_cost_cents FROM items WHERE id=?', [order.output_item_id]);
+    const outputItem = await rows(tx, 'SELECT standard_cost_cents, inspection_required FROM items WHERE id=?', [order.output_item_id]);
     const plannedUnitCost = Number(outputItem[0]?.standard_cost_cents ?? 0);
+    const requiresInspection = Number(outputItem[0]?.inspection_required ?? 0) === 1;
     const actualCost = Number(costs.actual_material_cents) + Number(costs.actual_labor_cents) + Number(costs.actual_overhead_cents);
     const receiptValue = plannedUnitCost > 0 ? Math.round(plannedUnitCost * Number(order.planned_quantity)) : actualCost;
     const outputUnitCost = order.planned_quantity > 0 ? Math.round(receiptValue / Number(order.planned_quantity)) : 0;
     const prodDimension = [{ type: 'PRODUCTION_ORDER', id: orderId, code: order.order_no, name: `生产订单 ${order.order_no}` }];
-    await applyInventory(tx, { eventType: 'PRODUCTION_RECEIPT', itemId: order.output_item_id, warehouseId: order.warehouse_id, quantityDelta: Number(order.planned_quantity), unitCostCents: outputUnitCost, sourceType: 'PRODUCTION_ORDER', sourceId: orderId, journalEventType: 'PRODUCTION_RECEIPT', journalAmountCents: receiptValue, summary: `生产完工入库 ${order.order_no}`, dimensions: prodDimension });
+    await applyInventory(tx, { eventType: 'PRODUCTION_RECEIPT', itemId: order.output_item_id, warehouseId: order.warehouse_id, quantityDelta: Number(order.planned_quantity), unitCostCents: outputUnitCost, stockStatus: requiresInspection ? 'QUALITY' : 'UNRESTRICTED', sourceType: 'PRODUCTION_ORDER', sourceId: orderId, journalEventType: 'PRODUCTION_RECEIPT', journalAmountCents: receiptValue, summary: `生产完工入库 ${order.order_no}`, dimensions: prodDimension });
+    let inspectionLot = null;
+    if (requiresInspection) {
+      const lot = await createInspectionLot(tx, { itemId: order.output_item_id, warehouseId: order.warehouse_id, quantity: Number(order.planned_quantity), sourceType: 'PRODUCTION_ORDER', sourceId: orderId });
+      inspectionLot = { lotId: lot.id, lotNo: lot.lotNo, itemId: Number(order.output_item_id) };
+    }
     await tx.query('UPDATE production_orders SET completed_quantity=planned_quantity, status=?, updated_at=? WHERE id=?', ['COMPLETED', utcNow(), orderId]);
     await tx.query('UPDATE production_order_costs SET receipt_value_cents=?, updated_at=? WHERE production_order_id=?', [receiptValue, utcNow(), orderId]);
-    return { orderNo: order.order_no, producedQuantity: Number(order.planned_quantity), completedCostCents: actualCost, standardReceiptValueCents: receiptValue, varianceCents: actualCost - receiptValue };
+    return { orderNo: order.order_no, producedQuantity: Number(order.planned_quantity), completedCostCents: actualCost, standardReceiptValueCents: receiptValue, varianceCents: actualCost - receiptValue, inspectionLot };
   });
 }
 
