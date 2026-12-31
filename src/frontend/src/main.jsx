@@ -19,12 +19,19 @@ const api = async (path, options = {}) => {
   return result.data;
 };
 
-const navItems = [
-  ['dashboard', '总览'], ['masters', '主数据'], ['purchase', '采购订单'], ['purchasing', '采购协同'],
-  ['sales', '销售订单'], ['salesops', '履约与回款'], ['production', '生产订单'], ['quality', '质量管理'],
-  ['mrp', '计划 / MRP'], ['procurement', '采购申请'], ['inventory', '库存'], ['finance', 'FI / CO 月结'], ['vouchers', '财务凭证'],
-  ['warehouse', '仓储执行'], ['shopfloor', '生产现场'], ['mrpdeep', 'MRP 深化'], ['financedeep', '财务深化'], ['financeadv', '财务深化 II'], ['opsadv', '业财深化 II'], ['v08', '深化 III'], ['v081', '深化 IV'], ['platform', '平台治理'],
+const navGroups = [
+  { label: '工作台', items: [['dashboard', '经营总览']] },
+  { label: '基础资料', items: [['masters', '主数据']] },
+  { label: '采购管理', items: [['procurement', '采购申请'], ['purchase', '采购订单'], ['purchasing', '发票、询报价与合同'], ['ops-returns', '退供应商与采购红冲']] },
+  { label: '销售管理', items: [['sales', '销售订单'], ['salesops', '销售履约与回款']] },
+  { label: '生产管理', items: [['production', '生产订单'], ['shopfloor', '生产现场'], ['ops-production', '生产排程与委外'], ['v08-ops', '排程、发运与外协结算'], ['v081-production', '换型与委外计价']] },
+  { label: '质量管理', items: [['quality', '来料、完工检验与 CAPA'], ['v081-quality', '供应商质量与索赔']] },
+  { label: '仓储管理', items: [['inventory', '库存台账'], ['warehouse', '库位与仓储作业'], ['ops-packing', '包装与发运'], ['v081-warehouse', '装车计划与物流跟踪']] },
+  { label: '计划管理', items: [['mrp', '物料需求计划'], ['mrpdeep', '预测、产能与计划策略'], ['ops-sources', '多来源调拨'], ['v08-mrp', '计划模拟与方案对比'], ['v081-mrp', '运输计划与预测分析']] },
+  { label: '财务管理', items: [['finance', '总账、成本与月结'], ['vouchers', '会计凭证'], ['financedeep', '资金、税务与固定资产'], ['financeadv', '财务报表与多账簿'], ['v08-finance', '资产估值与税费处理'], ['v081-finance', '外币折算与合并报表']] },
+  { label: '平台治理', items: [['platform', '权限、审批与组织'], ['v08-platform', '审批策略与组织范围'], ['v081-platform', '字段权限与审计治理']] },
 ];
+const navItems = navGroups.flatMap((group) => group.items);
 const qualityStatusLabels = { RESULTS_PENDING: '待录入结果', UD_PENDING: '待使用决策', ACCEPTED: '已接受', REJECTED: '已拒收', SCRAPPED: '已报废' };
 const creditStatusLabels = { OK: '正常', HOLD: '信用冻结', RELEASED: '已放行' };
 const approvalStatusLabels = { PENDING: '待审批', APPROVED: '已审批', REJECTED: '已驳回' };
@@ -49,15 +56,21 @@ function App() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [token, setToken] = useState(readToken);
+  const [expandedGroups, setExpandedGroups] = useState(() => new Set(['工作台', '基础资料']));
 
   const refresh = async () => {
     setLoading(true);
     setError('');
     try {
-      const [dashboard, items, customers, suppliers, warehouses, boms, purchase, sales, production, inventory, vouchers, status, itemTypes] = await Promise.all([
+      const results = await Promise.allSettled([
         api('/dashboard'), api('/masters/items'), api('/masters/customers'), api('/masters/suppliers'), api('/masters/warehouses'), api('/masters/boms'),
         api('/orders/purchase'), api('/orders/sales'), api('/orders/production'), api('/inventory'), api('/vouchers'), api('/dictionaries/document_status'), api('/dictionaries/item_type'),
       ]);
+      if (results[0].status === 'rejected') throw results[0].reason;
+      const value = (index, fallback = []) => results[index].status === 'fulfilled' ? results[index].value : fallback;
+      const [dashboard, items, customers, suppliers, warehouses, boms, purchase, sales, production, inventory, vouchers, status, itemTypes] = [
+        value(0, {}), value(1), value(2), value(3), value(4), value(5), value(6), value(7), value(8), value(9, {}), value(10), value(11), value(12),
+      ];
       setData({ dashboard, items, customers, suppliers, warehouses, boms, purchase, sales, production, inventory, vouchers });
       setDicts({ status: Object.fromEntries(status.map((item) => [item.code, item.name])), itemType: Object.fromEntries(itemTypes.map((item) => [item.code, item.name])) });
     } catch (cause) {
@@ -69,6 +82,8 @@ function App() {
 
   useEffect(() => { if (token) refresh(); }, [token]);
   const currentLabel = useMemo(() => navItems.find(([key]) => key === page)?.[1] ?? '总览', [page]);
+  const currentGroup = useMemo(() => navGroups.find((group) => group.items.some(([key]) => key === page))?.label ?? '工作台', [page]);
+  useEffect(() => { setExpandedGroups((previous) => new Set([...previous, currentGroup])); }, [currentGroup]);
 
   const run = async (action, success) => {
     setError(''); setNotice('');
@@ -85,8 +100,15 @@ function App() {
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark">E</span><span>ERP agent<small>业财一体化工作台</small></span></div>
-      <div className="nav-label">工作空间</div>
-      <nav>{navItems.map(([key, label]) => <button key={key} className={`nav-link ${page === key ? 'active' : ''}`} onClick={() => setPage(key)}><span className="nav-dot">{label.slice(0, 1)}</span>{label}</button>)}</nav>
+      <div className="nav-label">业务模块</div>
+      <nav>{navGroups.map((group) => <section className="nav-section" key={group.label}>
+        <button className="nav-section-head" aria-expanded={expandedGroups.has(group.label)} onClick={() => setExpandedGroups((previous) => {
+          const next = new Set(previous);
+          if (next.has(group.label)) next.delete(group.label); else next.add(group.label);
+          return next;
+        })}><span>{group.label}</span><span className="nav-chevron">{expandedGroups.has(group.label) ? '−' : '+'}</span></button>
+        {expandedGroups.has(group.label) && <div className="nav-section-items">{group.items.map(([key, label]) => <button key={key} className={`nav-link ${page === key ? 'active' : ''}`} onClick={() => setPage(key)}><span className="nav-dot">{label.slice(0, 1)}</span>{label}</button>)}</div>}
+      </section>)}</nav>
       <div className="sidebar-foot"><span className="status-led" />本地演示环境</div>
     </aside>
     <main className="main-area">
@@ -113,9 +135,9 @@ function App() {
         {page === 'mrpdeep' && <MrpDeepPage data={data} run={run} />}
         {page === 'financedeep' && <FinanceDeepPage data={data} run={run} />}
         {page === 'financeadv' && <FinanceAdvancedPage data={data} run={run} />}
-        {page === 'opsadv' && <OperationsAdvancedPage data={data} run={run} />}
-        {page === 'v08' && <Deepening3Page data={data} dicts={dicts} run={run} />}
-        {page === 'v081' && <Deepening4Page data={data} dicts={dicts} run={run} />}
+        {['ops-production', 'ops-packing', 'ops-sources', 'ops-returns'].includes(page) && <OperationsAdvancedPage key={page} data={data} run={run} singleTab initialTab={{ 'ops-production': 'production', 'ops-packing': 'packing', 'ops-sources': 'sources', 'ops-returns': 'returns' }[page]} />}
+        {['v08-finance', 'v08-ops', 'v08-mrp', 'v08-platform'].includes(page) && <Deepening3Page key={page} data={data} dicts={dicts} run={run} singleTab initialTab={{ 'v08-finance': 'finance', 'v08-ops': 'ops', 'v08-mrp': 'mrp', 'v08-platform': 'platform' }[page]} />}
+        {['v081-warehouse', 'v081-production', 'v081-finance', 'v081-platform', 'v081-quality', 'v081-mrp'].includes(page) && <Deepening4Page key={page} data={data} dicts={dicts} run={run} singleTab initialTab={{ 'v081-warehouse': 'warehouse', 'v081-production': 'production', 'v081-finance': 'finance', 'v081-platform': 'platform', 'v081-quality': 'quality', 'v081-mrp': 'mrp' }[page]} />}
         {page === 'platform' && <PlatformPage run={run} />}
       </div>
       <footer className="page-footer">ERP agent · MVP <span>业务执行即刻入账，单据和凭证双向可查</span></footer>
@@ -1846,7 +1868,7 @@ function FinanceDeepPage({ data, run }) {
   const supplierOptions = (data.suppliers ?? []).map((row) => [row.id, `${row.code} · ${row.name}`]);
   const tabs = [['currency', '币种与汇率'], ['tax', '税码与税务'], ['payment', '付款建议'], ['bank', '银行对账'], ['assets', '固定资产'], ['reports', '法定报表'], ['adjust', '期间调整 / 自动核销']];
   return <>
-    <SectionTitle title="财务深化" description="多币种、税务、付款建议与银行文件、银行流水匹配、固定资产、法定报表与期间调整"><span className="counter-chip">{data.dashboard?.period?.period_code ?? '—'}</span></SectionTitle>
+    <SectionTitle title="资金、税务与固定资产" description="外币与汇率、税务处理、付款建议、银行对账、固定资产和期间调整"><span className="counter-chip">{data.dashboard?.period?.period_code ?? '—'}</span></SectionTitle>
     {loadError && <div className="alert error">{loadError}</div>}
     <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>
     {tab === 'currency' && <div className="workspace-grid">
@@ -2293,7 +2315,7 @@ function FinanceAdvancedPage({ data, run }) {
   </div>;
   const tabs = [['reports', '现金流量 / 权益 / 纳税申报'], ['fx', '外币期末重估'], ['ledger', '平行账簿规则']];
   return <>
-    <SectionTitle title="财务深化 II" description="现金流量表、所有者权益变动表、增值税申报汇总、外币期末重估与平行账簿自动折算规则"><span className="counter-chip">{data.dashboard?.period?.period_code ?? '—'}</span></SectionTitle>
+    <SectionTitle title="财务报表与多账簿" description="现金流量表、所有者权益变动、纳税申报汇总、外币重估与平行账簿"><span className="counter-chip">{data.dashboard?.period?.period_code ?? '—'}</span></SectionTitle>
     {loadError && <div className="alert error">{loadError}</div>}
     <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>
     {tab === 'reports' && <>
@@ -2380,8 +2402,8 @@ function FinanceAdvancedPage({ data, run }) {
   </>;
 }
 
-function OperationsAdvancedPage({ data, run }) {
-  const [tab, setTab] = useState('production');
+function OperationsAdvancedPage({ data, run, initialTab = 'production', singleTab = false }) {
+  const [tab, setTab] = useState(initialTab);
   const [loadError, setLoadError] = useState('');
   const [subOrders, setSubOrders] = useState([]);
   const [scheduleResult, setScheduleResult] = useState(null);
@@ -2399,13 +2421,17 @@ function OperationsAdvancedPage({ data, run }) {
   const load = async () => {
     try {
       const [subRows, packRows, sourceRows, returnRows, reversalRows, invoiceRows] = await Promise.all([
-        api('/production/subcontract-orders'), api('/warehouse/packages'), api('/mrp/item-sources'),
-        api('/quality/supplier-returns'), api('/quality/purchase-invoice-reversals'), api('/purchasing/invoices'),
+        tab === 'production' ? api('/production/subcontract-orders') : Promise.resolve([]),
+        tab === 'packing' ? api('/warehouse/packages') : Promise.resolve([]),
+        tab === 'sources' ? api('/mrp/item-sources') : Promise.resolve([]),
+        tab === 'returns' ? api('/quality/supplier-returns') : Promise.resolve([]),
+        tab === 'returns' ? api('/quality/purchase-invoice-reversals') : Promise.resolve([]),
+        tab === 'returns' ? api('/purchasing/invoices') : Promise.resolve([]),
       ]);
       setSubOrders(subRows); setPackages(packRows); setSources(sourceRows); setReturns(returnRows); setReversals(reversalRows); setInvoices(invoiceRows); setLoadError('');
     } catch (cause) { setLoadError(cause.message); }
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [tab]);
   const submit = async (action, message) => { await run(action, message); await load(); };
   const reverseReturn = (record) => {
     if (!record.purchase_invoice_id) { setLoadError('红冲需要退供应商单关联采购发票，请重新登记退货并选择关联发票'); return; }
@@ -2443,9 +2469,9 @@ function OperationsAdvancedPage({ data, run }) {
   const salesOrders = (data.sales ?? []).filter((order) => ['OPEN', 'PARTIAL'].includes(order.status));
   const tabs = [['production', '生产排程与外协'], ['packing', '包装发运'], ['sources', '多来源调拨'], ['returns', '退供应商与红冲']];
   return <>
-    <SectionTitle title="业财深化 II" description="工序有限产能排程、外协发料 / 收货、包装发运、多来源调拨与退供应商换货红冲" />
+    <SectionTitle title={{ production: '生产排程与委外', packing: '包装与发运', sources: '多来源调拨', returns: '退供应商与采购红冲' }[tab] ?? '生产与供应链执行'} description="按业务模块进入工序排程、包装发运、调拨来源或供应商退货处理" />
     {loadError && <div className="alert error">{loadError}</div>}
-    <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>
+    {!singleTab && <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>}
     {tab === 'production' && <>
       <div className="workspace-grid">
         <section className="panel form-panel">
@@ -2591,8 +2617,8 @@ function OperationsAdvancedPage({ data, run }) {
   </>;
 }
 
-function Deepening3Page({ data, run }) {
-  const [tab, setTab] = useState('finance');
+function Deepening3Page({ data, run, initialTab = 'finance', singleTab = false }) {
+  const [tab, setTab] = useState(initialTab);
   const [loadError, setLoadError] = useState('');
   const today = addDaysText(0);
   const monthStart = `${today.slice(0, 7)}-01`;
@@ -2657,8 +2683,11 @@ function Deepening3Page({ data, run }) {
     } catch (cause) { setLoadError(cause.message); }
   };
   useEffect(() => {
-    loadFinance(); loadOps(); loadMrp(); loadPlatform();
-  }, []);
+    if (tab === 'finance') loadFinance();
+    else if (tab === 'ops') loadOps();
+    else if (tab === 'mrp') loadMrp();
+    else if (tab === 'platform') loadPlatform();
+  }, [tab]);
   const submit = async (action, message, reload) => {
     await run(action, message);
     if (reload) await reload();
@@ -2734,9 +2763,9 @@ function Deepening3Page({ data, run }) {
   };
   const tabs = [['finance', '财务与资产'], ['ops', '发运 / 排程 / 外协'], ['mrp', 'MRP 组与模拟'], ['platform', '审批与数据范围']];
   return <>
-    <SectionTitle title="深化 III（v0.8）" description="仓储发运跟踪、排程锁定与外协结算、行级进项税与部分红冲、固资重估减值、税费计提与合并报表、审批并行/委托/升级、MRP 物料组与 what-if" />
+    <SectionTitle title={{ finance: '资产估值与税费处理', ops: '排程、发运与外协结算', mrp: 'MRP 计划模拟', platform: '审批策略与组织范围' }[tab] ?? '企业管理深化'} description="按财务、生产运营、计划和平台治理分类查看进阶能力" />
     {loadError && <div className="alert error">{loadError}<button onClick={() => setLoadError('')}>×</button></div>}
-    <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>
+    {!singleTab && <div className="form-row" style={{ marginBottom: 14 }}>{tabs.map(([key, label]) => <button key={key} className={`button ${tab === key ? 'primary' : ''}`} onClick={() => setTab(key)}>{label}</button>)}</div>}
 
     {tab === 'finance' && <>
       <div className="workspace-grid">
@@ -3022,8 +3051,8 @@ function LoginPage({ onLogin }) {
   </div>;
 }
 
-function Deepening4Page({ data, run }) {
-  const [tab, setTab] = useState('warehouse');
+function Deepening4Page({ data, run, initialTab = 'warehouse', singleTab = false }) {
+  const [tab, setTab] = useState(initialTab);
   const [loadError, setLoadError] = useState('');
   const today = addDaysText(0);
   const monthStart = `${today.slice(0, 7)}-01`;
@@ -3099,7 +3128,14 @@ function Deepening4Page({ data, run }) {
     try { setClaims(await api('/quality/supplier-claims')); setLoadError(''); }
     catch (cause) { setLoadError(cause.message); }
   };
-  useEffect(() => { loadWarehouse(); loadProduction(); loadFinance(); loadPlatform(); loadQuality(); }, []);
+  useEffect(() => {
+    if (tab === 'warehouse') loadWarehouse();
+    else if (tab === 'production') loadProduction();
+    else if (tab === 'finance') loadFinance();
+    else if (tab === 'platform') loadPlatform();
+    else if (tab === 'quality') loadQuality();
+    else if (tab === 'mrp') loadAccuracy();
+  }, [tab]);
 
   const createPlan = async () => {
     const shipmentIds = planForm.shipmentIds.split(',').map((entry) => Number(entry.trim())).filter((entry) => entry > 0);
@@ -3175,13 +3211,13 @@ function Deepening4Page({ data, run }) {
   };
 
   return <>
-    <SectionTitle title="深化 IV（v0.8.1）" description="补齐未完成边界：仓储装车/合单/轨迹、生产换型与委外阶梯价、财务折算与合并、平台字段权限与审计链、采购索赔与红字作废、MRP 运输能力与 What-if 差异">
+    <SectionTitle title={{ warehouse: '装车计划与物流跟踪', production: '换型与委外计价', finance: '外币折算与合并报表', platform: '字段权限与审计治理', quality: '供应商质量与索赔', mrp: '运输计划与预测分析' }[tab] ?? '运营深化能力'} description="按仓储、生产、财务、平台、质量和计划职责组织的进阶功能">
       <span className="counter-chip">边界补齐 · 迁移 V010</span>
     </SectionTitle>
     {loadError && <div className="alert error">{loadError}<button onClick={() => setLoadError('')}>×</button></div>}
-    <div className="tabs">
-      {[['warehouse', '仓储物流'], ['production', '生产深化'], ['finance', '财务深化 IV'], ['platform', '平台治理 IV'], ['quality', '退供应商与索赔'], ['mrp', 'MRP 深化 IV']].map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)}>{label}</button>)}
-    </div>
+    {!singleTab && <div className="tabs">
+      {[['warehouse', '仓储物流'], ['production', '生产深化'], ['finance', '外币折算与合并'], ['platform', '平台治理 IV'], ['quality', '供应商质量与索赔'], ['mrp', 'MRP 深化 IV']].map(([key, label]) => <button key={key} className={tab === key ? 'selected' : ''} onClick={() => setTab(key)}>{label}</button>)}
+    </div>}
 
     {tab === 'warehouse' && <>
       <div className="workspace-grid">
